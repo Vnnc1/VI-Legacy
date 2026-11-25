@@ -199,7 +199,9 @@ pub(super) fn effect(f: &Func) -> Effect {
         Some(Attr::ReadNone) => Effect::Pure,
         // A shader cannot write a constant buffer or resize a resource.
         Some(Attr::ReadOnly)
-            if name.starts_with("cbufferLoadLegacy") || name.starts_with("getDimensions") =>
+            if name.starts_with("cbufferLoadLegacy")
+                || name.starts_with("getDimensions")
+                || name == "createHandle" =>
         {
             Effect::Pure
         }
@@ -1012,9 +1014,23 @@ impl Module {
                 } else if name.starts_with("atomic") && name.ends_with(".i64") {
                     u.atomic64 = true;
                 } else if name.starts_with("textureLoad") || name.starts_with("bufferLoad") {
-                    u.typed_uav_loads |= args.get(1).and_then(|&h| annotation(h)).is_none_or(
-                        |(kind, components)| kind & 0x1000 != 0 && components >> 8 & 0xff > 1,
-                    );
+                    let is_sm65_uav = |h: V| -> Option<bool> {
+                        let V::Inst(a) = h else { return None };
+                        let Op::Call(cf, cargs) = &self.insts[a as usize].op else {
+                            return None;
+                        };
+                        if self.funcs[*cf as usize].name != "dx.op.createHandle" {
+                            return None;
+                        }
+                        Some(cargs.get(1).and_then(|&c| self.int_k(c)) == Some((8, 1)))
+                    };
+                    u.typed_uav_loads |= match args.get(1).copied() {
+                        Some(h) if is_sm65_uav(h).is_some() => is_sm65_uav(h).unwrap_or(false),
+                        Some(h) => annotation(h).is_none_or(|(kind, components)| {
+                            kind & 0x1000 != 0 && components >> 8 & 0xff > 1
+                        }),
+                        None => true,
+                    };
                 }
             }
         }

@@ -316,8 +316,11 @@ mod tests {
         let wanted = [element("SV_PrimitiveID", 0, 10, 5, 3, 1)];
         let gs = build(outputs(), &wanted).unwrap();
         let c = Container::parse(&gs).unwrap();
-        // Program version: geometry (2), shader model 6.6.
-        assert_eq!(c.part(FourCC::DXIL).unwrap().data[..4], [0x66, 0, 2, 0]);
+        // Program version: geometry (2), target shader model (6.5 or 6.6).
+        assert_eq!(
+            c.part(FourCC::DXIL).unwrap().data[..4],
+            [super::super::shader::host_shader_model() as u8, 0, 2, 0]
+        );
         let psv = c.part(FourCC::PSV0).unwrap().data;
         // Triangles in, triangle strips out, stream 0, a position.
         assert_eq!(psv[4..17], [3, 0, 0, 0, 5, 0, 0, 0, 1, 0, 0, 0, 1]);
@@ -414,6 +417,7 @@ mod tests {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            heap_tables: Vec::new(),
             root_indexed_views: Vec::new(),
         };
         (

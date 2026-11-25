@@ -12,6 +12,8 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// First register space used for SM 6.5 unbounded descriptor-heap tables.
+pub const HEAP_SPACE_BASE: u32 = 2;
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -76,6 +78,7 @@ pub(crate) mod flags {
     pub const DOUBLES: u64 = 1 << 2;
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
+    pub const ENABLE_64_UAVS: u64 = 1 << 15;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
     pub const INT64: u64 = 1 << 20;
@@ -130,10 +133,91 @@ pub fn view_heap_limit() -> u32 {
     VIEW_LIMIT.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Target DXIL shader model (`0x65` or `0x66`; `0`: probe or default).
+static HOST_SM: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SM: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_test_shader_model<T>(sm: u32, f: impl FnOnce() -> T) -> T {
+    struct Guard(u32);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            TEST_SM.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_SM.with(|c| {
+        let p = c.get();
+        c.set(sm);
+        p
+    });
+    let _g = Guard(prev);
+    f()
+}
+
+/// Sets the host GPU's highest supported shader model (e.g. `0x65` or `0x66`).
+pub fn set_host_shader_model(sm: u32) {
+    HOST_SM.store(sm, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Target shader model for newly translated shaders (`0x65` or `0x66`).
+/// `VICTORY_SHADER_MODEL=65` (or `66`) overrides the host probe.
+pub fn host_shader_model() -> u32 {
+    #[cfg(test)]
+    if let Some(sm) = TEST_SM.with(|c| {
+        let v = c.get();
+        (v != 0).then_some(v)
+    }) {
+        return sm;
+    }
+    if let Ok(v) = std::env::var("VICTORY_SHADER_MODEL") {
+        match v.trim() {
+            "65" | "6.5" | "0x65" => return 0x65,
+            "66" | "6.6" | "0x66" => return 0x66,
+            _ => {}
+        }
+    }
+    let cur = HOST_SM.load(std::sync::atomic::Ordering::Relaxed);
+    if cur != 0 {
+        return cur;
+    }
+    #[cfg(all(windows, any(test, feature = "host")))]
+    {
+        let probed = super::host::probe_default_shader_model();
+        HOST_SM.store(probed, std::sync::atomic::Ordering::Relaxed);
+        return probed;
+    }
+    #[cfg(not(all(windows, any(test, feature = "host"))))]
+    0x66
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CbvRange {
+    UserData,
+    Root(u8),
+    Heap { space: u32 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ViewRange {
+    Root(u8),
+    Heap { space: u32, props: (u32, u32) },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SamplerRange {
+    Immediate(u32),
+    Heap { space: u32, cmp: bool },
+}
+
 pub(crate) struct Shader {
     pub m: Module,
     pub t: Types,
     pub pixel: bool,
+    pub sm65: bool,
     pub inputs: Vec<SigElement>,
     pub outputs: Vec<SigElement>,
     /// A mesh shader's per-primitive outputs.
@@ -154,6 +238,14 @@ pub(crate) struct Shader {
     pub root_srvs: Vec<(u8, V)>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
+    /// SM 6.5 unbounded descriptor-heap tables: `(space, kind)` where kind is
+    /// 0 SRV, 1 UAV, 2 CBV, 3 Sampler.
+    pub heap_tables: Vec<(u32, u8)>,
+    cbv_ranges: Vec<CbvRange>,
+    srv_ranges: Vec<ViewRange>,
+    uav_ranges: Vec<ViewRange>,
+    sampler_ranges: Vec<SamplerRange>,
+    next_heap_space: u32,
     pub flags: u64,
     /// Heap handles made with a non-uniform index.
     pub nonuniform_handles: u32,
@@ -200,6 +292,7 @@ impl Shader {
                 res_ret,
             },
             pixel,
+            sm65: host_shader_model() < 0x66,
             inputs: Vec::new(),
             outputs: Vec::new(),
             prims: Vec::new(),
@@ -211,6 +304,12 @@ impl Shader {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            heap_tables: Vec::new(),
+            cbv_ranges: Vec::new(),
+            srv_ranges: Vec::new(),
+            uav_ranges: Vec::new(),
+            sampler_ranges: Vec::new(),
+            next_heap_space: HEAP_SPACE_BASE,
             flags: 0,
             nonuniform_handles: 0,
             threads: None,
@@ -256,8 +355,41 @@ impl Shader {
         self.m.call(block, f, all)
     }
 
+    fn create_handle_sm65(
+        &mut self,
+        block: usize,
+        class: u8,
+        range_id: u32,
+        index: V,
+        nonuniform: bool,
+    ) -> V {
+        let c = self.m.i8(class);
+        let r = self.m.i32(range_id);
+        let n = self.m.bool(nonuniform);
+        self.op(
+            block,
+            "createHandle",
+            Attr::ReadOnly,
+            self.t.handle,
+            57,
+            &[c, r, index, n],
+        )
+    }
+
     /// The handle of the user-data constant buffer, made in the entry block.
     pub fn user_data_handle(&mut self) -> V {
+        if self.sm65 {
+            let id = match self.cbv_ranges.iter().position(|&r| r == CbvRange::UserData) {
+                Some(i) => i as u32,
+                None => {
+                    self.cbv_ranges.push(CbvRange::UserData);
+                    (self.cbv_ranges.len() - 1) as u32
+                }
+            };
+            let block = self.entry;
+            let zero = self.m.i32(0);
+            return self.create_handle_sm65(block, 2, id, zero, false);
+        }
         let bind = [
             self.m.i32(0),
             self.m.i32(0),
@@ -285,6 +417,15 @@ impl Shader {
         if let Some(&(_, h)) = self.root_cbvs.iter().find(|r| r.0 == slot) {
             return h;
         }
+        if self.sm65 {
+            self.cbv_ranges.push(CbvRange::Root(slot));
+            let id = (self.cbv_ranges.len() - 1) as u32;
+            let block = self.entry;
+            let r = self.m.i32(u32::from(slot));
+            let h = self.create_handle_sm65(block, 2, id, r, false);
+            self.root_cbvs.push((slot, h));
+            return h;
+        }
         let r = self.m.i32(u32::from(slot));
         let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(2)];
         let bind = self.m.aggregate(self.t.bind, &bind);
@@ -306,6 +447,16 @@ impl Shader {
     /// The handle of the root SRV (a raw buffer) of root parameter `slot`.
     pub fn root_srv_handle(&mut self, slot: u8) -> V {
         if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == slot) {
+            return h;
+        }
+        if self.sm65 {
+            self.srv_ranges.push(ViewRange::Root(slot));
+            let id = (self.srv_ranges.len() - 1) as u32;
+            let block = self.entry;
+            let r = self.m.i32(u32::from(slot));
+            let h = self.create_handle_sm65(block, 0, id, r, false);
+            self.flags |= flags::RAW_BUFFERS;
+            self.root_srvs.push((slot, h));
             return h;
         }
         let r = self.m.i32(u32::from(slot));
@@ -333,6 +484,19 @@ impl Shader {
         if let Some(&(_, h)) = self.root_uavs.iter().find(|r| r.0 == slot) {
             return h;
         }
+        if self.sm65 {
+            self.uav_ranges.push(ViewRange::Root(slot));
+            if self.uav_ranges.len() > 8 {
+                self.flags |= flags::ENABLE_64_UAVS;
+            }
+            let id = (self.uav_ranges.len() - 1) as u32;
+            let block = self.entry;
+            let r = self.m.i32(u32::from(slot));
+            let h = self.create_handle_sm65(block, 1, id, r, false);
+            self.flags |= flags::RAW_BUFFERS;
+            self.root_uavs.push((slot, h));
+            return h;
+        }
         let r = self.m.i32(u32::from(slot));
         let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(1)];
         let bind = self.m.aggregate(self.t.bind, &bind);
@@ -355,6 +519,21 @@ impl Shader {
     /// The handle of immediate sampler `n` (a comparison sampler when its
     /// bit in `cmp_samplers` is set).
     pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
+        if self.sm65 {
+            let id = match self
+                .sampler_ranges
+                .iter()
+                .position(|&r| r == SamplerRange::Immediate(n))
+            {
+                Some(i) => i as u32,
+                None => {
+                    self.sampler_ranges.push(SamplerRange::Immediate(n));
+                    (self.sampler_ranges.len() - 1) as u32
+                }
+            };
+            let idx = self.m.i32(n);
+            return self.create_handle_sm65(block, 3, id, idx, false);
+        }
         let bind = [
             self.m.i32(n),
             self.m.i32(n),
@@ -425,6 +604,81 @@ impl Shader {
         } else {
             index
         };
+        if self.sm65 {
+            self.nonuniform_handles += u32::from(nonuniform);
+            if sampler {
+                let cmp = props.0 & 0x8000 != 0;
+                let id = match self
+                    .sampler_ranges
+                    .iter()
+                    .position(|r| matches!(*r, SamplerRange::Heap { cmp: c, .. } if c == cmp))
+                {
+                    Some(i) => i as u32,
+                    None => {
+                        let space = self.next_heap_space;
+                        self.next_heap_space += 1;
+                        self.sampler_ranges.push(SamplerRange::Heap { space, cmp });
+                        self.heap_tables.push((space, 3));
+                        (self.sampler_ranges.len() - 1) as u32
+                    }
+                };
+                return self.create_handle_sm65(block, 3, id, index, nonuniform);
+            }
+            let shape = props.0 & 0xff;
+            if shape == 13 {
+                let id = match self
+                    .cbv_ranges
+                    .iter()
+                    .position(|r| matches!(*r, CbvRange::Heap { .. }))
+                {
+                    Some(i) => i as u32,
+                    None => {
+                        let space = self.next_heap_space;
+                        self.next_heap_space += 1;
+                        self.cbv_ranges.push(CbvRange::Heap { space });
+                        self.heap_tables.push((space, 2));
+                        (self.cbv_ranges.len() - 1) as u32
+                    }
+                };
+                return self.create_handle_sm65(block, 2, id, index, nonuniform);
+            }
+            if matches!(shape, 11 | 12) {
+                self.flags |= flags::RAW_BUFFERS;
+            }
+            if props.0 & 0x1000 != 0 {
+                self.flags |= flags::ENABLE_64_UAVS;
+                let id = match self
+                    .uav_ranges
+                    .iter()
+                    .position(|r| matches!(*r, ViewRange::Heap { props: p, .. } if p == props))
+                {
+                    Some(i) => i as u32,
+                    None => {
+                        let space = self.next_heap_space;
+                        self.next_heap_space += 1;
+                        self.uav_ranges.push(ViewRange::Heap { space, props });
+                        self.heap_tables.push((space, 1));
+                        (self.uav_ranges.len() - 1) as u32
+                    }
+                };
+                return self.create_handle_sm65(block, 1, id, index, nonuniform);
+            }
+            let id = match self
+                .srv_ranges
+                .iter()
+                .position(|r| matches!(*r, ViewRange::Heap { props: p, .. } if p == props))
+            {
+                Some(i) => i as u32,
+                None => {
+                    let space = self.next_heap_space;
+                    self.next_heap_space += 1;
+                    self.srv_ranges.push(ViewRange::Heap { space, props });
+                    self.heap_tables.push((space, 0));
+                    (self.srv_ranges.len() - 1) as u32
+                }
+            };
+            return self.create_handle_sm65(block, 0, id, index, nonuniform);
+        }
         self.flags |= if sampler {
             flags::SAMPLER_HEAP
         } else {
@@ -446,7 +700,9 @@ impl Shader {
     /// The finished container.
     pub fn finish(mut self) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
-        self.fix_user_data_size(ud_size);
+        if !self.sm65 {
+            self.fix_user_data_size(ud_size);
+        }
         // The clean-up, before anything is declared about the code: a
         // feature whose last use it removed must not be declared (the
         // validator compares the flags with what the code uses).
@@ -458,8 +714,8 @@ impl Shader {
                 (flags::WAVE_OPS, used.wave_ops),
                 (flags::INT64, used.int64),
                 (flags::TYPED_UAV_LOADS, used.typed_uav_loads),
-                (flags::RESOURCE_HEAP, used.heap_views),
-                (flags::SAMPLER_HEAP, used.heap_samplers),
+                (flags::RESOURCE_HEAP, !self.sm65 && used.heap_views),
+                (flags::SAMPLER_HEAP, !self.sm65 && used.heap_samplers),
                 (flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64, used.atomic64),
             ] {
                 if !used {
@@ -473,7 +729,296 @@ impl Shader {
             let c = s.m.i32(v);
             s.m.md_value(c)
         };
-        if self.user_data > 0
+        if self.sm65 {
+            if self.user_data > 0 && !self.cbv_ranges.contains(&CbvRange::UserData) {
+                self.cbv_ranges.push(CbvRange::UserData);
+            }
+            for n in 0..self.samplers {
+                if !self.sampler_ranges.contains(&SamplerRange::Immediate(n)) {
+                    self.sampler_ranges.push(SamplerRange::Immediate(n));
+                }
+            }
+            if !self.cbv_ranges.is_empty()
+                || !self.srv_ranges.is_empty()
+                || !self.uav_ranges.is_empty()
+                || !self.sampler_ranges.is_empty()
+            {
+                let empty = self.m.md_str("");
+                let cbvs = if !self.cbv_ranges.is_empty() {
+                    let ud_words = self.user_data.next_multiple_of(4).max(4);
+                    let ud_arr = self.m.array(ud_words, self.t.i32);
+                    let ud_ty = self.m.named_struct("UserData", vec![ud_arr]);
+                    let ud_ptr = self.m.ptr(ud_ty);
+                    let ud_u = self.m.undef(ud_ptr);
+                    let blob = self.m.array(16384, self.t.i32);
+                    let root_ty = self.m.named_struct("RootCbv", vec![blob]);
+                    let root_ptr = self.m.ptr(root_ty);
+                    let root_u = self.m.undef(root_ptr);
+                    let heap_arr = self.m.array(u32::MAX, root_ty);
+                    let heap_ptr = self.m.ptr(heap_arr);
+                    let heap_u = self.m.undef(heap_ptr);
+                    let mut list = Vec::new();
+                    for (idx, r) in self.cbv_ranges.clone().into_iter().enumerate() {
+                        let (u, space, lower, count, bytes, upper) = match r {
+                            CbvRange::UserData => {
+                                (ud_u, USER_DATA_SPACE, 0, 1, ud_size.max(16), 0)
+                            }
+                            CbvRange::Root(slot) => (
+                                root_u,
+                                ROOT_CBV_SPACE,
+                                u32::from(slot),
+                                1,
+                                65536,
+                                u32::from(slot),
+                            ),
+                            CbvRange::Heap { space } => {
+                                (heap_u, space, 0, u32::MAX, 65536, u32::MAX)
+                            }
+                        };
+                        let ops = vec![
+                            Some(i32c(&mut self, idx as u32)),
+                            Some(self.m.md_value(u)),
+                            Some(empty),
+                            Some(i32c(&mut self, space)),
+                            Some(i32c(&mut self, lower)),
+                            Some(i32c(&mut self, count)),
+                            Some(i32c(&mut self, bytes)),
+                            None,
+                        ];
+                        list.push(Some(self.m.md_node(ops)));
+                        bindings.push(Binding {
+                            kind: 2,
+                            space,
+                            register: lower,
+                            upper,
+                            dxil_kind: 13,
+                        });
+                    }
+                    Some(self.m.md_node(list))
+                } else {
+                    None
+                };
+                let srvs = if !self.srv_ranges.is_empty() {
+                    let raw_ty = self
+                        .m
+                        .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
+                    let raw_ptr = self.m.ptr(raw_ty);
+                    let raw_u = self.m.undef(raw_ptr);
+                    let raw_arr = self.m.array(0, raw_ty);
+                    let raw_arr_ptr = self.m.ptr(raw_arr);
+                    let raw_arr_u = self.m.undef(raw_arr_ptr);
+                    let mut list = Vec::new();
+                    for (idx, r) in self.srv_ranges.clone().into_iter().enumerate() {
+                        let (u, space, lower, count, shape, extra, psv_kind, upper) = match r {
+                            ViewRange::Root(slot) => (
+                                raw_u,
+                                ROOT_CBV_SPACE,
+                                u32::from(slot),
+                                1,
+                                11,
+                                None,
+                                4,
+                                u32::from(slot),
+                            ),
+                            ViewRange::Heap { space, props } => {
+                                let shape = props.0 & 0xff;
+                                match shape {
+                                    11 => (raw_arr_u, space, 0, u32::MAX, 11, None, 4, u32::MAX),
+                                    12 => {
+                                        let stride = props.1.max(4);
+                                        let body = self.m.array(stride / 4, self.t.i32);
+                                        let elem = self
+                                            .m
+                                            .named_struct(&format!("struct.SB{stride}"), vec![body]);
+                                        let arr = self.m.array(0, elem);
+                                        let ptr = self.m.ptr(arr);
+                                        let u = self.m.undef(ptr);
+                                        let t1 = i32c(&mut self, 1);
+                                        let st = i32c(&mut self, stride);
+                                        let ex = Some(self.m.md_node(vec![Some(t1), Some(st)]));
+                                        (u, space, 0, u32::MAX, 12, ex, 5, u32::MAX)
+                                    }
+                                    _ => {
+                                        let comp = (props.1 & 0xff).max(1);
+                                        let elem = self.m.named_struct(
+                                            &format!("struct.Srv{shape}_{comp}"),
+                                            vec![self.t.i32],
+                                        );
+                                        let arr = self.m.array(0, elem);
+                                        let ptr = self.m.ptr(arr);
+                                        let u = self.m.undef(ptr);
+                                        let t0 = i32c(&mut self, 0);
+                                        let cp = i32c(&mut self, comp);
+                                        let ex = Some(self.m.md_node(vec![Some(t0), Some(cp)]));
+                                        (u, space, 0, u32::MAX, shape, ex, 3, u32::MAX)
+                                    }
+                                }
+                            }
+                        };
+                        let ops = vec![
+                            Some(i32c(&mut self, idx as u32)),
+                            Some(self.m.md_value(u)),
+                            Some(empty),
+                            Some(i32c(&mut self, space)),
+                            Some(i32c(&mut self, lower)),
+                            Some(i32c(&mut self, count)),
+                            Some(i32c(&mut self, shape)),
+                            Some(i32c(&mut self, 0)),
+                            extra,
+                        ];
+                        list.push(Some(self.m.md_node(ops)));
+                        bindings.push(Binding {
+                            kind: psv_kind,
+                            space,
+                            register: lower,
+                            upper,
+                            dxil_kind: shape,
+                        });
+                    }
+                    Some(self.m.md_node(list))
+                } else {
+                    None
+                };
+                let uavs = if !self.uav_ranges.is_empty() {
+                    let raw_ty = self
+                        .m
+                        .named_struct("struct.RWByteAddressBuffer", vec![self.t.i32]);
+                    let raw_ptr = self.m.ptr(raw_ty);
+                    let raw_u = self.m.undef(raw_ptr);
+                    let raw_arr = self.m.array(0, raw_ty);
+                    let raw_arr_ptr = self.m.ptr(raw_arr);
+                    let raw_arr_u = self.m.undef(raw_arr_ptr);
+                    let no = self.m.bool(false);
+                    let no = self.m.md_value(no);
+                    let mut list = Vec::new();
+                    for (idx, r) in self.uav_ranges.clone().into_iter().enumerate() {
+                        let (u, space, lower, count, shape, extra, psv_kind, upper) = match r {
+                            ViewRange::Root(slot) => (
+                                raw_u,
+                                ROOT_CBV_SPACE,
+                                u32::from(slot),
+                                1,
+                                11,
+                                None,
+                                7,
+                                u32::from(slot),
+                            ),
+                            ViewRange::Heap { space, props } => {
+                                let shape = props.0 & 0xff;
+                                match shape {
+                                    11 => (raw_arr_u, space, 0, u32::MAX, 11, None, 7, u32::MAX),
+                                    12 => {
+                                        let stride = props.1.max(4);
+                                        let body = self.m.array(stride / 4, self.t.i32);
+                                        let elem = self.m.named_struct(
+                                            &format!("struct.RWSB{stride}"),
+                                            vec![body],
+                                        );
+                                        let arr = self.m.array(0, elem);
+                                        let ptr = self.m.ptr(arr);
+                                        let u = self.m.undef(ptr);
+                                        let t1 = i32c(&mut self, 1);
+                                        let st = i32c(&mut self, stride);
+                                        let ex = Some(self.m.md_node(vec![Some(t1), Some(st)]));
+                                        (u, space, 0, u32::MAX, 12, ex, 8, u32::MAX)
+                                    }
+                                    _ => {
+                                        let comp = (props.1 & 0xff).max(1);
+                                        let elem = self.m.named_struct(
+                                            &format!("struct.Uav{shape}_{comp}"),
+                                            vec![self.t.i32],
+                                        );
+                                        let arr = self.m.array(0, elem);
+                                        let ptr = self.m.ptr(arr);
+                                        let u = self.m.undef(ptr);
+                                        let t0 = i32c(&mut self, 0);
+                                        let cp = i32c(&mut self, comp);
+                                        let ex = Some(self.m.md_node(vec![Some(t0), Some(cp)]));
+                                        (u, space, 0, u32::MAX, shape, ex, 6, u32::MAX)
+                                    }
+                                }
+                            }
+                        };
+                        let ops = vec![
+                            Some(i32c(&mut self, idx as u32)),
+                            Some(self.m.md_value(u)),
+                            Some(empty),
+                            Some(i32c(&mut self, space)),
+                            Some(i32c(&mut self, lower)),
+                            Some(i32c(&mut self, count)),
+                            Some(i32c(&mut self, shape)),
+                            Some(no),
+                            Some(no),
+                            Some(no),
+                            extra,
+                        ];
+                        list.push(Some(self.m.md_node(ops)));
+                        bindings.push(Binding {
+                            kind: psv_kind,
+                            space,
+                            register: lower,
+                            upper,
+                            dxil_kind: shape,
+                        });
+                    }
+                    Some(self.m.md_node(list))
+                } else {
+                    None
+                };
+                let samplers = if !self.sampler_ranges.is_empty() {
+                    let ty = self.m.named_struct("struct.SamplerState", vec![self.t.i32]);
+                    let ptr = self.m.ptr(ty);
+                    let one_u = self.m.undef(ptr);
+                    let arr = self.m.array(0, ty);
+                    let arr_ptr = self.m.ptr(arr);
+                    let arr_u = self.m.undef(arr_ptr);
+                    let mut list = Vec::new();
+                    for (idx, r) in self.sampler_ranges.clone().into_iter().enumerate() {
+                        let (u, space, lower, count, kind, upper) = match r {
+                            SamplerRange::Immediate(n) => (
+                                one_u,
+                                SAMPLER_SPACE,
+                                n,
+                                1,
+                                (self.cmp_samplers >> n & 1) as u32,
+                                n,
+                            ),
+                            SamplerRange::Heap { space, cmp } => {
+                                (arr_u, space, 0, u32::MAX, u32::from(cmp), u32::MAX)
+                            }
+                        };
+                        let ops = vec![
+                            Some(i32c(&mut self, idx as u32)),
+                            Some(self.m.md_value(u)),
+                            Some(empty),
+                            Some(i32c(&mut self, space)),
+                            Some(i32c(&mut self, lower)),
+                            Some(i32c(&mut self, count)),
+                            Some(i32c(&mut self, kind)),
+                            None,
+                        ];
+                        list.push(Some(self.m.md_node(ops)));
+                        bindings.push(Binding {
+                            kind: 1,
+                            space,
+                            register: lower,
+                            upper,
+                            dxil_kind: 14,
+                        });
+                    }
+                    Some(self.m.md_node(list))
+                } else {
+                    None
+                };
+                resources = Some(self.m.md_node(vec![srvs, uavs, cbvs, samplers]));
+                bindings.sort_by_key(|b| match b.kind {
+                    2 => 0,
+                    1 => 1,
+                    6..=8 => 3,
+                    _ => 2,
+                });
+            }
+        } else if self.user_data > 0
             || self.samplers > 0
             || !self.root_cbvs.is_empty()
             || !self.root_srvs.is_empty()
@@ -502,6 +1047,7 @@ impl Shader {
                     kind: 2,
                     space: USER_DATA_SPACE,
                     register: 0,
+                    upper: 0,
                     dxil_kind: 13,
                 });
             }
@@ -525,6 +1071,7 @@ impl Shader {
                     kind: 2,
                     space: ROOT_CBV_SPACE,
                     register: u32::from(slot),
+                    upper: u32::from(slot),
                     dxil_kind: 13,
                 });
             }
@@ -556,6 +1103,7 @@ impl Shader {
                         kind: 4,
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
+                        upper: u32::from(slot),
                         dxil_kind: 11,
                     });
                 }
@@ -593,6 +1141,7 @@ impl Shader {
                         kind: 7,
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
+                        upper: u32::from(slot),
                         dxil_kind: 11,
                     });
                 }
@@ -622,6 +1171,7 @@ impl Shader {
                         kind: 1,
                         space: SAMPLER_SPACE,
                         register: n,
+                        upper: n,
                         dxil_kind: 14,
                     });
                 }
@@ -632,7 +1182,7 @@ impl Shader {
             bindings.sort_by_key(|b| match b.kind {
                 2 => 0,
                 1 => 1,
-                7 => 3,
+                6..=8 => 3,
                 _ => 2,
             });
         }
@@ -732,7 +1282,7 @@ impl Shader {
                 }
             }
         }
-        if let Some(n) = self.wave_size {
+        if let Some(n) = self.wave_size.filter(|_| !self.sm65) {
             props.push(i32c(&mut self, 11));
             let n = Some(i32c(&mut self, n));
             props.push(self.m.md_node(vec![n]));
@@ -750,9 +1300,12 @@ impl Shader {
         self.m.named_md("llvm.ident", vec![ident]);
         let one = i32c(&mut self, 1);
         let six = i32c(&mut self, 6);
-        let version = self.m.md_node(vec![Some(one), Some(six)]);
-        self.m.named_md("dx.version", vec![version]);
-        self.m.named_md("dx.valver", vec![version]);
+        let minor = if self.sm65 { 5 } else { 6 };
+        let minor_md = i32c(&mut self, minor);
+        let dx_ver = self.m.md_node(vec![Some(one), Some(minor_md)]);
+        let val_ver = self.m.md_node(vec![Some(one), Some(six)]);
+        self.m.named_md("dx.version", vec![dx_ver]);
+        self.m.named_md("dx.valver", vec![val_ver]);
         // Program kinds: 0 pixel, 1 vertex, 2 geometry, 5 compute, 13 mesh.
         let (name, kind) = match (self.threads, self.pixel) {
             _ if self.mesh.is_some() => ("ms", 13u32),
@@ -762,17 +1315,17 @@ impl Shader {
             (None, false) => ("vs", 1),
         };
         let name = self.m.md_str(name);
-        let sm = self.m.md_node(vec![Some(name), Some(six), Some(six)]);
+        let sm = self.m.md_node(vec![Some(name), Some(six), Some(minor_md)]);
         self.m.named_md("dx.shaderModel", vec![sm]);
         self.m.named_md("dx.entryPoints", vec![entry]);
 
         let bitcode = self.m.write();
         super::bitcode::census::note(&self.m, &bitcode);
         let mut dxil = Vec::with_capacity(24 + bitcode.len());
-        dxil.extend((kind << 16 | 0x66).to_le_bytes());
+        dxil.extend((kind << 16 | (0x60 | minor)).to_le_bytes());
         dxil.extend((((24 + bitcode.len()) / 4) as u32).to_le_bytes());
         dxil.extend(b"DXIL");
-        dxil.extend(0x106u32.to_le_bytes());
+        dxil.extend((0x100 | minor).to_le_bytes());
         dxil.extend(16u32.to_le_bytes());
         dxil.extend((bitcode.len() as u32).to_le_bytes());
         dxil.extend(&bitcode);
@@ -780,6 +1333,9 @@ impl Shader {
         let mut features = 0u64;
         if self.flags & flags::DOUBLES != 0 {
             features |= 0x1;
+        }
+        if self.flags & flags::ENABLE_64_UAVS != 0 {
+            features |= 0x8;
         }
         if self.flags & flags::STENCIL_REF != 0 {
             features |= 0x200;
@@ -826,7 +1382,7 @@ impl Shader {
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.threads.unwrap_or_default(),
-            wave_size: self.wave_size,
+            wave_size: self.wave_size.filter(|_| !self.sm65),
         });
         let hash = [0u8; 20];
         let psg1 = container::signature(&self.prims, false);

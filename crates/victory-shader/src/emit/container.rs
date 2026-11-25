@@ -135,10 +135,11 @@ pub(crate) fn mesh_output_bytes(
 /// A resource bound by register, as `PSV0` lists it.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Binding {
-    /// PSV resource type: 1 sampler, 2 CBV, 4 raw SRV, 7 raw UAV.
+    /// PSV resource type: 1 sampler, 2 CBV, 3..5 SRV, 6..8 UAV.
     pub kind: u32,
     pub space: u32,
     pub register: u32,
+    pub upper: u32,
     /// DXIL resource kind (13 cbuffer, 14 sampler).
     pub dxil_kind: u32,
 }
@@ -226,7 +227,7 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
         for b in p.bindings {
             u32s(
                 &mut out,
-                &[b.kind, b.space, b.register, b.register, b.dxil_kind, 0],
+                &[b.kind, b.space, b.register, b.upper, b.dxil_kind, 0],
             );
         }
     }

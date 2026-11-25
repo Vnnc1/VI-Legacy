@@ -78,6 +78,10 @@ enum Command {
         /// Also create a host D3D12 pipeline for each emitted shader.
         #[arg(long)]
         pipelines: bool,
+        /// Write every translated container into the runtime shader cache
+        /// (`<cache_dir>/shaders`) so `victory run` serves them immediately.
+        #[arg(long)]
+        warm_cache: bool,
         /// Print one line per program and outcome.
         #[arg(long)]
         list: bool,
@@ -150,6 +154,7 @@ fn main() -> Result<()> {
             paths,
             validate,
             pipelines,
+            warm_cache,
             list,
             jobs,
         } => {
@@ -161,7 +166,7 @@ fn main() -> Result<()> {
             if let Some(n) = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
                 victory_shader::emit::set_host_max_wave(n);
             }
-            translate::run(paths, validate, pipelines, list, jobs)
+            translate::run(paths, validate, pipelines, warm_cache, list, jobs)
         }
         Command::Run {
             exe,

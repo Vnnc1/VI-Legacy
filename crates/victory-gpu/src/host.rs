@@ -631,6 +631,24 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
         }
+        for candidate in [D3D_SHADER_MODEL_6_6, D3D_SHADER_MODEL_6_5] {
+            let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
+                HighestShaderModel: candidate,
+            };
+            if device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_SHADER_MODEL,
+                    (&raw mut sm).cast(),
+                    size_of_val(&sm) as u32,
+                )
+                .is_ok()
+            {
+                let level = (sm.HighestShaderModel.0 as u32).clamp(0x65, 0x66);
+                tracing::info!(shader_model = format_args!("{level:#x}"), "host shader model");
+                victory_shader::emit::set_host_shader_model(level);
+                break;
+            }
+        }
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();

@@ -150,12 +150,14 @@ struct Checks {
     keep: Option<Kept>,
     validator: Option<Validator>,
     host: Option<(Host, emit::HostShader)>,
+    warm_cache: bool,
 }
 
 pub fn run(
     paths: Vec<PathBuf>,
     validate: bool,
     pipelines: bool,
+    warm_cache: bool,
     list: bool,
     jobs: Option<usize>,
 ) -> Result<()> {
@@ -164,6 +166,14 @@ pub fn run(
     // at most 32 lanes (as the runtime does on such a card).
     if let Some(n) = std::env::var("VICTORY_HOST_MAX_WAVE").ok().and_then(|v| v.parse().ok()) {
         victory_shader::emit::set_host_max_wave(n);
+    }
+    if warm_cache {
+        let cfg = victory_core::Config::load()?;
+        let dir = cfg.cache_subdir("shaders")?;
+        println!("shader cache {}", dir.display());
+        victory_hle::modules::d3d12x::use_shader_cache(dir);
+        #[cfg(windows)]
+        victory_hle::modules::d3d12x::prepare_shader_cache();
     }
     let dll = validate.then(Validator::default_path).flatten();
     if validate {
@@ -216,6 +226,7 @@ pub fn run(
                             host: pipelines
                                 .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
                                 .flatten(),
+                            warm_cache,
                         };
                         while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
                             translate(job, entry.path(), &seen, &mut t, &mut checks);
@@ -275,6 +286,17 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    #[cfg(windows)]
+    if warm_cache {
+        let (hits, misses) = victory_hle::modules::d3d12x::shader_cache_counts();
+        println!(
+            "cache        {} written, {} already cached (SM {:#x}, view limit {})",
+            misses,
+            hits,
+            victory_shader::emit::host_shader_model(),
+            victory_shader::emit::view_heap_limit()
+        );
+    }
     if !pairs.is_empty() {
         let host = Host::new(false).map_err(anyhow::Error::msg)?;
         let kept = lock(&kept);
@@ -380,7 +402,7 @@ fn translate(
     // has them (`.cdxil`), to work on a translator gap offline
     let dump = std::env::var_os("VICTORY_FAIL_DUMP");
     let before: Option<BTreeMap<String, usize>> = dump.as_ref().map(|_| t.failed.iter().map(|(k, v)| (k.clone(), v.0)).collect());
-    translate_programs(&container, programs, &example, t, checks);
+    translate_programs(&bytes, &container, programs, &example, t, checks);
     if let (Some(dir), Some(before)) = (dump, before) {
         for (reason, (n, _)) in &t.failed {
             let was = before.get(reason).copied().unwrap_or(0);
@@ -393,7 +415,7 @@ fn translate(
     }
 }
 
-fn translate_programs(container: &Container, programs: Vec<NativeProgram>, example: &dyn Fn() -> String, t: &mut Tally, checks: &mut Checks) {
+fn translate_programs(raw_bytes: &[u8], container: &Container, programs: Vec<NativeProgram>, example: &dyn Fn() -> String, t: &mut Tally, checks: &mut Checks) {
     for p in programs {
         t.programs += 1;
         match victory_shader::spill::build(&p) {
@@ -461,6 +483,12 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
                             *counter(t, p.stage, 1) += 1;
+                            #[cfg(windows)]
+                            if checks.warm_cache {
+                                let _ = victory_hle::modules::d3d12x::store_shader_cache(
+                                    raw_bytes, &shader,
+                                );
+                            }
                             check(shader, t, checks, label);
                         }
                         Err(ShaderError::Unsupported { offset, what }) => t

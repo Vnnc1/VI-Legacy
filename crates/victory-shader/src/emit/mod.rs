@@ -110,11 +110,12 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::set_host_max_wave;
+pub use lower::{host_max_wave, set_host_max_wave};
 pub use rect::rect_list_gs;
 pub use shader::{
-    MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
-    SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    HEAP_SPACE_BASE, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS,
+    SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, USER_DATA_SPACE, USER_MEMORY_BASE,
+    USER_VIEW_ADDRESS, USER_VIEW_BIAS, host_shader_model, set_host_shader_model,
     set_view_heap_limit, view_heap_limit,
 };
 
@@ -231,6 +232,9 @@ pub struct HostShader {
     /// Root UAVs (raw buffers) the shader reads or writes: `u<index>` in
     /// [`ROOT_CBV_SPACE`].
     pub root_uavs: Vec<u8>,
+    /// Unbounded descriptor-heap tables declared by an SM 6.5 shader:
+    /// `(space, kind)` where `kind` is 0 SRV, 1 UAV, 2 CBV, 3 Sampler.
+    pub heap_tables: Vec<(u32, u8)>,
     /// Heap descriptors that can be selected from root state at bind time.
     pub root_indexed_views: Vec<crate::resource::RootIndexedView>,
 }
@@ -651,6 +655,7 @@ fn emit_program(
         root_cbvs: l.root_cbvs,
         root_srvs: l.root_srvs,
         root_uavs: l.root_uavs,
+        heap_tables: l.heap_tables,
         root_indexed_views: res.root_indexed_views.clone(),
     };
     Ok((shader, wave_size))
@@ -1026,6 +1031,7 @@ mod tests {
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             root_uavs: Vec::new(),
+            heap_tables: Vec::new(),
             root_indexed_views: Vec::new(),
         };
         let file = |var: &str, stage| {
@@ -1038,6 +1044,7 @@ mod tests {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                heap_tables: Vec::new(),
                 root_indexed_views: Vec::new(),
             })
         };
@@ -1327,6 +1334,7 @@ mod tests {
                 root_cbvs: l.root_cbvs,
                 root_srvs: l.root_srvs,
                 root_uavs: l.root_uavs,
+                heap_tables: l.heap_tables,
                 root_indexed_views: Vec::new(),
             };
             let (root, pso) = host.compute_pipeline(&cs).unwrap();
@@ -1434,14 +1442,16 @@ mod atomic_tests {
             };
             let p = ir::build(&native.code, false, native.vgprs).unwrap();
             let bytes = crate::dxbc::build(&[]);
-            let shader = emit(
-                &Container::parse(&bytes).unwrap(),
-                &native,
-                &p,
-                &structure::structure(&p).unwrap(),
-                &io::raise(&p, &native).unwrap(),
-                &resource::track(&p, &native.layout, native.stage, None).unwrap(),
-            )
+            let shader = shader::with_test_shader_model(0x66, || {
+                emit(
+                    &Container::parse(&bytes).unwrap(),
+                    &native,
+                    &p,
+                    &structure::structure(&p).unwrap(),
+                    &io::raise(&p, &native).unwrap(),
+                    &resource::track(&p, &native.layout, native.stage, None).unwrap(),
+                )
+            })
             .unwrap();
             let container = Container::parse(&shader.dxil).unwrap();
             let features = u64::from_le_bytes(
@@ -1459,6 +1469,34 @@ mod atomic_tests {
                 validator::Validator::load(validator::Validator::default_path().as_deref())
             {
                 v.validate(&mut shader.dxil.clone()).unwrap();
+            }
+
+            let sm65_res = shader::with_test_shader_model(0x65, || {
+                emit(
+                    &Container::parse(&bytes).unwrap(),
+                    &native,
+                    &p,
+                    &structure::structure(&p).unwrap(),
+                    &io::raise(&p, &native).unwrap(),
+                    &resource::track(&p, &native.layout, native.stage, None).unwrap(),
+                )
+            });
+            if wide {
+                assert!(matches!(
+                    sm65_res,
+                    Err(ShaderError::Unsupported {
+                        what: "a 64-bit image atomic on SM 6.5",
+                        ..
+                    })
+                ));
+            } else {
+                let mut sm65_dxil = sm65_res.unwrap().dxil;
+                #[cfg(windows)]
+                if let Ok(mut v) =
+                    validator::Validator::load(validator::Validator::default_path().as_deref())
+                {
+                    v.validate(&mut sm65_dxil).unwrap();
+                }
             }
         }
     }

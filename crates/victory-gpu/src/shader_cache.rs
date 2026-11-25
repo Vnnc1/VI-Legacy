@@ -14,7 +14,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use victory_pipeline::{Cache, Converter};
-use victory_shader::emit::{HostShader, StaticSampler, UserData};
+pub use victory_shader::emit::HostShader;
+use victory_shader::emit::{StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
@@ -37,13 +38,33 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
-/// What identifies this build: the BLAKE3 of our executable file and of
-/// the translation settings it runs with (the loop limit, which a
-/// diagnostics build can change at run time).
+/// Schema identifier of the shader translator and `VSH2` cache encoding.
+/// Keeping a versioned schema instead of hashing the whole executable lets
+/// `victory translate --warm-cache` and `victory run` (across `release` and
+/// `diag` builds) share pre-compiled shaders on disk without orphaning cache
+/// entries on unrelated runtime edits. Bump this constant whenever shader
+/// translation semantics change.
+const TRANSLATOR_SCHEMA: &[u8] = b"victory-shader-schema-v2";
+
+///Shadercache statistics `(hits, misses)` since process start.
+pub fn cache_counts() -> (u64, u64) {
+    counts()
+}
+
+/// Probes host limits (`view_heap_limit`, `host_shader_model`, `host_max_wave`)
+/// and locks in the shader cache's build key on the calling thread before
+/// worker threads begin translating shaders.
+pub fn prepare_shader_cache() {
+    let _ = build();
+}
+
+/// What identifies this translator configuration: [`TRANSLATOR_SCHEMA`] plus
+/// every target/translation switch (`loop_limit`, `view_heap_limit`,
+/// `host_shader_model`, `host_max_wave`, `group_sync`, wave/f16 switches and
+/// `shader_opt`).
 fn build() -> &'static [u8; 32] {
     static BUILD: OnceLock<[u8; 32]> = OnceLock::new();
     BUILD.get_or_init(|| {
-        let exe = std::env::current_exe().and_then(std::fs::read);
         let limit = victory_shader::emit::loop_limit();
         if limit != victory_shader::emit::DEFAULT_LOOP_LIMIT {
             tracing::warn!(
@@ -51,46 +72,82 @@ fn build() -> &'static [u8; 32] {
                 "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
             );
         }
-        match exe {
-            Ok(mut bytes) => {
-                bytes.extend_from_slice(&limit.to_le_bytes());
-                // So is the view heap's null slot (it differs by host GPU):
-                // a translation cached without the clamp must not be served.
-                crate::descriptor::host::probe_view_limit();
-                bytes.extend_from_slice(&victory_shader::emit::view_heap_limit().to_le_bytes());
-                // Which group barriers wait is part of the translation too.
-                bytes.push(victory_shader::emit::group_sync());
-                // So are the switches that pick the form of a wave64 program:
-                // without them here a run with `VICTORY_WAVE_WIDE=0` was
-                // served the translations an earlier run of the same
-                // executable had cached with the switch unset.
-                for name in [
-                    "VICTORY_WAVE_WIDE",
-                    "VICTORY_WAVE_DEEP_SKIPS",
-                    "VICTORY_WAVE_OWN_BITS",
-                    "VICTORY_F16_NEAREST",
-                ] {
-                    bytes.extend_from_slice(name.as_bytes());
-                    bytes.push(b'=');
-                    if let Some(value) = std::env::var_os(name) {
-                        bytes.extend_from_slice(value.as_encoded_bytes());
-                    }
-                    bytes.push(0);
-                }
-                // And which clean-up passes ran over the translated code.
-                bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
-                *blake3::hash(&bytes).as_bytes()
+        crate::descriptor::host::probe_view_limit();
+        let mut bytes = TRANSLATOR_SCHEMA.to_vec();
+        bytes.push(0);
+        bytes.extend_from_slice(&limit.to_le_bytes());
+        bytes.extend_from_slice(&victory_shader::emit::view_heap_limit().to_le_bytes());
+        bytes.extend_from_slice(&victory_shader::emit::host_shader_model().to_le_bytes());
+        bytes.extend_from_slice(&victory_shader::emit::host_max_wave().to_le_bytes());
+        bytes.push(victory_shader::emit::group_sync());
+        for name in [
+            "VICTORY_WAVE_WIDE",
+            "VICTORY_WAVE_DEEP_SKIPS",
+            "VICTORY_WAVE_OWN_BITS",
+            "VICTORY_F16_NEAREST",
+            "VICTORY_CACHE_SALT",
+        ] {
+            bytes.extend_from_slice(name.as_bytes());
+            bytes.push(b'=');
+            if let Some(value) = std::env::var_os(name) {
+                bytes.extend_from_slice(value.as_encoded_bytes());
             }
-            Err(e) => {
-                // Without it no entry can be trusted: a fresh key per run.
-                tracing::warn!(error = %e, "cannot read our executable; shader cache unused");
-                let now = std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap_or_default();
-                *blake3::hash(&now.as_nanos().to_le_bytes()).as_bytes()
-            }
+            bytes.push(0);
         }
+        bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+        *blake3::hash(&bytes).as_bytes()
     })
+}
+
+/// Translates `container` and stores it in the configured shader cache if not
+/// already present, returning `(shader, was_hit)`.
+pub fn warm(container: &[u8]) -> Result<(HostShader, bool), String> {
+    let before = HITS.load(Ordering::Relaxed);
+    let shader = host_shader(container)?;
+    let hit = HITS.load(Ordering::Relaxed) > before;
+    Ok((shader, hit))
+}
+
+struct Store<'a> {
+    shader: &'a HostShader,
+    ran: AtomicBool,
+}
+
+impl Converter for Store<'_> {
+    fn id(&self) -> &'static str {
+        "shader.dxil"
+    }
+    fn version(&self) -> u32 {
+        1
+    }
+    fn convert(&self, _input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        self.ran.store(true, Ordering::Relaxed);
+        Ok(encode(self.shader))
+    }
+}
+
+/// Writes an already-translated [`HostShader`] for `container` into the
+/// runtime shader cache under the exact same key [`host_shader`] reads.
+/// Returns `Ok(true)` if the entry was already cached, `Ok(false)` if written.
+pub fn store_host_shader(container: &[u8], shader: &HostShader) -> Result<bool, String> {
+    let Some(cache) = CACHE.get() else {
+        return Err("no shader cache configured".into());
+    };
+    let input = [&build()[..], container].concat();
+    let converter = Store {
+        shader,
+        ran: AtomicBool::new(false),
+    };
+    cache
+        .get_or_convert(&converter, &input)
+        .map_err(|e| format!("{e:#}"))?;
+    let hit = !converter.ran.load(Ordering::Relaxed);
+    if hit {
+        HITS.fetch_add(1, Ordering::Relaxed);
+    } else {
+        MISSES.fetch_add(1, Ordering::Relaxed);
+    }
+    Ok(hit)
 }
 
 /// The translation of a console shader container, from the cache when
@@ -157,7 +214,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -236,6 +293,11 @@ fn encode(s: &HostShader) -> Vec<u8> {
         word(&mut out, slots.len() as u32);
         out.extend(slots);
     }
+    word(&mut out, s.heap_tables.len() as u32);
+    for &(space, kind) in &s.heap_tables {
+        word(&mut out, space);
+        word(&mut out, u32::from(kind));
+    }
     word(&mut out, s.root_indexed_views.len() as u32);
     for view in &s.root_indexed_views {
         for value in [
@@ -306,6 +368,11 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
     let root_srvs = r.list()?;
     let root_uavs = r.list()?;
     let n = r.word()? as usize;
+    let mut heap_tables = Vec::with_capacity(n.min(256));
+    for _ in 0..n {
+        heap_tables.push((r.word()?, u8::try_from(r.word()?).ok()?));
+    }
+    let n = r.word()? as usize;
     let mut root_indexed_views = Vec::with_capacity(n.min(256));
     for _ in 0..n {
         root_indexed_views.push(RootIndexedView {
@@ -325,6 +392,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         root_cbvs,
         root_srvs,
         root_uavs,
+        heap_tables,
         root_indexed_views,
     })
 }
@@ -353,6 +421,7 @@ mod tests {
             root_cbvs: vec![2],
             root_srvs: vec![0, 3],
             root_uavs: vec![1],
+            heap_tables: vec![(2, 0), (3, 3)],
             root_indexed_views: vec![RootIndexedView {
                 table_slot: 1,
                 constant_slot: 2,
@@ -384,7 +453,7 @@ mod tests {
 
         // A damaged entry is a miss, translated and stored again.
         for e in walk(dir.path()) {
-            std::fs::write(e, b"VSH1 broken").unwrap();
+            std::fs::write(e, b"VSH2 broken").unwrap();
         }
         assert_eq!(cached(&cache, &build, container, translate), Ok(shader()));
         assert_eq!(runs.load(Ordering::Relaxed), 3);
@@ -415,5 +484,28 @@ mod tests {
         assert_eq!(decode(&bytes[..bytes.len() - 1]), None);
         assert_eq!(decode(&[bytes.as_slice(), &[0]].concat()), None);
         assert_eq!(decode(b"VSH0"), None);
+    }
+
+    #[test]
+    fn store_converter_matches_runtime_cache_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::open(dir.path()).unwrap();
+        let build = [9u8; 32];
+        let container = b"prewarmed container".as_slice();
+        let s = shader();
+        let input = [&build[..], container].concat();
+        let store = Store {
+            shader: &s,
+            ran: AtomicBool::new(false),
+        };
+        cache.get_or_convert(&store, &input).unwrap();
+        assert!(store.ran.load(Ordering::Relaxed));
+        let runs = AtomicU64::new(0);
+        let got = cached(&cache, &build, container, |_| {
+            runs.fetch_add(1, Ordering::Relaxed);
+            Err("should not run".into())
+        });
+        assert_eq!(got, Ok(s));
+        assert_eq!(runs.load(Ordering::Relaxed), 0);
     }
 }

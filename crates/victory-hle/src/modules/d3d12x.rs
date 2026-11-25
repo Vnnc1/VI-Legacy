@@ -49,6 +49,37 @@ pub fn use_shader_cache(dir: std::path::PathBuf) {
     let _ = dir;
 }
 
+/// Pre-translates `container` into the configured runtime shader cache.
+#[cfg(windows)]
+pub fn warm_shader_cache(
+    container: &[u8],
+) -> Result<(victory_gpu::shader_cache::HostShader, bool), String> {
+    victory_gpu::shader_cache::warm(container)
+}
+
+/// Stores an already-translated [`victory_gpu::shader_cache::HostShader`] for
+/// `container` into the configured runtime shader cache.
+#[cfg(windows)]
+pub fn store_shader_cache(
+    container: &[u8],
+    shader: &victory_gpu::shader_cache::HostShader,
+) -> Result<bool, String> {
+    victory_gpu::shader_cache::store_host_shader(container, shader)
+}
+
+/// Returns `(hits, misses)` of the runtime shader cache in this process.
+#[cfg(windows)]
+pub fn shader_cache_counts() -> (u64, u64) {
+    victory_gpu::shader_cache::cache_counts()
+}
+
+/// Probes host D3D12 limits and locks in the shader cache key before offline
+/// workers translate shaders.
+#[cfg(windows)]
+pub fn prepare_shader_cache() {
+    victory_gpu::shader_cache::prepare_shader_cache();
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "d3d12x",

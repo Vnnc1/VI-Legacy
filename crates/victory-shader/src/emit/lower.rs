@@ -55,6 +55,7 @@ pub(crate) struct Lowered {
     pub root_cbvs: Vec<u8>,
     pub root_srvs: Vec<u8>,
     pub root_uavs: Vec<u8>,
+    pub heap_tables: Vec<(u32, u8)>,
     pub user_data: Vec<UserData>,
     pub samplers: Vec<[u32; 4]>,
     /// The wave size the shader requires of the host, if any.
@@ -1016,7 +1017,7 @@ fn own_bits_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
 }
 
-pub(super) fn host_max_wave() -> u32 {
+pub fn host_max_wave() -> u32 {
     #[cfg(test)]
     if let Some(lanes) = TEST_HOST_WAVE.get() {
         return lanes;
@@ -1997,13 +1998,69 @@ impl<'a> Lower<'a> {
             .s
             .m
             .named_struct("dx.types.splitdouble", vec![i32t, i32t]);
-        let arg = self
-            .s
-            .op(c, "makeDouble.f64", Attr::ReadNone, f64t, 101, &[lo, hi]);
-        let (k0, k0b) = (self.s.m.i8(0), self.s.m.i8(0));
-        let sum = self
-            .s
-            .op(c, "waveActiveOp.f64", Attr::NoUnwind, f64t, 119, &[arg, k0, k0b]);
+        let sum = if self.s.sm65 {
+            // AMD Polaris (GCN 4 / SM 6.5) `amdxc64.dll` miscompiles `dx.op.waveActiveOp.f64`
+            // on partial waves (lacking 64-bit DPP, inactive lanes corrupt the sum). Sum over
+            // active lanes directly via `waveActiveBallot` + `waveReadLaneAt.i32`.
+            let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
+            let ballot = self
+                .s
+                .op(c, "waveActiveBallot", Attr::NoUnwind, four, 116, &[on]);
+            let (b0, b1) = (self.s.m.extract(c, ballot, 0), self.s.m.extract(c, ballot, 1));
+            let zero_d = self
+                .s
+                .op(c, "makeDouble.f64", Attr::ReadNone, f64t, 101, &[z, z]);
+            let (head, body, done) = (
+                self.s.m.new_block(),
+                self.s.m.new_block(),
+                self.s.m.new_block(),
+            );
+            self.s.m.terminate(c, Term::Br(head));
+            let m0 = self.s.m.phi(head, i32t);
+            let m1 = self.s.m.phi(head, i32t);
+            let acc = self.s.m.phi(head, f64t);
+            let both = self.s.m.bin(head, Bin::Or, m0, m1);
+            let more = self.s.m.cmp(head, pred::NE, both, z);
+            self.s.m.terminate(head, Term::CondBr(more, body, done));
+
+            let has0 = self.s.m.cmp(body, pred::NE, m0, z);
+            let word = self.s.m.select(body, has0, m0, m1);
+            let bit = self
+                .s
+                .op(body, "unaryBits.i32", Attr::ReadNone, i32t, 32, &[word]);
+            let (one, k32) = (self.s.m.i32(1), self.s.m.i32(32));
+            let clear = self.s.m.bin(body, Bin::Shl, one, bit);
+            let stripped = self.s.m.bin(body, Bin::Xor, word, clear);
+            let m0_next = self.s.m.select(body, has0, stripped, m0);
+            let m1_next = self.s.m.select(body, has0, m1, stripped);
+            let hi_idx = self.s.m.bin(body, Bin::Add, bit, k32);
+            let idx = self.s.m.select(body, has0, bit, hi_idx);
+            let t_lo = self
+                .s
+                .op(body, "waveReadLaneAt.i32", Attr::NoUnwind, i32t, 117, &[lo, idx]);
+            let t_hi = self
+                .s
+                .op(body, "waveReadLaneAt.i32", Attr::NoUnwind, i32t, 117, &[hi, idx]);
+            let term = self
+                .s
+                .op(body, "makeDouble.f64", Attr::ReadNone, f64t, 101, &[t_lo, t_hi]);
+            let acc_next = self.s.m.bin(body, Bin::Add, acc, term);
+            self.s.m.terminate(body, Term::Br(head));
+
+            self.s.m.set_phi(m0, vec![(b0, c), (m0_next, body)]);
+            self.s.m.set_phi(m1, vec![(b1, c), (m1_next, body)]);
+            self.s.m.set_phi(acc, vec![(zero_d, c), (acc_next, body)]);
+            self.cur = done;
+            acc
+        } else {
+            let arg = self
+                .s
+                .op(c, "makeDouble.f64", Attr::ReadNone, f64t, 101, &[lo, hi]);
+            let (k0, k0b) = (self.s.m.i8(0), self.s.m.i8(0));
+            self.s
+                .op(c, "waveActiveOp.f64", Attr::NoUnwind, f64t, 119, &[arg, k0, k0b])
+        };
+        let c = self.cur;
         let split = self
             .s
             .op(c, "splitDouble.f64", Attr::ReadNone, split_ty, 102, &[sum]);
@@ -2199,6 +2256,7 @@ impl<'a> Lower<'a> {
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
         let root_srvs = self.s.root_srvs.iter().map(|r| r.0).collect();
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
+        let heap_tables = self.s.heap_tables.clone();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
         Ok(Lowered {
@@ -2207,6 +2265,7 @@ impl<'a> Lower<'a> {
             root_cbvs,
             root_srvs,
             root_uavs,
+            heap_tables,
             #[cfg(test)]
             nonuniform_handles: self.s.nonuniform_handles,
             #[cfg(test)]
@@ -9313,6 +9372,9 @@ impl<'a> Lower<'a> {
             let width = if wide { 2 } else { 1 };
             let vals = self.vgprs(inst, data, if compare { 2 * width } else { width })?;
             let (ty, component) = if wide {
+                if self.s.sm65 {
+                    return Err("a 64-bit image atomic on SM 6.5");
+                }
                 self.s.flags |= flags::INT64 | flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64;
                 (self.s.m.int(64), 0x107) // one uint64_t in an R32G32_UINT view
             } else {

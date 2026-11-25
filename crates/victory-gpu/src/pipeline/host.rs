@@ -276,6 +276,10 @@ pub(crate) struct Stage {
     /// Root UAVs: one-view tables like the SRVs (or root descriptors with
     /// `VICTORY_ROOT_SRV_DIRECT=1`).
     pub(crate) root_uavs: Vec<(u8, u32)>,
+    /// SM 6.5 unbounded descriptor table covering the bound view heap.
+    pub(crate) heap_views: Option<u32>,
+    /// SM 6.5 unbounded descriptor table covering the bound sampler heap.
+    pub(crate) heap_samplers: Option<u32>,
 }
 
 impl Stage {
@@ -369,6 +373,7 @@ impl HostPipeline {
         // The ranges table parameters point at, alive until the root
         // signature is made.
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+        let mut heap_ranges: Vec<Vec<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
         let mut bound = Vec::new();
         for &(shader, visibility) in &stages {
@@ -379,6 +384,8 @@ impl HostPipeline {
                 root_cbvs: Vec::new(),
                 root_srvs: Vec::new(),
                 root_uavs: Vec::new(),
+                heap_views: None,
+                heap_samplers: None,
             };
             let dwords = t.user_data_dwords();
             if dwords > 0 {
@@ -485,6 +492,69 @@ impl HostPipeline {
                     RegisterSpace: SAMPLER_SPACE,
                     ShaderVisibility: visibility,
                 });
+            }
+            if !t.heap_tables.is_empty() {
+                let views: Vec<D3D12_DESCRIPTOR_RANGE1> = t
+                    .heap_tables
+                    .iter()
+                    .filter(|&&(_, kind)| kind != 3)
+                    .map(|&(space, kind)| D3D12_DESCRIPTOR_RANGE1 {
+                        RangeType: match kind {
+                            1 => D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                            2 => D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
+                            _ => D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                        },
+                        NumDescriptors: u32::MAX,
+                        BaseShaderRegister: 0,
+                        RegisterSpace: space,
+                        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                            | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                        OffsetInDescriptorsFromTableStart: 0,
+                    })
+                    .collect();
+                if !views.is_empty() {
+                    heap_ranges.push(views);
+                    let slice = heap_ranges.last()?;
+                    stage.heap_views = Some(params.len() as u32);
+                    params.push(D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                                NumDescriptorRanges: slice.len() as u32,
+                                pDescriptorRanges: slice.as_ptr(),
+                            },
+                        },
+                        ShaderVisibility: visibility,
+                    });
+                }
+                let samp: Vec<D3D12_DESCRIPTOR_RANGE1> = t
+                    .heap_tables
+                    .iter()
+                    .filter(|&&(_, kind)| kind == 3)
+                    .map(|&(space, _)| D3D12_DESCRIPTOR_RANGE1 {
+                        RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
+                        NumDescriptors: u32::MAX,
+                        BaseShaderRegister: 0,
+                        RegisterSpace: space,
+                        Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE,
+                        OffsetInDescriptorsFromTableStart: 0,
+                    })
+                    .collect();
+                if !samp.is_empty() {
+                    heap_ranges.push(samp);
+                    let slice = heap_ranges.last()?;
+                    stage.heap_samplers = Some(params.len() as u32);
+                    params.push(D3D12_ROOT_PARAMETER1 {
+                        ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                        Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                            DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                                NumDescriptorRanges: slice.len() as u32,
+                                pDescriptorRanges: slice.as_ptr(),
+                            },
+                        },
+                        ShaderVisibility: visibility,
+                    });
+                }
             }
             bound.push(stage);
         }
@@ -802,11 +872,15 @@ fn root_signature(
     samplers: &[D3D12_STATIC_SAMPLER_DESC],
     compute: bool,
 ) -> windows::core::Result<(ID3D12RootSignature, Vec<u8>)> {
-    let input = if compute {
+    let mut flags = if compute {
         D3D12_ROOT_SIGNATURE_FLAG_NONE
     } else {
         D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
     };
+    if victory_shader::emit::host_shader_model() >= 0x66 {
+        flags |= D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+            | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+    }
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: windows::Win32::Graphics::Direct3D12::D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -815,9 +889,7 @@ fn root_signature(
                 pParameters: params.as_ptr(),
                 NumStaticSamplers: samplers.len() as u32,
                 pStaticSamplers: samplers.as_ptr(),
-                Flags: input
-                    | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                    | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                Flags: flags,
             },
         },
     };

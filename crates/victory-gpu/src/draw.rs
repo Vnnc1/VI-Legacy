@@ -959,6 +959,29 @@ impl State {
                     }
                 }
             }
+            for (opt_param, heap_slot, label) in [
+                (stage.heap_views, 0usize, "view"),
+                (stage.heap_samplers, 1usize, "sampler"),
+            ] {
+                if let Some(param) = opt_param {
+                    let h = self.heaps[heap_slot];
+                    let Some(host_heap) =
+                        (h != 0).then(|| crate::descriptor::heap(h as This).host()).flatten()
+                    else {
+                        once!(label, "an SM 6.5 shader reads a heap that is not bound");
+                        return false;
+                    };
+                    let base = host_heap.gpu_handle(0);
+                    // SAFETY: an open list; `host_heap` was bound above via `SetDescriptorHeaps`.
+                    unsafe {
+                        if compute {
+                            l.SetComputeRootDescriptorTable(param, base);
+                        } else {
+                            l.SetGraphicsRootDescriptorTable(param, base);
+                        }
+                    }
+                }
+            }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {

@@ -15,6 +15,58 @@ use crate::dxbc::{Container, FourCC};
 
 pub struct Host {
     pub device: ID3D12Device,
+    pub sm: u32,
+    pub mesh: bool,
+    sm65_tables: std::sync::Mutex<std::collections::HashMap<usize, Vec<(u32, bool)>>>,
+}
+
+/// Probes the default hardware D3D12 adapter's shader model (`0x65` or `0x66`)
+/// and wave size once, so shader emission matches the host GPU even before a
+/// [`Host`] is constructed.
+pub fn probe_default_shader_model() -> u32 {
+    static PROBED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *PROBED.get_or_init(|| unsafe {
+        let mut device: Option<ID3D12Device> = None;
+        if D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).is_err() {
+            return 0x66;
+        }
+        let Some(dev) = device else { return 0x66 };
+        if let Ok(factory) = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            && let Ok(adapter) = factory.EnumAdapterByLuid::<IDXGIAdapter1>(dev.GetAdapterLuid())
+            && let Ok(desc) = adapter.GetDesc1()
+            && (desc.Flags & 2 != 0 || (desc.VendorId == 0x1414 && desc.DeviceId == 0x8c))
+        {
+            return 0x66;
+        }
+        let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        if dev
+            .CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS1,
+                (&raw mut o1).cast(),
+                size_of_val(&o1) as u32,
+            )
+            .is_ok()
+            && o1.WaveLaneCountMax > 0
+        {
+            super::set_host_max_wave(o1.WaveLaneCountMax);
+        }
+        for candidate in [D3D_SHADER_MODEL_6_6, D3D_SHADER_MODEL_6_5] {
+            let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
+                HighestShaderModel: candidate,
+            };
+            if dev
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_SHADER_MODEL,
+                    (&raw mut sm).cast(),
+                    size_of_val(&sm) as u32,
+                )
+                .is_ok()
+            {
+                return (sm.HighestShaderModel.0 as u32).clamp(0x65, 0x66);
+            }
+        }
+        0x66
+    })
 }
 
 /// What the stage declares that a pipeline must match.
@@ -103,23 +155,56 @@ impl Host {
                 }
             }
             let device = device.ok_or("no device")?;
-            let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
-                HighestShaderModel: D3D_SHADER_MODEL_6_6,
-            };
-            device
-                .CheckFeatureSupport(
-                    D3D12_FEATURE_SHADER_MODEL,
-                    (&raw mut sm).cast(),
-                    size_of_val(&sm) as u32,
-                )
-                .map_err(err)?;
-            if sm.HighestShaderModel.0 < D3D_SHADER_MODEL_6_6.0 {
-                return Err(format!(
-                    "the device supports SM {:#x} only",
-                    sm.HighestShaderModel.0
-                ));
+            let mut highest = 0u32;
+            for candidate in [D3D_SHADER_MODEL_6_6, D3D_SHADER_MODEL_6_5] {
+                let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
+                    HighestShaderModel: candidate,
+                };
+                if device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_SHADER_MODEL,
+                        (&raw mut sm).cast(),
+                        size_of_val(&sm) as u32,
+                    )
+                    .is_ok()
+                {
+                    highest = sm.HighestShaderModel.0 as u32;
+                    break;
+                }
             }
-            Ok(Host { device })
+            if highest < D3D_SHADER_MODEL_6_5.0 as u32 {
+                return Err(format!("the device supports SM {highest:#x} only"));
+            }
+            if !warp {
+                super::set_host_shader_model(highest.min(0x66));
+                let mut o1 = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+                if device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS1,
+                        (&raw mut o1).cast(),
+                        size_of_val(&o1) as u32,
+                    )
+                    .is_ok()
+                    && o1.WaveLaneCountMax > 0
+                {
+                    super::set_host_max_wave(o1.WaveLaneCountMax);
+                }
+            }
+            let mut o7 = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
+            let mesh = device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS7,
+                    (&raw mut o7).cast(),
+                    size_of_val(&o7) as u32,
+                )
+                .is_ok()
+                && o7.MeshShaderTier.0 > 0;
+            Ok(Host {
+                device,
+                sm: highest,
+                mesh,
+                sm65_tables: std::sync::Mutex::new(std::collections::HashMap::new()),
+            })
         }
     }
 
@@ -206,6 +291,79 @@ impl Host {
                 });
             }
         }
+        let mut table_ranges: Vec<Vec<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
+        let mut auto_tables: Vec<(u32, bool)> = Vec::new();
+        for &(s, vis) in stages {
+            let views: Vec<D3D12_DESCRIPTOR_RANGE1> = s
+                .heap_tables
+                .iter()
+                .filter(|&&(_, kind)| kind != 3)
+                .map(|&(space, kind)| D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: match kind {
+                        1 => D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                        2 => D3D12_DESCRIPTOR_RANGE_TYPE_CBV,
+                        _ => D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+                    },
+                    NumDescriptors: u32::MAX,
+                    BaseShaderRegister: 0,
+                    RegisterSpace: space,
+                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE
+                        | D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                    OffsetInDescriptorsFromTableStart: 0,
+                })
+                .collect();
+            if !views.is_empty() {
+                table_ranges.push(views);
+                let slice = table_ranges.last().unwrap();
+                auto_tables.push((params.len() as u32, false));
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: slice.len() as u32,
+                            pDescriptorRanges: slice.as_ptr(),
+                        },
+                    },
+                    ShaderVisibility: vis,
+                });
+            }
+            let samp: Vec<D3D12_DESCRIPTOR_RANGE1> = s
+                .heap_tables
+                .iter()
+                .filter(|&&(_, kind)| kind == 3)
+                .map(|&(space, _)| D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
+                    NumDescriptors: u32::MAX,
+                    BaseShaderRegister: 0,
+                    RegisterSpace: space,
+                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE,
+                    OffsetInDescriptorsFromTableStart: 0,
+                })
+                .collect();
+            if !samp.is_empty() {
+                table_ranges.push(samp);
+                let slice = table_ranges.last().unwrap();
+                auto_tables.push((params.len() as u32, true));
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: slice.len() as u32,
+                            pDescriptorRanges: slice.as_ptr(),
+                        },
+                    },
+                    ShaderVisibility: vis,
+                });
+            }
+        }
+        let direct_heaps = self.sm >= D3D_SHADER_MODEL_6_6.0 as u32
+            && super::host_shader_model() >= 0x66
+            && auto_tables.is_empty();
+        let mut flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+        if direct_heaps {
+            flags |= D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
+                | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED;
+        }
         let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
             Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
             Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -214,9 +372,7 @@ impl Host {
                     pParameters: params.as_ptr(),
                     NumStaticSamplers: samplers.len() as u32,
                     pStaticSamplers: samplers.as_ptr(),
-                    Flags: D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT
-                        | D3D12_ROOT_SIGNATURE_FLAG_CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED
-                        | D3D12_ROOT_SIGNATURE_FLAG_SAMPLER_HEAP_DIRECTLY_INDEXED,
+                    Flags: flags,
                 },
             },
         };
@@ -231,7 +387,14 @@ impl Host {
                 blob.GetBufferPointer().cast::<u8>(),
                 blob.GetBufferSize(),
             );
-            self.device.CreateRootSignature(0, bytes).map_err(err)
+            let rs: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes).map_err(err)?;
+            if !auto_tables.is_empty() {
+                self.sm65_tables
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(rs.as_raw() as usize, auto_tables);
+            }
+            Ok(rs)
         }
     }
 
@@ -405,6 +568,9 @@ impl Host {
         ms: &HostShader,
         ps: &HostShader,
     ) -> Result<(ID3D12RootSignature, ID3D12PipelineState), String> {
+        if !self.mesh {
+            return Err("the host GPU has no mesh shaders".into());
+        }
         let root = self.root_signature_for(&[
             (ms, D3D12_SHADER_VISIBILITY_MESH),
             (ps, D3D12_SHADER_VISIBILITY_PIXEL),
@@ -599,6 +765,7 @@ fn stub(pixel: bool, outputs: Vec<SigElement>) -> HostShader {
         root_cbvs: Vec::new(),
         root_srvs: Vec::new(),
         root_uavs: Vec::new(),
+        heap_tables: Vec::new(),
         root_indexed_views: Vec::new(),
     }
 }
@@ -837,6 +1004,22 @@ impl Host {
             };
             list.SetDescriptorHeaps(&[Some(views.clone()), Some(sampler_heap.clone())]);
             list.SetGraphicsRootSignature(root);
+            if let Some(tables) = self
+                .sm65_tables
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(root.as_raw() as usize))
+                .cloned()
+            {
+                for (param, sampler) in tables {
+                    let at = if sampler {
+                        sampler_heap.GetGPUDescriptorHandleForHeapStart()
+                    } else {
+                        views.GetGPUDescriptorHandleForHeapStart()
+                    };
+                    list.SetGraphicsRootDescriptorTable(param, at);
+                }
+            }
             for (param, arg) in &d.roots {
                 match arg {
                     Root::Constants(data) => list.SetGraphicsRoot32BitConstants(
@@ -1362,6 +1545,22 @@ impl Host {
             }
             list.SetDescriptorHeaps(&[Some(views.clone()), Some(samplers.clone())]);
             list.SetComputeRootSignature(root);
+            if let Some(tables) = self
+                .sm65_tables
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&(root.as_raw() as usize))
+                .cloned()
+            {
+                for (param, sampler) in tables {
+                    let at = if sampler {
+                        samplers.GetGPUDescriptorHandleForHeapStart()
+                    } else {
+                        views.GetGPUDescriptorHandleForHeapStart()
+                    };
+                    list.SetComputeRootDescriptorTable(param, at);
+                }
+            }
             for (param, arg) in &d.roots {
                 match arg {
                     Root::Constants(data) => list.SetComputeRoot32BitConstants(

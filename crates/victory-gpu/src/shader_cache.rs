@@ -1,7 +1,6 @@
 //! Translated shaders kept on disk (decision 0003): under the configured
-//! cache folder, keyed by the container's content and by the VIctory build
-//! that translated it (the BLAKE3 of our executable), so a rebuilt
-//! translator never serves an old translation. Entries go through
+//! cache folder, keyed by the container's content, translator schema and
+//! host translation settings. Entries go through
 //! `victory-pipeline`'s content-addressed cache, which writes them
 //! atomically; an entry that does not read back is translated again.
 //!
@@ -44,7 +43,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `diag` builds) share pre-compiled shaders on disk without orphaning cache
 /// entries on unrelated runtime edits. Bump this constant whenever shader
 /// translation semantics change.
-const TRANSLATOR_SCHEMA: &[u8] = b"victory-shader-schema-v2";
+const TRANSLATOR_SCHEMA: &[u8] = b"victory-shader-schema-v3";
 
 ///Shadercache statistics `(hits, misses)` since process start.
 pub fn cache_counts() -> (u64, u64) {

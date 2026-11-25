@@ -29,6 +29,19 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Dwords of the [`SLOT_STRIDES`] buffer: heap indices are clamped to it.
 pub const SLOT_STRIDES_COUNT: u32 = 1 << 21;
 
+/// Title addresses of the buffer views of the view heap by slot, for
+/// console code that reads a descriptor's address out of a table at an
+/// index it computes (ray-tracing structures and the programs that walk
+/// them) and finds no root view to ask the host about. Four dwords per
+/// slot: the title address (low and high), byte length and stride. Slots
+/// without a buffer view read zero. Like [`SLOT_STRIDES`], the host readies the
+/// buffer views of the whole heap when a shader has this root SRV.
+pub const SLOT_VIEWS: u8 = 252;
+/// Slots of the [`SLOT_VIEWS`] buffer (heap indices are clamped to it).
+pub const SLOT_VIEWS_COUNT: u32 = SLOT_STRIDES_COUNT;
+/// Size of the record written by the host and indexed in translated code.
+pub const SLOT_VIEW_BYTES: u32 = size_of::<[u32; 4]>() as u32;
+
 /// Title memory by address (`resource::MEMORY`): console code reads and
 /// writes through raw 40-bit addresses it takes from root constants,
 /// descriptors and other memory (the ray-tracing structure builder and the
@@ -209,7 +222,7 @@ enum ViewRange {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SamplerRange {
-    Immediate(u32),
+    Immediate { lo: u32, hi: u32 },
     Heap { space: u32, cmp: bool },
 }
 
@@ -516,21 +529,23 @@ impl Shader {
         h
     }
 
+    /// The SM 6.5 range ID for a static sampler or a newly allocated pair.
+    fn immediate_range_id(&mut self, lo: u32, hi: u32) -> u32 {
+        if let Some(id) = self.sampler_ranges.iter().position(|r| {
+            matches!(r, SamplerRange::Immediate { lo: first, hi: last } if *first <= lo && hi <= *last)
+        }) {
+            return id as u32;
+        }
+        let id = self.sampler_ranges.len() as u32;
+        self.sampler_ranges.push(SamplerRange::Immediate { lo, hi });
+        id
+    }
+
     /// The handle of immediate sampler `n` (a comparison sampler when its
     /// bit in `cmp_samplers` is set).
     pub fn sampler_handle(&mut self, block: usize, n: u32) -> V {
         if self.sm65 {
-            let id = match self
-                .sampler_ranges
-                .iter()
-                .position(|&r| r == SamplerRange::Immediate(n))
-            {
-                Some(i) => i as u32,
-                None => {
-                    self.sampler_ranges.push(SamplerRange::Immediate(n));
-                    (self.sampler_ranges.len() - 1) as u32
-                }
-            };
+            let id = self.immediate_range_id(n, n);
             let idx = self.m.i32(n);
             return self.create_handle_sm65(block, 3, id, idx, false);
         }
@@ -555,6 +570,40 @@ impl Shader {
         } else {
             0
         };
+        self.annotate(block, h, 14 | cmp, 0)
+    }
+
+    /// A handle to the static sampler at `lo..=hi` picked by `index`: the
+    /// console compiler chooses between two immediate samplers on a branch,
+    /// and D3D12's static sampler registers can be indexed within one range.
+    pub fn sampler_range_handle(&mut self, block: usize, lo: u32, hi: u32, index: V) -> V {
+        if self.sm65 {
+            let id = self.immediate_range_id(lo, hi);
+            return self.create_handle_sm65(block, 3, id, index, true);
+        }
+        let bind = [
+            self.m.i32(lo),
+            self.m.i32(hi),
+            self.m.i32(SAMPLER_SPACE),
+            self.m.i8(3), // sampler
+        ];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        // The index comes from a per-lane branch condition.
+        let f = self.m.bool(true);
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, index, f],
+        );
+        let mut cmp = 0;
+        for n in lo..=hi {
+            if self.cmp_samplers >> n & 1 != 0 {
+                cmp = 0x8000;
+            }
+        }
         self.annotate(block, h, 14 | cmp, 0)
     }
 
@@ -734,9 +783,7 @@ impl Shader {
                 self.cbv_ranges.push(CbvRange::UserData);
             }
             for n in 0..self.samplers {
-                if !self.sampler_ranges.contains(&SamplerRange::Immediate(n)) {
-                    self.sampler_ranges.push(SamplerRange::Immediate(n));
-                }
+                self.immediate_range_id(n, n);
             }
             if !self.cbv_ranges.is_empty()
                 || !self.srv_ranges.is_empty()
@@ -975,14 +1022,18 @@ impl Shader {
                     let mut list = Vec::new();
                     for (idx, r) in self.sampler_ranges.clone().into_iter().enumerate() {
                         let (u, space, lower, count, kind, upper) = match r {
-                            SamplerRange::Immediate(n) => (
-                                one_u,
-                                SAMPLER_SPACE,
-                                n,
-                                1,
-                                (self.cmp_samplers >> n & 1) as u32,
-                                n,
-                            ),
+                            SamplerRange::Immediate { lo, hi } => {
+                                let count = hi - lo + 1;
+                                let u = if count == 1 {
+                                    one_u
+                                } else {
+                                    let arr = self.m.array(count, ty);
+                                    let ptr = self.m.ptr(arr);
+                                    self.m.undef(ptr)
+                                };
+                                let kind = (self.cmp_samplers >> lo & 1) as u32;
+                                (u, SAMPLER_SPACE, lo, count, kind, hi)
+                            }
                             SamplerRange::Heap { space, cmp } => {
                                 (arr_u, space, 0, u32::MAX, u32::from(cmp), u32::MAX)
                             }
@@ -1191,6 +1242,15 @@ impl Shader {
         }
 
         let graphics = self.threads.is_none() || self.mesh.is_some();
+        // DXIL requires every signature element packed into the same row to
+        // share one interpolation mode. Integer / SV_IsFrontFace elements must
+        // stay constant (1); otherwise a read element's mode wins over unread
+        // siblings in the same row.
+        if self.pixel {
+            reconcile_row_interp(&mut self.inputs);
+        } else if graphics {
+            reconcile_row_interp(&mut self.outputs);
+        }
         if graphics {
             // shortcut: every output is declared to depend on every input; the
             // exact sets need a dependence pass. Drivers read this state.
@@ -1442,5 +1502,125 @@ impl Shader {
             list.push(Some(self.m.md_node(ops)));
         }
         Some(self.m.md_node(list))
+    }
+}
+
+/// Ensures elements sharing a signature row declare one DXIL interpolation
+/// mode. Any integer or `SV_IsFrontFace` element forces the row to `constant`
+/// (`1`); otherwise, a used element's mode overrides unread siblings.
+fn reconcile_row_interp(elems: &mut [SigElement]) {
+    let mut row_mode: std::collections::HashMap<u32, (bool, Option<u8>)> =
+        std::collections::HashMap::new();
+    for e in elems.iter() {
+        let Some(row) = e.row else { continue };
+        if e.interp == 0 {
+            continue;
+        }
+        let entry = row_mode.entry(row).or_insert((false, None));
+        if e.kind == 13 || e.comp != 9 {
+            entry.0 = true;
+        } else if e.usage != 0 && entry.1.is_none() {
+            entry.1 = Some(e.interp);
+        }
+    }
+    for e in elems.iter_mut() {
+        let Some(row) = e.row else { continue };
+        if e.interp == 0 {
+            continue;
+        }
+        if let Some(&(force_const, used_mode)) = row_mode.get(&row) {
+            if force_const {
+                e.interp = 1;
+            } else if e.usage == 0
+                && let Some(m) = used_mode
+            {
+                e.interp = m;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn elem(name: &str, kind: u8, comp: u8, interp: u8, row: u32, col: u8, usage: u8) -> SigElement {
+        SigElement {
+            name: name.into(),
+            index: 0,
+            kind,
+            comp,
+            interp,
+            row: Some(row),
+            col,
+            cols: 1,
+            usage,
+            half: false,
+        }
+    }
+
+    #[test]
+    fn sm65_indexed_sampler_keeps_its_nonzero_register_range() {
+        use super::super::bitcode::{Bin, Term};
+        let mut s = Shader::new(true);
+        s.sm65 = true;
+        s.samplers = 3;
+        s.inputs.push(elem("TEXCOORD", 0, 5, 1, 0, 0, 1));
+        s.outputs.push(elem("SV_Target", 16, 9, 0, 0, 0, 1));
+        let b = s.entry;
+        let zero = s.m.i32(0);
+        let col = s.m.i8(0);
+        let vertex = s.m.undef(s.t.i32);
+        let input = s.op(b, "loadInput.i32", Attr::ReadNone, s.t.i32, 4, &[zero, zero, col, vertex]);
+        let one = s.m.i32(1);
+        let bit = s.m.bin(b, Bin::And, input, one);
+        let index = s.m.bin(b, Bin::Add, bit, one);
+        let pair = s.sampler_range_handle(b, 1, 2, index);
+        // A later use of s2 on its own must not declare an overlapping range.
+        s.sampler_handle(b, 2);
+        let texture = s.heap_handle(b, zero, false, false, (2, 0x409));
+        let x = s.m.f32(0);
+        let undef = s.m.undef(s.t.f32);
+        let clamped = s.m.bool(false);
+        let lod = s.op(
+            b, "calculateLOD.f32", Attr::ReadOnly, s.t.f32, 81,
+            &[texture, pair, x, x, undef, clamped],
+        );
+        s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[zero, zero, col, lod]);
+        s.m.terminate(b, Term::Ret);
+        let bytes = s.finish();
+        let container = crate::Container::parse(&bytes).unwrap();
+        let psv = container.part(crate::FourCC::PSV0).unwrap().data;
+        let word = |p: &[u8]| u32::from_le_bytes(p[..4].try_into().unwrap()) as usize;
+        let resources = &psv[4 + word(psv)..];
+        let samplers: Vec<_> = resources[8..]
+            .chunks_exact(word(&resources[4..]))
+            .take(word(resources))
+            .filter(|r| word(r) == 1)
+            .map(|r| (word(&r[8..]), word(&r[12..])))
+            .collect();
+        assert_eq!(samplers, [(1, 2), (0, 0)]);
+        #[cfg(windows)]
+        if let Ok(mut v) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        ) {
+            let mut bytes = bytes;
+            v.validate(&mut bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn reconcile_row_interp_matches_constant_and_used_siblings() {
+        let mut elems = vec![
+            elem("TEXCOORD", 0, 9, 2, 7, 0, 0),
+            elem("SV_IsFrontFace", 13, 5, 1, 7, 1, 1),
+            elem("TEXCOORD", 0, 9, 2, 8, 0, 0),
+            elem("TEXCOORD", 0, 9, 3, 8, 1, 1),
+        ];
+        reconcile_row_interp(&mut elems);
+        assert_eq!(elems[0].interp, 1);
+        assert_eq!(elems[1].interp, 1);
+        assert_eq!(elems[2].interp, 3);
+        assert_eq!(elems[3].interp, 3);
     }
 }

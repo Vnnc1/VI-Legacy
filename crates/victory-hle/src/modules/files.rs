@@ -528,10 +528,71 @@ pub extern "system" fn ReadFile(
     read: *mut u32,
     overlapped: *mut c_void,
 ) -> i32 {
+    #[cfg(feature = "diagnostics")]
+    let trace_read = tracing::enabled!(tracing::Level::TRACE);
+    #[cfg(feature = "diagnostics")]
+    let offset = if trace_read && !overlapped.is_null() {
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+        use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+        use windows_sys::Win32::System::IO::OVERLAPPED;
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        // Snapshot Offset/OffsetHigh before an async completion can reuse the
+        // request. An invalid caller pointer must still reach ReadFile itself.
+        let field = overlapped.wrapping_byte_add(std::mem::offset_of!(OVERLAPPED, Anonymous));
+        let mut offset = 0u64;
+        // SAFETY: the kernel probes the source and fills our eight-byte local.
+        unsafe {
+            let saved = GetLastError();
+            let ok = ReadProcessMemory(
+                GetCurrentProcess(),
+                field,
+                (&raw mut offset).cast(),
+                size_of::<u64>(),
+                std::ptr::null_mut(),
+            );
+            SetLastError(saved);
+            (ok != 0).then_some(offset)
+        }
+    } else {
+        None
+    };
     victory_gpu::kernel_will_write(buffer as usize, len as usize);
-    host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
+    let ok = host!("kernel32.dll", "ReadFile": extern "system" fn(*mut c_void, *mut u8, u32, *mut u32, *mut c_void) -> i32)(
         file, buffer, len, read, overlapped,
-    )
+    );
+    #[cfg(feature = "diagnostics")]
+    if trace_read {
+        use windows_sys::Win32::Foundation::{GetLastError, SetLastError};
+        use windows_sys::Win32::Storage::FileSystem::GetFinalPathNameByHandleW;
+
+        // SAFETY: the host validates the handle. Only a successful synchronous
+        // read supplies a completed count. Preserve the title's Win32 error.
+        unsafe {
+            let last_error = GetLastError();
+            let mut path = [0u16; 512];
+            let n = GetFinalPathNameByHandleW(file, path.as_mut_ptr(), path.len() as u32, 0);
+            let name = path.get(..n as usize).filter(|s| !s.is_empty());
+            let synchronous = overlapped.is_null();
+            let bytes = if synchronous && ok != 0 {
+                read.as_ref().copied()
+            } else {
+                None
+            };
+            tracing::trace!(
+                handle = ?file,
+                path = ?name.map(String::from_utf16_lossy),
+                requested = len,
+                synchronous,
+                ?offset,
+                ?bytes,
+                error = if ok == 0 { last_error } else { 0 },
+                "title ReadFile"
+            );
+            SetLastError(last_error);
+        }
+    }
+    ok
 }
 
 /// The host CRT reads large requests straight into the caller's buffer.

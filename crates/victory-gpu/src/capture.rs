@@ -322,18 +322,132 @@ pub(crate) fn save_read_back(
             return;
         }
     };
+    let len = (f.Height as usize - 1) * f.RowPitch as usize + f.Width as usize * 4;
+    mapped(buffer, len, |rows| {
+        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+    });
+}
+
+/// Reads only bytes backed by the copy (the last row may have no padding).
+fn mapped(buffer: &ID3D12Resource, len: usize, read: impl FnOnce(&[u8])) {
     let mut data = std::ptr::null_mut();
-    // SAFETY: the copy finished (every submission is waited for); the
-    // mapping spans the footprint's rows.
+    // SAFETY: a completed copy into a readback buffer, mapped for reading.
     unsafe {
-        if buffer.Map(0, None, Some(&mut data)).is_err() {
+        if len as u64 > buffer.GetDesc().Width {
+            tracing::warn!(len, "capture exceeds readback buffer");
             return;
         }
-        let len = f.RowPitch as usize * f.Height as usize;
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
-        buffer.Unmap(0, None);
+        let range = D3D12_RANGE { Begin: 0, End: len };
+        if let Err(error) = buffer.Map(0, Some(&range), Some(&mut data)) {
+            tracing::warn!(%error, "cannot map draw capture");
+            return;
+        }
+        if !data.is_null() {
+            read(std::slice::from_raw_parts(data.cast(), len));
+        }
+        buffer.Unmap(0, Some(&D3D12_RANGE::default()));
     }
+}
+
+/// With VICTORY_CAPTURE_DRAW_PS, probe one ordinary DrawInstanced using
+/// this pixel shader per listed recording frame.
+pub(crate) fn draw_ps() -> Option<&'static str> {
+    static PS: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    PS.get_or_init(|| {
+        let hash = std::env::var("VICTORY_CAPTURE_DRAW_PS").ok()?;
+        (hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) && folder().is_some())
+            .then(|| hash.to_ascii_lowercase())
+    }).as_deref()
+}
+
+pub(crate) fn draw_frame(pipeline: crate::object::This) -> Option<u64> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let hash = draw_ps()?;
+    let frame = crate::queue::presented() + 1;
+    if !listed(frame) || LAST.load(Ordering::Relaxed) >= frame {
+        return None;
+    }
+    let pipeline = crate::pipeline::host_pipeline(pipeline)?;
+    (pipeline.stages.iter().any(|s| s.shader.stage == "pixel" && s.shader.hash == hash)
+        && LAST.fetch_max(frame, Ordering::Relaxed) < frame).then_some(frame)
+}
+
+/// The source named by the title and the dynamic CBV actually bound on the PC.
+pub(crate) struct DrawConstant {
+    pub(crate) address: u64,
+    pub(crate) buffer: ID3D12Resource,
+    pub(crate) offset: u64,
+    pub(crate) size: u32,
+}
+
+impl DrawConstant {
+    pub(crate) fn capture(&self, list: &crate::host::HostList, name: String) {
+        let mut guest = vec![0; self.size.min(256) as usize];
+        if crate::host::read_into(self.address as *const u8, &mut guest) {
+            write_input(&format!("{name}-recorded"), &guest);
+        } else {
+            tracing::warn!(%name, "cannot read title constants at draw recording");
+        }
+        draw_buffer(list, name, &self.buffer, self.offset, u64::from(self.size));
+    }
+}
+
+fn write_input(name: &str, bytes: &[u8]) {
+    if let Some(dir) = folder()
+        && let Err(error) = std::fs::write(dir.join(format!("{name}.bin")), bytes)
+    {
+        tracing::warn!(%name, %error, "cannot save draw input");
+    }
+}
+
+/// Snapshot the first 256 bytes of the requested range of a bound GPU buffer.
+pub(crate) fn draw_buffer(list: &crate::host::HostList, name: String, source: &ID3D12Resource, offset: u64, len: u64) {
+    let len = len.min(256);
+    // SAFETY: a live buffer in a readable state and a bounds-checked range.
+    if len == 0 || offset.saturating_add(len) > unsafe { source.GetDesc() }.Width {
+        return;
+    }
+    let Some(buffer) = crate::host::host().and_then(|h| h.read_back_buffer(len)) else { return };
+    list.keep(source);
+    // SAFETY: live buffers in compatible copy states, held until reset.
+    unsafe { list.list.CopyBufferRegion(&buffer, 0, source, offset, len) };
+    list.capture_after(buffer, move |buffer| {
+        mapped(buffer, len as usize, |bytes| write_input(&name, bytes));
+    });
+}
+
+/// RT immediately after the draw, restricted to a single ordinary 8-bit
+/// subresource. Count every pixel before saving the smaller preview.
+pub(crate) fn draw_target(list: &crate::host::HostList, frame: u64, target: crate::object::This) {
+    let Some(texture) = crate::resource::host_made(target) else { return };
+    let Some(host) = crate::host::host() else { return };
+    // SAFETY: a live bound render target.
+    let d = unsafe { texture.GetDesc() };
+    let bgra = match d.Format {
+        DXGI_FORMAT_R8G8B8A8_UNORM | DXGI_FORMAT_R8G8B8A8_UNORM_SRGB => false,
+        DXGI_FORMAT_B8G8R8A8_UNORM | DXGI_FORMAT_B8G8R8A8_UNORM_SRGB => true,
+        _ => return,
+    };
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.DepthOrArraySize != 1 || d.MipLevels != 1 || d.SampleDesc.Count != 1 {
+        return;
+    }
+    crate::list::ensure_state(list, target, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+    let copy = read_back(&host.device, &list.list, texture);
+    crate::list::ensure_state(list, target, D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32);
+    let Some((buffer, footprint)) = copy else { return };
+    list.capture_after(buffer, move |buffer| {
+        let f = footprint.Footprint;
+        let pitch = f.RowPitch as usize;
+        let width = f.Width as usize * 4;
+        mapped(buffer, (f.Height as usize - 1) * pitch + width, |rows| {
+            let nonblack: usize = rows.chunks(pitch).map(|row| {
+                row[..width].chunks_exact(4).filter(|p| p[..3] != [0; 3]).count()
+            }).sum();
+            tracing::info!(frame, width = f.Width, height = f.Height, nonblack, "draw target RGB");
+            save_as(&format!("frame-{frame}-draw-rt"), f.Width, f.Height, pitch, bgra, rows);
+        });
+    });
 }
 
 /// With `VICTORY_DUMP_TARGETS` set: title textures the frames listed in

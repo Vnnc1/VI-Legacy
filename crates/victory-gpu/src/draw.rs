@@ -225,6 +225,12 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), u32>,
+    /// Upload buffer and range in each dynamic constant descriptor. Kept
+    /// alongside fresh_tables so the probe also sees reused descriptors.
+    #[cfg(feature = "diagnostics")]
+    capture_constants: std::collections::HashMap<(usize, u32), crate::capture::DrawConstant>,
+    #[cfg(feature = "diagnostics")]
+    capture_draw: Option<(u64, u32, u32)>, // recording frame, first vertex, count
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -267,6 +273,8 @@ impl State {
             crate::descriptor::release_dynamic(heap, first, n);
         }
         self.fresh_tables.clear();
+        #[cfg(feature = "diagnostics")]
+        self.capture_constants.clear();
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.tables_gone = true;
@@ -854,6 +862,18 @@ impl State {
                 SizeInBytes: v.size,
                 StrideInBytes: v.stride,
             };
+            #[cfg(feature = "diagnostics")]
+            if let Some((frame, first, vertices)) = self.capture_draw
+                && p.inputs.iter().any(|i| i.slot == slot as u32 && !i.per_instance)
+            {
+                let start = u64::from(first) * u64::from(v.stride);
+                let len = (u64::from(vertices) * u64::from(v.stride)).min(u64::from(v.size).saturating_sub(start));
+                tracing::info!(frame, slot, first, stride = v.stride, layout = ?p.inputs, "draw vertex input");
+                if len > 0 {
+                    crate::capture::draw_buffer(list, format!("frame-{frame}-draw-vb{slot}-stride{}", v.stride),
+                        &shadow.buffer, shadow.offset(v.address) + start, len);
+                }
+            }
         }
         // SAFETY: an open list; the views name live host buffers.
         unsafe {
@@ -968,6 +988,18 @@ impl State {
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
                 return false;
+            }
+            #[cfg(feature = "diagnostics")]
+            if let Some((frame, _, _)) = self.capture_draw
+                && stage.shader.stage == "pixel"
+            {
+                for u in t.used.iter().filter(|u| u.kind == ResourceType::Cbv && u.root == RootType::Table) {
+                    let Some(&(_, bytes)) = made.iter().find(|m| m.0 == u.slot) else { continue };
+                    let index = bytes / 32 + u.table_offset_dwords / 8;
+                    if let Some(constant) = self.capture_constants.get(&(self.heaps[0], index)) {
+                        constant.capture(list, format!("frame-{frame}-draw-ps-cbv{}-{}", u.slot, u.table_offset_dwords));
+                    }
+                }
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
@@ -2292,6 +2324,13 @@ impl State {
                         };
                         list.defer_fill(to, address as *const u8, size as usize);
                         host.constant_at(index, gpu, size);
+                        #[cfg(feature = "diagnostics")]
+                        if crate::capture::draw_ps().is_some()
+                            && let Some((buffer, offset)) = list.capture_scratch(gpu, u64::from(size))
+                        {
+                            let constant = crate::capture::DrawConstant { address, buffer, offset, size };
+                            self.capture_constants.insert((self.heaps[0], index), constant);
+                        }
                     }
                     Some(view) => {
                         host.make_at(index, &view);
@@ -2405,10 +2444,20 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
-        let ready = self.prepare(list, false);
-        // A pipeline with the rectangle geometry stage draws the title's
-        // vertices as they are; any other gets its rectangles expanded.
+        // A rectangle geometry stage consumes the original vertices. Only
+        // rectangles expanded on the CPU replace the input buffers below.
         let rects = self.topology == RECTANGLES && !self.completes_rects();
+        #[cfg(feature = "diagnostics")]
+        {
+            self.capture_draw = if !rects && vertices != 0 && instances != 0 {
+                crate::capture::draw_frame(self.pipeline as This).map(|frame| (frame, first, vertices))
+            } else {
+                None
+            };
+        }
+        let ready = self.prepare(list, false);
+        #[cfg(feature = "diagnostics")]
+        let captured = self.capture_draw.take();
         let ran = ready && (!rects || self.rectangles(list, vertices, first));
         if ran {
             // Rectangles were expanded into their own vertex buffers.
@@ -2424,6 +2473,10 @@ impl State {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            #[cfg(feature = "diagnostics")]
+            if let (Some((frame, _, _)), [target]) = (captured, self.targets.as_slice()) {
+                crate::capture::draw_target(list, frame, *target as This);
+            }
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {

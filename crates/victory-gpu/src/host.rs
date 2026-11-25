@@ -1670,6 +1670,8 @@ struct Deferred {
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
     backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    #[cfg(feature = "diagnostics")]
+    captures: Vec<Box<dyn FnOnce() + Send>>,
     /// Whether a step zeroes the indirect-work budget.
     budget_zeroed: bool,
 }
@@ -2718,6 +2720,13 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
+    #[cfg(feature = "diagnostics")]
+    if crate::capture::draw_ps().is_some() {
+        let captures = std::mem::take(&mut list.deferred().captures);
+        for save in captures {
+            save();
+        }
+    }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
         let mut data = std::ptr::null_mut();
         // SAFETY: a read-back buffer of ours, written by the list that has
@@ -5027,6 +5036,24 @@ impl HostList {
     /// the list is reset.
     pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
+    }
+
+    /// Save a diagnostic copy on its first completed submission. Replaying
+    /// the list still needs the buffer named by its GPU commands.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn capture_after(&self, buffer: ID3D12Resource, save: impl FnOnce(&ID3D12Resource) + Send + 'static) {
+        self.keep(&buffer);
+        self.deferred().captures.push(Box::new(move || save(&buffer)));
+    }
+
+    /// Locates a small, scratch-backed constant view by its actual bound VA.
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn capture_scratch(&self, gpu: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
+        let scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+        scratch.chunks.iter().find_map(|(chunk, size)| {
+            let at = gpu.checked_sub(chunk.gpu)?;
+            (at.checked_add(len)? <= *size).then(|| (chunk._buffer.clone(), at))
+        })
     }
 
     /// Stores `what` (`bytes` of it) at `dst` once the list has run.

@@ -792,6 +792,7 @@ fn record_frame_time(frame: u64) {
         last: Instant,
         flushed: Instant,
         draws: u64,
+        copies: [u64; 4],
     }
     static TRACE: OnceLock<Option<Mutex<Trace>>> = OnceLock::new();
     let Some(trace) = TRACE.get_or_init(|| {
@@ -800,9 +801,9 @@ fn record_frame_time(frame: u64) {
             tracing::warn!(%error, "could not create the frame timing trace");
         }).ok()?;
         let mut out = BufWriter::new(file);
-        writeln!(out, "frame,elapsed_us,interval_us,draws").ok()?;
+        writeln!(out, "frame,elapsed_us,interval_us,draws,utc_us,copy_us,copy_bytes,back_us,back_bytes").ok()?;
         let start = Instant::now();
-        Some(Mutex::new(Trace { out, start, last: start, flushed: start, draws: 0 }))
+        Some(Mutex::new(Trace { out, start, last: start, flushed: start, draws: 0, copies: crate::host::buffer_copy_totals() }))
     }) else { return };
     let mut trace = trace.lock().unwrap_or_else(|e| e.into_inner());
     let now = Instant::now();
@@ -812,7 +813,11 @@ fn record_frame_time(frame: u64) {
     let added = draws.saturating_sub(trace.draws);
     trace.last = now;
     trace.draws = draws;
-    let _ = writeln!(trace.out, "{frame},{elapsed},{interval},{added}");
+    let utc = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_micros();
+    let totals = crate::host::buffer_copy_totals();
+    let [copy_us, copy_bytes, back_us, back_bytes] = std::array::from_fn(|i| totals[i].wrapping_sub(trace.copies[i]));
+    trace.copies = totals;
+    let _ = writeln!(trace.out, "{frame},{elapsed},{interval},{added},{utc},{copy_us},{copy_bytes},{back_us},{back_bytes}");
     if (now - trace.flushed).as_secs() >= 1 {
         let _ = trace.out.flush();
         trace.flushed = now;

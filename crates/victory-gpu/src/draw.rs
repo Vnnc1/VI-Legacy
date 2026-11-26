@@ -922,7 +922,7 @@ impl State {
     fn ensure_targets(&self, list: &HostList, pipeline: &HostPipeline) {
         const RENDER_TARGET: u32 = 0x4;
         if pipeline.spatial_scene && self.color0 != 0 {
-            list.spatial_scene(self.color0 as This);
+            list.spatial_scene(self.color0 as This, self.viewports.first());
         }
         for &t in &self.targets {
             crate::list::ensure_state(list, t as This, RENDER_TARGET);

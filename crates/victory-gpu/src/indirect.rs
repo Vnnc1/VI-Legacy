@@ -466,7 +466,13 @@ void main() {
                 }
                 let mut device: Option<ID3D12Device> = None;
                 D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).ok()?;
-                let device = device?;
+                Self::with_device(device?)
+            }
+        }
+
+        fn with_device(device: ID3D12Device) -> Option<Self> {
+            // SAFETY: each command object belongs to this live test device.
+            unsafe {
                 let queue: ID3D12CommandQueue = device
                     .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                         Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
@@ -481,7 +487,7 @@ void main() {
                     .ok()?;
                 let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
                 let event = CreateEventW(None, false, false, None).ok()?;
-                let clamp = make_for(&device).expect("clamp shader must compile on WARP");
+                let clamp = make_for(&device).expect("clamp shader must compile");
                 let worker = compile_cs(&device, WORKER_CS).expect("worker shader must compile");
                 Some(Self {
                     device,
@@ -661,10 +667,39 @@ void main() {
     /// compare before it, also a change back.
     #[test]
     fn warp_card_compare_stores_the_hash_it_made_when_told() {
-        let Some(mut warp) = WarpHarness::new() else {
-            return;
+        if let Some(warp) = WarpHarness::new() {
+            check_card_hash(warp, false, 0);
+        }
+    }
+
+    #[test]
+    fn warp_grouped_card_compare_tracks_skewed_pieces() {
+        if let Some(warp) = WarpHarness::new() {
+            check_card_hash(warp, true, 2368);
+        }
+    }
+
+    #[test]
+    fn native_grouped_card_compare_tracks_skewed_pieces() {
+        let Some(host) = super::host() else { return };
+        // SAFETY: look up the adapter of our live D3D12 device.
+        let adapter = unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(host.device.GetAdapterLuid()).unwrap();
+            adapter.GetDesc1().unwrap()
         };
-        let compare = compile_cs(&warp.device, crate::host::CARD_COMPARE).expect("the card compare must compile on WARP");
+        if adapter.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 {
+            return;
+        }
+        let harness = WarpHarness::with_device(host.device.clone()).expect("GPU test queue");
+        check_card_hash(harness, true, 2368);
+        let n = adapter.Description.iter().position(|&v| v == 0).unwrap_or(adapter.Description.len());
+        eprintln!("grouped buffer comparison verified on {}", String::from_utf16_lossy(&adapter.Description[..n]));
+    }
+
+    fn check_card_hash(mut warp: WarpHarness, grouped: bool, skew: u32) {
+        let source = crate::host::card_compare_source(grouped);
+        let compare = compile_cs(&warp.device, &source).expect("the card compare must compile");
         const PIECE: usize = 64 << 10;
         const PIECES: u32 = 3;
         let size = PIECE * PIECES as usize;
@@ -685,12 +720,11 @@ void main() {
                 }
                 warp.list.SetComputeRootSignature(&compare.root);
                 warp.list.SetPipelineState(&compare.pso);
-                let constants = [0u32, 0, size as u32, PIECES, 0, mode];
-                warp.list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
                 warp.list.SetComputeRootShaderResourceView(1, now_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
-                warp.list.Dispatch(PIECES.div_ceil(64), 1, 1);
+                let span = crate::shadow::CardSpan { from: 0, to: size as u32 - skew, first: 0, pieces: PIECES, skew };
+                crate::host::card_compare_pass(&warp.list, &span, size as u32, 0, mode, grouped);
             }
             warp.submit_and_wait();
             // SAFETY: as above.
@@ -718,6 +752,17 @@ void main() {
         set(content[at]);
         assert_eq!(run(&mut warp, 2), [0, 1, 0]);
         assert_eq!(run(&mut warp, 2), [0, 0, 0]);
+        // Last byte of piece zero and first of piece two exercise the edge
+        // lanes of a short first piece and nonzero offsets into the SRV.
+        let last = PIECE - skew as usize - 1;
+        let third = 2 * PIECE - skew as usize;
+        // SAFETY: both offsets lie in the live mapped test buffer.
+        unsafe {
+            now_ptr.add(last).write_volatile(content[last] ^ 1);
+            now_ptr.add(third).write_volatile(content[third] ^ 1);
+        }
+        assert_eq!(run(&mut warp, 2), [1, 0, 1]);
+        assert_eq!(run(&mut warp, 1), [0, 0, 0]);
     }
 
     /// The clamp compiles with the system's compiler and the host takes it.

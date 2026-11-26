@@ -10,25 +10,118 @@ pub(crate) struct Surface {
     pub(crate) placement: [f32; 4],
 }
 
-/// Optional spatial presentation of the game's linear HDR render target.
+/// Whether spatial presentation of the game's linear HDR render target is enabled.
+pub(crate) fn spatial_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("VICTORY_SPATIAL_SCENE_PS")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .is_some_and(|s| !s.is_empty() && s != "0" && s != "off")
+    })
+}
+
+/// Optional explicit producer shader hashes for spatial HDR presentation.
 /// Select the producer by shader identity, since resources rotate and alias.
 pub(crate) fn spatial_source() -> Option<&'static [String]> {
     static SOURCE: std::sync::OnceLock<Option<Vec<String>>> = std::sync::OnceLock::new();
     SOURCE.get_or_init(|| {
+        if !spatial_enabled() {
+            return None;
+        }
         let setting = std::env::var("VICTORY_SPATIAL_SCENE_PS").ok()?;
         let sources: Vec<_> = setting.split(',').map(str::trim)
             .filter(|s| s.len() == 16 && s.bytes().all(|b| b.is_ascii_hexdigit()))
             .map(str::to_ascii_lowercase).collect();
-        (!sources.is_empty()).then_some(sources)
+        Some(sources)
     }).as_deref()
 }
 
-pub(super) type SceneFrame = (u64, Arc<crate::resource::HostTexture>);
+/// Fallback detection for camera cuts that render the sub-1080p RGBA16F scene
+/// with a pixel shader variant outside the explicit list.
+pub(crate) fn spatial_auto() -> bool {
+    static AUTO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AUTO.get_or_init(|| {
+        spatial_enabled()
+            && std::env::var_os("VICTORY_SPATIAL_SCENE_AUTO").is_none_or(|v| v != "0")
+    })
+}
+
+fn hold_frames() -> u64 {
+    static HOLD: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *HOLD.get_or_init(|| {
+        std::env::var("VICTORY_SPATIAL_HOLD_FRAMES")
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(90)
+    })
+}
+
+fn auto_exposure_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_AUTO_EXPOSURE").is_none_or(|v| v != "0"))
+}
+
+fn exposure_params() -> [f32; 4] {
+    static PARAMS: std::sync::OnceLock<[f32; 4]> = std::sync::OnceLock::new();
+    *PARAMS.get_or_init(|| {
+        let bias = std::env::var("VICTORY_EXPOSURE_BIAS")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0);
+        let mut min_scale = 0.02_f32;
+        let mut max_scale = 32.0_f32;
+        if let Ok(limits) = std::env::var("VICTORY_EXPOSURE_LIMITS") {
+            let parsed: Vec<f32> = limits
+                .split(',')
+                .filter_map(|v| v.trim().parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .collect();
+            if let [lo, hi, ..] = parsed[..]
+                && lo <= hi
+            {
+                min_scale = lo;
+                max_scale = hi;
+            }
+        }
+        let rate = std::env::var("VICTORY_EXPOSURE_RATE")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 1.0)
+            .unwrap_or(0.18);
+        [bias, min_scale, max_scale, rate]
+    })
+}
+
+fn use_reinhard() -> bool {
+    static REINHARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *REINHARD.get_or_init(|| {
+        std::env::var("VICTORY_TONEMAP")
+            .ok()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("reinhard"))
+    })
+}
+
+#[derive(Clone)]
+pub(crate) struct SceneCandidate {
+    pub(crate) image: Arc<crate::resource::HostTexture>,
+    pub(crate) source: Option<[i32; 4]>,
+    pub(crate) explicit: bool,
+}
+
+#[derive(Clone)]
+pub(super) struct SceneFrame {
+    pub(super) frame: u64,
+    pub(super) image: Arc<crate::resource::HostTexture>,
+    pub(super) source: Option<[i32; 4]>,
+}
+
 static SCENE: std::sync::Mutex<Option<SceneFrame>> = std::sync::Mutex::new(None);
 
 pub(super) fn publish_scene(scene: SceneFrame) {
     let mut latest = SCENE.lock().unwrap_or_else(|e| e.into_inner());
-    if latest.as_ref().is_none_or(|(frame, _)| *frame <= scene.0) {
+    if latest.as_ref().is_none_or(|prev| prev.frame <= scene.frame) {
         *latest = Some(scene);
     }
 }
@@ -37,18 +130,31 @@ fn take_scene(frame: u64) -> Option<Surface> {
     let mut current = SCENE.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(feature = "diagnostics")]
     if crate::capture::target_frame(frame) {
-        tracing::info!(frame, rendered = ?current.as_ref().map(|s| s.0), "spatial scene at presentation");
+        tracing::info!(frame, rendered = ?current.as_ref().map(|s| s.frame), "spatial scene at presentation");
     }
-    if current.as_ref().is_none_or(|(n, _)| *n > frame) {
+    let scene = current.as_ref()?;
+    // Allow 1-frame ahead skew when an async submission lands right around FRAMES++,
+    // and hold the last valid 3D scene across UI-only 30 Hz PresentX ticks so
+    // subtitles/cuts do not flash a black 1080p base buffer between world frames.
+    if scene.frame > frame + 1 {
         return None;
     }
-    let (rendered, image) = current.take()?;
-    (rendered == frame).then_some(Surface { image, source: None, placement: [0., 0., 1., 1.] })
+    let age = frame.saturating_sub(scene.frame);
+    if age > hold_frames() {
+        *current = None;
+        return None;
+    }
+    Some(Surface {
+        image: scene.image.clone(),
+        source: scene.source,
+        placement: [0., 0., 1., 1.],
+    })
 }
 
 #[cfg(test)]
 #[test]
 fn compositor_compiles_with_the_runtime_hlsl_compiler() {
+    compile(METER_SHADER, s!("main"), s!("cs_5_1")).expect("HDR auto-exposure metering");
     compile(SHADER, s!("main"), s!("cs_5_1")).expect("SDR and spatial HDR composition");
 }
 
@@ -82,26 +188,102 @@ impl Surface {
     }
 }
 
+const METER_SHADER: &str = r#"
+Texture2D<float4> scene : register(t0);
+RWBuffer<uint> exposure : register(u0);
+SamplerState linearClamp : register(s0);
+cbuffer MeterParams : register(b0) {
+    float4 src0;
+    float biasEv;
+    float minScale;
+    float maxScale;
+    float adaptRate;
+    uint autoOn;
+}
+groupshared float sharedLog[256];
+groupshared float sharedWeight[256];
+groupshared float sharedMax[256];
+
+[RootSignature("DescriptorTable(SRV(t0),UAV(u0)),RootConstants(num32BitConstants=9,b0),StaticSampler(s0,filter=FILTER_MIN_MAG_MIP_LINEAR,addressU=TEXTURE_ADDRESS_CLAMP,addressV=TEXTURE_ADDRESS_CLAMP,addressW=TEXTURE_ADDRESS_CLAMP)")]
+[numthreads(16,16,1)]
+void main(uint3 tid : SV_GroupThreadID, uint idx : SV_GroupIndex) {
+    float2 gridUv = (float2(tid.xy) + 0.5) / 16.0;
+    float2 uv = lerp(src0.xy, src0.zw, gridUv);
+    float3 raw = scene.SampleLevel(linearClamp, uv, 0).rgb;
+    bool valid = all(raw >= 0.0) && all(raw < 65504.0);
+    float3 c = valid ? raw : 0.0;
+    float luma = dot(c, float3(0.2126, 0.7152, 0.0722));
+    float2 centered = gridUv - 0.5;
+    float weight = lerp(1.5, 0.5, saturate(dot(centered, centered) * 2.5));
+    sharedLog[idx] = weight * log2(clamp(luma, 1e-4, 64.0));
+    sharedWeight[idx] = weight;
+    sharedMax[idx] = luma;
+    GroupMemoryBarrierWithGroupSync();
+
+    [unroll]
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (idx < s) {
+            sharedLog[idx] += sharedLog[idx + s];
+            sharedWeight[idx] += sharedWeight[idx + s];
+            sharedMax[idx] = max(sharedMax[idx], sharedMax[idx + s]);
+        }
+        GroupMemoryBarrierWithGroupSync();
+    }
+
+    if (idx != 0u) return;
+    float manual = clamp(exp2(biasEv), minScale, maxScale);
+    if (autoOn == 0u) {
+        exposure[0] = asuint(manual);
+        return;
+    }
+    if (sharedMax[0] < 1e-5) {
+        if (exposure[2] == 0u) {
+            exposure[0] = asuint(manual);
+        }
+        return;
+    }
+    float avgLuma = exp2(sharedLog[0] / max(sharedWeight[0], 1e-4));
+    float key = 0.18 * exp2(biasEv);
+    float target = clamp(key / max(avgLuma, 1e-4), minScale, maxScale);
+    float prev = (exposure[2] != 0u) ? asfloat(exposure[0]) : target;
+    if (!(prev > 0.0 && prev < 65504.0)) prev = target;
+    float diffStops = abs(log2(max(target, 1e-4) / max(prev, 1e-4)));
+    float rate = (exposure[2] == 0u) ? 1.0 : ((diffStops > 2.5) ? max(adaptRate, 0.85) : adaptRate);
+    float adapted = exp2(lerp(log2(max(prev, 1e-4)), log2(max(target, 1e-4)), saturate(rate)));
+    exposure[0] = asuint(clamp(adapted, minScale, maxScale));
+    exposure[1] = asuint(avgLuma);
+    exposure[2] = 1u;
+}
+"#;
+
 const SHADER: &str = r#"
 Texture2D<float4> scene : register(t0);
 Texture2D<float4> ui : register(t1);
+Buffer<uint> exposure : register(t2);
 RWTexture2D<float4> screen : register(u0);
 SamplerState linearClamp : register(s0);
-cbuffer Layout : register(b0) { float4 src0, dst0, src1, dst1; uint linearScene; }
+cbuffer Layout : register(b0) { float4 src0, dst0, src1, dst1; uint flags; }
 float4 plane(Texture2D<float4> image, float2 uv, float4 src, float4 dst) {
     if (any(uv < dst.xy) || any(uv >= dst.zw)) return 0;
     return image.SampleLevel(linearClamp, lerp(src.xy, src.zw, (uv-dst.xy)/(dst.zw-dst.xy)), 0);
 }
-[RootSignature("DescriptorTable(SRV(t0,numDescriptors=2),UAV(u0)),RootConstants(num32BitConstants=17,b0),StaticSampler(s0,filter=FILTER_MIN_MAG_MIP_LINEAR,addressU=TEXTURE_ADDRESS_CLAMP,addressV=TEXTURE_ADDRESS_CLAMP,addressW=TEXTURE_ADDRESS_CLAMP)")]
+float3 aces_filmic(float3 x) {
+    const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
+    return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
+}
+[RootSignature("DescriptorTable(SRV(t0,numDescriptors=3),UAV(u0)),RootConstants(num32BitConstants=17,b0),StaticSampler(s0,filter=FILTER_MIN_MAG_MIP_LINEAR,addressU=TEXTURE_ADDRESS_CLAMP,addressV=TEXTURE_ADDRESS_CLAMP,addressW=TEXTURE_ADDRESS_CLAMP)")]
 [numthreads(8,8,1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint w,h; screen.GetDimensions(w,h);
     if (id.x>=w || id.y>=h) return;
     float2 uv = (float2(id.xy)+0.5)/float2(w,h);
     float4 base = plane(scene, uv, src0, dst0);
-    if (linearScene) {
-        float3 radiance = max(base.rgb, 0);
-        float3 mapped = radiance / (1 + radiance);
+    if ((flags & 1u) != 0u) {
+        float scale = asfloat(exposure[0]);
+        if (!(scale > 0.0 && scale < 65504.0)) scale = 1.0;
+        float3 clean = (all(base.rgb >= 0.0) && all(base.rgb < 65504.0)) ? base.rgb : 0.0;
+        float3 radiance = clean * scale;
+        float3 mapped = ((flags & 2u) != 0u) ? (radiance / (1.0 + radiance)) : aces_filmic(radiance);
         base.rgb = max(1.055 * pow(mapped, 1.0/2.4) - 0.055, 0);
         base.rgb = lerp(12.92 * mapped, base.rgb, step(0.0031308, mapped));
     }
@@ -111,9 +293,12 @@ void main(uint3 id : SV_DispatchThreadID) {
 "#;
 
 pub(super) struct Compositor {
+    meter_root: ID3D12RootSignature,
+    meter_pipeline: ID3D12PipelineState,
     root: ID3D12RootSignature,
     pipeline: ID3D12PipelineState,
     views: ID3D12DescriptorHeap,
+    exposure: ID3D12Resource,
     output: ID3D12Resource,
     list: HostList,
     size: (u64, u32),
@@ -121,10 +306,21 @@ pub(super) struct Compositor {
 
 impl Compositor {
     fn new(host: &Host, size: (u64, u32)) -> Result<Self> {
+        let meter_code = compile(METER_SHADER, s!("main"), s!("cs_5_1"))?;
         let code = compile(SHADER, s!("main"), s!("cs_5_1"))?;
         let device = &host.device;
         // SAFETY: descriptions refer to live data through each creation.
         unsafe {
+            let meter_root: ID3D12RootSignature = device.CreateRootSignature(0, &meter_code)?;
+            let meter_pipeline =
+                device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&meter_root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: meter_code.as_ptr().cast(),
+                        BytecodeLength: meter_code.len(),
+                    },
+                    ..Default::default()
+                })?;
             let root: ID3D12RootSignature = device.CreateRootSignature(0, &code)?;
             let pipeline =
                 device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
@@ -137,18 +333,39 @@ impl Compositor {
                 })?;
             let views = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 3,
+                NumDescriptors: 6,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })?;
-            let mut output = None;
+            let default_heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                CreationNodeMask: 1,
+                VisibleNodeMask: 1,
+                ..Default::default()
+            };
+            let mut exposure = None;
             device.CreateCommittedResource(
-                &D3D12_HEAP_PROPERTIES {
-                    Type: D3D12_HEAP_TYPE_DEFAULT,
-                    CreationNodeMask: 1,
-                    VisibleNodeMask: 1,
+                &default_heap,
+                D3D12_HEAP_FLAG_NONE,
+                &D3D12_RESOURCE_DESC {
+                    Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                    Width: 16,
+                    Height: 1,
+                    DepthOrArraySize: 1,
+                    MipLevels: 1,
+                    Format: DXGI_FORMAT_UNKNOWN,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                    Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
                     ..Default::default()
                 },
+                D3D12_RESOURCE_STATE_COMMON,
+                None,
+                &mut exposure,
+            )?;
+            let mut output = None;
+            device.CreateCommittedResource(
+                &default_heap,
                 D3D12_HEAP_FLAG_NONE,
                 &D3D12_RESOURCE_DESC {
                     Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -171,9 +388,12 @@ impl Compositor {
             let list = host.new_list()?;
             list.close();
             Ok(Self {
+                meter_root,
+                meter_pipeline,
                 root,
                 pipeline,
                 views,
+                exposure: exposure.unwrap(),
                 output: output.unwrap(),
                 list,
                 size,
@@ -186,11 +406,14 @@ impl Compositor {
         unsafe {
             self.list.reset();
             let list = &self.list.list;
-            let mut slot = self.views.GetCPUDescriptorHandleForHeapStart();
+            let cpu_base = self.views.GetCPUDescriptorHandleForHeapStart();
+            let gpu_base = self.views.GetGPUDescriptorHandleForHeapStart();
             let stride = host
                 .device
                 .GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV)
                 as usize;
+            let cpu_at = |idx: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_base.ptr + idx * stride };
+            let gpu_at = |idx: usize| D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu_base.ptr + (idx * stride) as u64 };
             let mut constants = [[[0.; 4]; 2]; 2];
             let mut restore = Vec::with_capacity(3);
             for (i, plane) in planes.into_iter().enumerate() {
@@ -208,8 +431,10 @@ impl Compositor {
                         },
                     },
                 };
-                host.device.CreateShaderResourceView(tex, Some(&view), slot);
-                slot.ptr += stride;
+                host.device.CreateShaderResourceView(tex, Some(&view), cpu_at(2 + i));
+                if i == 0 && linear_scene {
+                    host.device.CreateShaderResourceView(tex, Some(&view), cpu_at(0));
+                }
                 let before =
                     D3D12_RESOURCE_STATES(plane.image.state.load(Ordering::Relaxed) as i32);
                 let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
@@ -218,18 +443,81 @@ impl Compositor {
                     restore.push(transition(tex, read, before));
                 }
             }
-            host.device
-                .CreateUnorderedAccessView(&self.output, None, None, slot);
+            let exp_uav = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        NumElements: 4,
+                        ..Default::default()
+                    },
+                },
+            };
+            let exp_srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        NumElements: 4,
+                        ..Default::default()
+                    },
+                },
+            };
+            host.device.CreateUnorderedAccessView(&self.exposure, None, Some(&exp_uav), cpu_at(1));
+            host.device.CreateShaderResourceView(&self.exposure, Some(&exp_srv), cpu_at(4));
+            host.device.CreateUnorderedAccessView(&self.output, None, None, cpu_at(5));
+
             let common = D3D12_RESOURCE_STATE_COMMON;
             let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-            list.ResourceBarrier(&[transition(&self.output, common, uav)]);
+            let srv = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
+
+            if linear_scene {
+                let [bias, min_s, max_s, rate] = exposure_params();
+                let src0 = constants[0][0];
+                let meter_consts: [u32; 9] = [
+                    src0[0].to_bits(),
+                    src0[1].to_bits(),
+                    src0[2].to_bits(),
+                    src0[3].to_bits(),
+                    bias.to_bits(),
+                    min_s.to_bits(),
+                    max_s.to_bits(),
+                    rate.to_bits(),
+                    u32::from(auto_exposure_enabled()),
+                ];
+                list.ResourceBarrier(&[transition(&self.exposure, common, uav)]);
+                list.SetComputeRootSignature(&self.meter_root);
+                list.SetPipelineState(&self.meter_pipeline);
+                list.SetComputeRootDescriptorTable(0, gpu_at(0));
+                list.SetComputeRoot32BitConstants(1, 9, meter_consts.as_ptr().cast(), 0);
+                list.Dispatch(1, 1, 1);
+                list.ResourceBarrier(&[
+                    D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                pResource: std::mem::transmute_copy(&self.exposure),
+                            }),
+                        },
+                        ..Default::default()
+                    },
+                    transition(&self.exposure, uav, srv),
+                ]);
+            } else {
+                list.ResourceBarrier(&[transition(&self.exposure, common, srv)]);
+            }
+
+            let flags = u32::from(linear_scene) | (u32::from(use_reinhard()) << 1);
+            list.ResourceBarrier(&[transition(&self.output, common, uav)]);
             list.SetComputeRootSignature(&self.root);
             list.SetPipelineState(&self.pipeline);
-            list.SetComputeRootDescriptorTable(0, self.views.GetGPUDescriptorHandleForHeapStart());
+            list.SetComputeRootDescriptorTable(0, gpu_at(2));
             list.SetComputeRoot32BitConstants(1, 16, constants.as_ptr().cast(), 0);
-            list.SetComputeRoot32BitConstant(1, u32::from(linear_scene), 16);
+            list.SetComputeRoot32BitConstant(1, flags, 16);
             list.Dispatch((self.size.0 as u32).div_ceil(8), self.size.1.div_ceil(8), 1);
+            restore.push(transition(&self.exposure, srv, common));
             restore.push(transition(&self.output, uav, common));
             list.ResourceBarrier(&restore);
             self.list.close();
@@ -272,7 +560,7 @@ impl Host {
             *state = Some(Compositor::new(self, size)?);
         }
         let compositor = state.as_ref().unwrap();
-        let spatial = spatial_source().and_then(|_| take_scene(frame));
+        let spatial = spatial_enabled().then(|| take_scene(frame)).flatten();
         if let Some(scene) = &spatial {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| {
@@ -291,5 +579,246 @@ impl Host {
             D3D12_RESOURCE_STATE_COMMON.0 as u32,
             frame,
         ))
+    }
+}
+
+#[cfg(test)]
+mod auto_exposure_tests {
+    use super::*;
+
+    fn f32_to_f16(v: f32) -> u16 {
+        let b = v.to_bits();
+        let sign = ((b >> 16) & 0x8000) as u16;
+        let exp = ((b >> 23) & 0xff) as i32 - 127 + 15;
+        let mant = b & 0x007f_ffff;
+        if exp <= 0 {
+            return sign;
+        }
+        if exp >= 31 {
+            return sign | 0x7c00;
+        }
+        sign | ((exp as u16) << 10) | ((mant >> 13) as u16)
+    }
+
+    #[test]
+    fn dark_hdr_scene_is_lifted_and_bright_sky_rolls_off_on_gpu() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let compositor = Compositor::new(host, (16, 16)).expect("compositor");
+        let make_tex = |format: DXGI_FORMAT| -> Arc<crate::resource::HostTexture> {
+            let mut tex: Option<ID3D12Resource> = None;
+            // SAFETY: valid 16x16 texture descriptor.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            CreationNodeMask: 1,
+                            VisibleNodeMask: 1,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: 16,
+                            Height: 16,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: format,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut tex,
+                    )
+                    .unwrap();
+            }
+            Arc::new(crate::resource::HostTexture::new(
+                tex.unwrap(),
+                D3D12_RESOURCE_STATE_COPY_DEST.0 as u32,
+            ))
+        };
+
+        let hdr = make_tex(DXGI_FORMAT_R16G16B16A16_FLOAT);
+        let ui = make_tex(DXGI_FORMAT_R8G8B8A8_UNORM);
+        let (upload, upload_ptr) = host.upload_buffer(16 * 256).unwrap();
+        let readback: ID3D12Resource = {
+            let mut rb: Option<ID3D12Resource> = None;
+            // SAFETY: valid readback buffer.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_READBACK,
+                            CreationNodeMask: 1,
+                            VisibleNodeMask: 1,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: 16 * 256,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT_UNKNOWN,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut rb,
+                    )
+                    .unwrap();
+            }
+            rb.unwrap()
+        };
+
+        // Initialize UI plane to transparent zeros.
+        unsafe {
+            std::ptr::write_bytes(upload_ptr, 0, 16 * 256);
+            let list = host.new_list().unwrap();
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&ui.texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&upload),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                            Width: 16,
+                            Height: 16,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            list.list.ResourceBarrier(&[transition(
+                &ui.texture,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+            list.close();
+            host.execute(&[&list]);
+            ui.state.store(D3D12_RESOURCE_STATE_COMMON.0 as u32, Ordering::Relaxed);
+        }
+
+        let eval_radiance = |radiance: f32| -> u8 {
+            let half = f32_to_f16(radiance);
+            let one = f32_to_f16(1.0);
+            unsafe {
+                for y in 0..16usize {
+                    let row = upload_ptr.add(y * 256).cast::<u16>();
+                    for x in 0..16usize {
+                        *row.add(x * 4) = half;
+                        *row.add(x * 4 + 1) = half;
+                        *row.add(x * 4 + 2) = half;
+                        *row.add(x * 4 + 3) = one;
+                    }
+                }
+                let list = host.new_list().unwrap();
+                let prev = D3D12_RESOURCE_STATES(hdr.state.load(Ordering::Relaxed) as i32);
+                if prev != D3D12_RESOURCE_STATE_COPY_DEST {
+                    list.list.ResourceBarrier(&[transition(&hdr.texture, prev, D3D12_RESOURCE_STATE_COPY_DEST)]);
+                }
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&hdr.texture),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&upload),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                                Width: 16,
+                                Height: 16,
+                                Depth: 1,
+                                RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                list.list.ResourceBarrier(&[transition(
+                    &hdr.texture,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+                list.close();
+                host.execute(&[&list]);
+                hdr.state.store(D3D12_RESOURCE_STATE_COMMON.0 as u32, Ordering::Relaxed);
+            }
+            let s0 = Surface { image: hdr.clone(), source: None, placement: [0., 0., 1., 1.] };
+            let s1 = Surface { image: ui.clone(), source: None, placement: [0., 0., 1., 1.] };
+            compositor.compose(host, [&s0, &s1], true);
+
+            unsafe {
+                let list = host.new_list().unwrap();
+                list.list.ResourceBarrier(&[transition(
+                    &compositor.output,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&compositor.output),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&readback),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                Width: 16,
+                                Height: 16,
+                                Depth: 1,
+                                RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                list.list.ResourceBarrier(&[transition(
+                    &compositor.output,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+                list.close();
+                host.execute(&[&list]);
+                let mut ptr = std::ptr::null_mut();
+                readback.Map(0, None, Some(&mut ptr)).unwrap();
+                let val = *ptr.cast::<u8>();
+                readback.Unmap(0, None);
+                val
+            }
+        };
+
+        // 1) Night radiance (-5.5 EV ~ 0.005): without auto-exposure this was 14/255 (~black);
+        //    with GPU auto-exposure + ACES it lifts into clear midtones (> 85/255).
+        let night = eval_radiance(0.005);
+        assert!(night >= 85 && night <= 160, "expected dark night scene to lift into midtones, got {night}");
+
+        // 2) Sudden cut to bright daylight (8.0 radiance): scene-cut snap + ACES roll-off keeps
+        //    detail below hard clip (< 245/255) after adaptation settles.
+        let _ = eval_radiance(8.0);
+        let day = eval_radiance(8.0);
+        assert!(day >= 120 && day < 245, "expected bright scene to roll off without clipping, got {day}");
     }
 }

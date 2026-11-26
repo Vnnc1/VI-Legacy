@@ -1743,7 +1743,7 @@ struct Deferred {
     constant_snapshots: std::collections::HashMap<(u64, u64), u64>,
     constant_descriptors: bool,
     constant_submission: u64,
-    spatial_scene: Option<std::sync::Arc<crate::resource::HostTexture>>,
+    spatial_scene: Option<display::SceneCandidate>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -4229,12 +4229,27 @@ impl Host {
         }
         let prepared = std::time::Instant::now();
         // Scene and compositor commands share this ordered native queue.
-        // Publish the last producer in submission order while holding its lock.
+        // Publish the last explicit producer (or fallback auto-producer when a
+        // camera cut uses another shader variant) in submission order while holding its lock.
         // Waiting for the CPU readback worker would miss the following present.
-        if display::spatial_source().is_some()
-            && let Some(image) = runs.iter().rev().find_map(|list| list.deferred().spatial_scene.clone())
-        {
-            display::publish_scene((crate::queue::presented() + 1, image));
+        if display::spatial_enabled() {
+            let chosen = runs
+                .iter()
+                .rev()
+                .filter_map(|list| list.deferred().spatial_scene.clone())
+                .find(|c| c.explicit)
+                .or_else(|| {
+                    runs.iter()
+                        .rev()
+                        .find_map(|list| list.deferred().spatial_scene.clone())
+                });
+            if let Some(candidate) = chosen {
+                display::publish_scene(display::SceneFrame {
+                    frame: crate::queue::presented() + 1,
+                    image: candidate.image,
+                    source: candidate.source,
+                });
+            }
         }
         if late {
             *submitted += 1;
@@ -5240,7 +5255,13 @@ impl HostList {
         self.deferred().captures.push(Box::new(move || save(&buffer)));
     }
 
-    pub(crate) fn spatial_scene(&self, target: crate::object::This, viewport: Option<&D3D12_VIEWPORT>) {
+    pub(crate) fn spatial_scene(
+        &self,
+        target: crate::object::This,
+        viewport: Option<&D3D12_VIEWPORT>,
+        explicit: bool,
+        shader_hash: Option<&str>,
+    ) {
         let Some(image) = crate::resource::host_copy(target) else { return };
         // SAFETY: the copy holds the native texture alive.
         let d = unsafe { image.texture.GetDesc() };
@@ -5248,13 +5269,48 @@ impl HostList {
             && d.DepthOrArraySize == 1 && d.SampleDesc.Count == 1
             && !d.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
         {
+            let mut source = None;
             if let Some(v) = viewport {
-                static FIRST: std::sync::Once = std::sync::Once::new();
-                FIRST.call_once(|| tracing::info!(target_width = d.Width, target_height = d.Height,
-                    viewport_left = v.TopLeftX, viewport_top = v.TopLeftY,
-                    viewport_width = v.Width, viewport_height = v.Height, "HDR producer raster viewport"));
+                let (l, t) = (v.TopLeftX.round().max(0.0) as i32, v.TopLeftY.round().max(0.0) as i32);
+                let (r, b) = (
+                    (v.TopLeftX + v.Width).round().clamp(1.0, d.Width as f32) as i32,
+                    (v.TopLeftY + v.Height).round().clamp(1.0, d.Height as f32) as i32,
+                );
+                if !explicit {
+                    let (vw, vh) = ((r - l).max(0) as u32, (b - t).max(0) as u32);
+                    // Sub-1080p ~16:9 linear HDR scene target (e.g. 1280x720 or 960x540).
+                    let scene_shaped = vw >= 640
+                        && (360..1080).contains(&vh)
+                        && (vw * 9).abs_diff(vh * 16) <= 18;
+                    if !scene_shaped {
+                        return;
+                    }
+                    if let Some(ps) = shader_hash {
+                        static SEEN_AUTO: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
+                        let mut seen = SEEN_AUTO.lock().unwrap_or_else(|e| e.into_inner());
+                        if seen.get_or_insert_with(Default::default).insert(ps.to_owned()) {
+                            tracing::info!(ps, target_width = d.Width, target_height = d.Height,
+                                viewport_width = vw, viewport_height = vh,
+                                "auto-captured fallback HDR scene producer on camera cut");
+                        }
+                    }
+                }
+                if l > 0 || t > 0 || r < d.Width as i32 || b < d.Height as i32 {
+                    source = Some([l, t, r, b]);
+                }
+                if explicit {
+                    static FIRST: std::sync::Once = std::sync::Once::new();
+                    FIRST.call_once(|| tracing::info!(target_width = d.Width, target_height = d.Height,
+                        viewport_left = v.TopLeftX, viewport_top = v.TopLeftY,
+                        viewport_width = v.Width, viewport_height = v.Height, "HDR producer raster viewport"));
+                }
+            } else if !explicit {
+                return;
             }
-            self.deferred().spatial_scene = Some(image);
+            let mut deferred = self.deferred();
+            if explicit || deferred.spatial_scene.as_ref().is_none_or(|prev| !prev.explicit) {
+                deferred.spatial_scene = Some(display::SceneCandidate { image, source, explicit });
+            }
         }
     }
 

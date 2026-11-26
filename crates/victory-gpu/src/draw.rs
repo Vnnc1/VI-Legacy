@@ -17,7 +17,7 @@ use crate::descriptor::View;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
 use windows::Win32::Graphics::Direct3D12::*;
-use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
 use windows::core::Interface;
 
 use crate::host::HostList;
@@ -611,11 +611,24 @@ impl State {
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
+        let mut padded_depth = false;
         let dsv = crate::descriptor::dsv_record(depth).and_then(|record| {
             let texture = crate::resource::host_resource(record.resource)?;
             let dsv_desc = record.depth_desc();
             let (dsv_w, dsv_h) = dsv_extent(texture, dsv_desc.as_ref());
             if max_rtv.0 > 0 && (dsv_w < max_rtv.0 || dsv_h < max_rtv.1) {
+                if let Some(padded) = padded_small_dsv(
+                    host,
+                    list,
+                    record.resource,
+                    texture,
+                    dsv_desc.as_ref(),
+                    (dsv_w, dsv_h),
+                    max_rtv,
+                ) {
+                    padded_depth = true;
+                    return Some(padded);
+                }
                 once!(
                     rtv_w = max_rtv.0,
                     rtv_h = max_rtv.1,
@@ -634,6 +647,30 @@ impl State {
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, dsv_desc.as_ref()))
         });
+        if padded_depth {
+            self.host_pipeline = 0;
+            self.host_roots[0] = 0;
+            self.host_heaps = [0; 2];
+            if self.topology_set {
+                self.set_topology(list, self.topology);
+            }
+            if !self.viewports.is_empty() {
+                crate::draw::viewports(list, &self.viewports);
+            }
+            if !self.scissors.is_empty() {
+                let rects = self.scissors.clone();
+                self.set_scissors(list, &rects);
+            }
+            if let Some(factor) = self.blend {
+                crate::draw::blend_factor(list, Some(&factor));
+            }
+            if let Some(reference) = self.stencil {
+                crate::draw::stencil_ref(list, reference);
+            }
+            if let Some([min, max]) = self.depth_bounds {
+                crate::draw::depth_bounds(list, min, max);
+            }
+        }
         // SAFETY: an open list; the views were just made.
         unsafe {
             list.list.OMSetRenderTargets(
@@ -921,8 +958,20 @@ impl State {
     /// Transitions bound render targets and depth target to their draw states.
     fn ensure_targets(&self, list: &HostList, pipeline: &HostPipeline) {
         const RENDER_TARGET: u32 = 0x4;
-        if pipeline.spatial_scene && self.color0 != 0 {
-            list.spatial_scene(self.color0 as This, self.viewports.first());
+        if self.color0 != 0 {
+            let ps_hash = pipeline
+                .stages
+                .iter()
+                .find(|s| s.shader.stage == "pixel")
+                .map(|s| s.shader.hash.as_str());
+            if pipeline.spatial_scene {
+                list.spatial_scene(self.color0 as This, self.viewports.first(), true, ps_hash);
+            } else if crate::host::display::spatial_auto()
+                && self.targets.len() == 1
+                && !pipeline.compute
+            {
+                list.spatial_scene(self.color0 as This, self.viewports.first(), false, ps_hash);
+            }
         }
         for &t in &self.targets {
             crate::list::ensure_state(list, t as This, RENDER_TARGET);
@@ -3530,4 +3579,345 @@ pub(crate) fn depth_bounds(list: &HostList, min: f32, max: f32) {
         // SAFETY: an open list on a device that supports depth bounds.
         unsafe { l1.OMSetDepthBounds(min, max) };
     }
+}
+
+struct DepthPadPass {
+    root: ID3D12RootSignature,
+    vs: Vec<u8>,
+    ps: Vec<u8>,
+    views: ID3D12DescriptorHeap,
+    step: usize,
+    next: std::sync::atomic::AtomicU32,
+    psos: std::sync::Mutex<std::collections::HashMap<i32, ID3D12PipelineState>>,
+}
+
+// SAFETY: D3D12 COM objects are thread-safe.
+unsafe impl Send for DepthPadPass {}
+// SAFETY: as above.
+unsafe impl Sync for DepthPadPass {}
+
+const DEPTH_PAD_SLOTS: u32 = 256;
+
+const DEPTH_PAD_HLSL: &str = r#"
+#define RS "DescriptorTable(SRV(t0))"
+Texture2D<float> srcDepth : register(t0);
+[RootSignature(RS)]
+float4 vs_main(uint vid : SV_VertexID) : SV_Position {
+    float2 uv = float2((vid << 1) & 2, vid & 2);
+    return float4(uv * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+}
+[RootSignature(RS)]
+float ps_main(float4 pos : SV_Position) : SV_Depth {
+    return srcDepth.Load(int3(int2(pos.xy), 0));
+}
+"#;
+
+impl DepthPadPass {
+    fn get(device: &ID3D12Device) -> Option<&'static Self> {
+        static PASS: std::sync::OnceLock<Option<DepthPadPass>> = std::sync::OnceLock::new();
+        PASS.get_or_init(|| Self::new(device).ok()).as_ref()
+    }
+
+    fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        let compile = |entry: windows::core::PCSTR, target: windows::core::PCSTR| -> windows::core::Result<Vec<u8>> {
+            let mut blob: Option<ID3DBlob> = None;
+            // SAFETY: static HLSL source and valid output pointer.
+            unsafe {
+                D3DCompile(
+                    DEPTH_PAD_HLSL.as_ptr().cast(),
+                    DEPTH_PAD_HLSL.len(),
+                    windows::core::s!("depth_pad"),
+                    None,
+                    None,
+                    entry,
+                    target,
+                    0,
+                    0,
+                    &mut blob,
+                    None,
+                )?;
+                let b = blob.ok_or_else(windows::core::Error::empty)?;
+                Ok(std::slice::from_raw_parts(b.GetBufferPointer().cast::<u8>(), b.GetBufferSize()).to_vec())
+            }
+        };
+        let vs = compile(windows::core::s!("vs_main"), windows::core::s!("vs_5_1"))?;
+        let ps = compile(windows::core::s!("ps_main"), windows::core::s!("ps_5_1"))?;
+        // SAFETY: embedded root signature and standard descriptor heap creation.
+        unsafe {
+            let root: ID3D12RootSignature = device.CreateRootSignature(0, &vs)?;
+            let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: DEPTH_PAD_SLOTS,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                NodeMask: 0,
+            })?;
+            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            Ok(Self {
+                root,
+                vs,
+                ps,
+                views,
+                step,
+                next: std::sync::atomic::AtomicU32::new(0),
+                psos: std::sync::Mutex::new(std::collections::HashMap::new()),
+            })
+        }
+    }
+
+    fn pso(&self, device: &ID3D12Device, dsv_format: i32) -> Option<ID3D12PipelineState> {
+        let mut map = self.psos.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pso) = map.get(&dsv_format) {
+            return Some(pso.clone());
+        }
+        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            // SAFETY: borrowed root signature lives in static `DepthPadPass`.
+            pRootSignature: unsafe { std::mem::transmute_copy(&self.root) },
+            VS: D3D12_SHADER_BYTECODE { pShaderBytecode: self.vs.as_ptr().cast(), BytecodeLength: self.vs.len() },
+            PS: D3D12_SHADER_BYTECODE { pShaderBytecode: self.ps.as_ptr().cast(), BytecodeLength: self.ps.len() },
+            BlendState: D3D12_BLEND_DESC::default(),
+            SampleMask: u32::MAX,
+            RasterizerState: D3D12_RASTERIZER_DESC {
+                FillMode: D3D12_FILL_MODE_SOLID,
+                CullMode: D3D12_CULL_MODE_NONE,
+                DepthClipEnable: true.into(),
+                ..Default::default()
+            },
+            DepthStencilState: D3D12_DEPTH_STENCIL_DESC {
+                DepthEnable: true.into(),
+                DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
+                DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+                ..Default::default()
+            },
+            PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
+            NumRenderTargets: 0,
+            DSVFormat: DXGI_FORMAT(dsv_format),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        // SAFETY: valid graphics PSO descriptor.
+        let pso: ID3D12PipelineState = unsafe { device.CreateGraphicsPipelineState(&desc) }.ok()?;
+        map.insert(dsv_format, pso.clone());
+        Some(pso)
+    }
+}
+
+struct PaddedDsvEntry {
+    texture: ID3D12Resource,
+    state: std::sync::atomic::AtomicI32,
+}
+
+fn depth_pad_formats(tex_format: i32, view_desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>) -> Option<(i32, i32)> {
+    let fmt = match view_desc.map(|d| d.Format.0).unwrap_or(0) {
+        0 => tex_format,
+        f => f,
+    };
+    match (tex_format, fmt) {
+        (19 | 20, _) | (_, 20) => Some((20, 21)), // D32_FLOAT_S8X24_UINT, R32_FLOAT_X8X24_TYPELESS
+        (39 | 40, _) | (_, 40) => Some((40, 41)), // D32_FLOAT, R32_FLOAT
+        (44 | 45, _) | (_, 45) => Some((45, 46)), // D24_UNORM_S8_UINT, R24_UNORM_X8_TYPELESS
+        (53 | 55, _) | (_, 55) => Some((55, 56)), // D16_UNORM, R16_UNORM
+        _ => None,
+    }
+}
+
+/// Pads a smaller depth-stencil view (e.g. 1280x720 or 960x540 internal scene depth)
+/// up to the bound render target's dimensions (e.g. 1920x1080) so PC D3D12 avoids
+/// both `OMSETRENDERTARGETS_INVALIDVIEW` (`id=728`) and `DRAW_DEPTHSTENCILVIEW_NOT_SET` (`id=615`).
+fn padded_small_dsv(
+    host: &crate::host::Host,
+    list: &HostList,
+    src_resource: This,
+    src_tex: &ID3D12Resource,
+    dsv_desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
+    (dsv_w, dsv_h): (u32, u32),
+    (rtv_w, rtv_h): (u32, u32),
+) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PAD_SMALL_DSV").is_none_or(|v| v != "0")) {
+        return None;
+    }
+    // SAFETY: live resource.
+    let src_desc = unsafe { src_tex.GetDesc() };
+    if src_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || src_desc.SampleDesc.Count != 1 {
+        return None;
+    }
+    let (dsv_fmt, srv_fmt) = depth_pad_formats(src_desc.Format.0, dsv_desc)?;
+    let pass = DepthPadPass::get(&host.device)?;
+    let pso = pass.pso(&host.device, dsv_fmt)?;
+    let (pad_w, pad_h) = (rtv_w.max(dsv_w), rtv_h.max(dsv_h));
+
+    static CACHE: std::sync::Mutex<Option<std::collections::HashMap<(usize, u32, u32, i32), std::sync::Arc<PaddedDsvEntry>>>> =
+        std::sync::Mutex::new(None);
+    let key = (src_resource as usize, pad_w, pad_h, dsv_fmt);
+    let entry = {
+        let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+        let map = cache.get_or_insert_with(Default::default);
+        if let Some(existing) = map.get(&key) {
+            existing.clone()
+        } else {
+            if map.len() >= 16 {
+                map.clear();
+            }
+            let clear = D3D12_CLEAR_VALUE {
+                Format: DXGI_FORMAT(dsv_fmt),
+                Anonymous: D3D12_CLEAR_VALUE_0 {
+                    DepthStencil: D3D12_DEPTH_STENCIL_VALUE { Depth: 0.0, Stencil: 0 },
+                },
+            };
+            let mut padded: Option<ID3D12Resource> = None;
+            // SAFETY: valid default-heap depth-stencil texture creation.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_DEFAULT,
+                            CreationNodeMask: 1,
+                            VisibleNodeMask: 1,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                            Width: u64::from(pad_w),
+                            Height: pad_h,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT(dsv_fmt),
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                        Some(&clear),
+                        &mut padded,
+                    )
+                    .ok()?;
+            }
+            let made = std::sync::Arc::new(PaddedDsvEntry {
+                texture: padded?,
+                state: std::sync::atomic::AtomicI32::new(D3D12_RESOURCE_STATE_DEPTH_WRITE.0),
+            });
+            tracing::info!(
+                rtv_w,
+                rtv_h,
+                dsv_w,
+                dsv_h,
+                dsv_fmt,
+                "allocated padded host depth-stencil target for dynamic-resolution RTV/DSV pair"
+            );
+            map.insert(key, made.clone());
+            made
+        }
+    };
+
+    list.keep(&entry.texture);
+    let can_read_src = !src_desc.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+    let write_dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+        Format: DXGI_FORMAT(dsv_fmt),
+        ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+        ..Default::default()
+    };
+    let write_dsv = host.dsv(&entry.texture, Some(&write_dsv_desc));
+    let prev_pad_state = D3D12_RESOURCE_STATES(entry.state.load(Ordering::Relaxed));
+    let l = &list.list;
+    // SAFETY: open command list, live resources and descriptors.
+    unsafe {
+        if prev_pad_state != D3D12_RESOURCE_STATE_DEPTH_WRITE {
+            l.ResourceBarrier(&[crate::host::transition(
+                &entry.texture,
+                prev_pad_state,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE,
+            )]);
+        }
+        let mut clear_flags = D3D12_CLEAR_FLAG_DEPTH;
+        if matches!(dsv_fmt, 20 | 45) {
+            clear_flags |= D3D12_CLEAR_FLAG_STENCIL;
+        }
+        l.ClearDepthStencilView(write_dsv, clear_flags, 0.0, 0, None);
+        if can_read_src {
+            list.twin_use(src_resource, false, false);
+            crate::list::ensure_state(list, src_resource, SHADER_RESOURCE);
+            let slot = (pass.next.fetch_add(1, Ordering::Relaxed) % DEPTH_PAD_SLOTS) as usize;
+            let cpu_base = pass.views.GetCPUDescriptorHandleForHeapStart();
+            let gpu_base = pass.views.GetGPUDescriptorHandleForHeapStart();
+            let mip = dsv_desc.map_or(0, |d| match d.ViewDimension {
+                D3D12_DSV_DIMENSION_TEXTURE2D => d.Anonymous.Texture2D.MipSlice,
+                D3D12_DSV_DIMENSION_TEXTURE2DARRAY => d.Anonymous.Texture2DArray.MipSlice,
+                _ => 0,
+            });
+            let slice = dsv_desc.map_or(0, |d| match d.ViewDimension {
+                D3D12_DSV_DIMENSION_TEXTURE2DARRAY => d.Anonymous.Texture2DArray.FirstArraySlice,
+                _ => 0,
+            });
+            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT(srv_fmt),
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                        MostDetailedMip: mip,
+                        MipLevels: 1,
+                        FirstArraySlice: slice,
+                        ArraySize: 1,
+                        ..Default::default()
+                    },
+                },
+            };
+            host.device.CreateShaderResourceView(
+                src_tex,
+                Some(&srv),
+                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_base.ptr + slot * pass.step },
+            );
+            l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+            l.SetGraphicsRootSignature(&pass.root);
+            l.SetPipelineState(&pso);
+            l.SetGraphicsRootDescriptorTable(
+                0,
+                D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu_base.ptr + (slot * pass.step) as u64 },
+            );
+            l.OMSetRenderTargets(0, None, false, Some(&write_dsv));
+            l.RSSetViewports(&[D3D12_VIEWPORT {
+                TopLeftX: 0.0,
+                TopLeftY: 0.0,
+                Width: dsv_w as f32,
+                Height: dsv_h as f32,
+                MinDepth: 0.0,
+                MaxDepth: 1.0,
+            }]);
+            l.RSSetScissorRects(&[RECT {
+                left: 0,
+                top: 0,
+                right: dsv_w as i32,
+                bottom: dsv_h as i32,
+            }]);
+            l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY(4));
+            l.DrawInstanced(3, 1, 0, 0);
+        }
+    }
+
+    let wanted = depth_state(src_tex, dsv_desc);
+    let final_state = if wanted == DEPTH_READ {
+        // SAFETY: open command list and live padded depth resource.
+        unsafe {
+            l.ResourceBarrier(&[crate::host::transition(
+                &entry.texture,
+                D3D12_RESOURCE_STATE_DEPTH_WRITE,
+                D3D12_RESOURCE_STATE_DEPTH_READ,
+            )]);
+        }
+        D3D12_RESOURCE_STATE_DEPTH_READ
+    } else {
+        D3D12_RESOURCE_STATE_DEPTH_WRITE
+    };
+    entry.state.store(final_state.0, Ordering::Relaxed);
+
+    let bound_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
+        Format: DXGI_FORMAT(dsv_fmt),
+        ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+        Flags: dsv_desc.map_or(D3D12_DSV_FLAG_NONE, |d| d.Flags),
+        ..Default::default()
+    };
+    Some(host.dsv(&entry.texture, Some(&bound_desc)))
 }

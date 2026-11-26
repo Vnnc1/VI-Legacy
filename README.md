@@ -12,6 +12,8 @@ O código x86-64 original do título executa inalterado dentro do nosso processo
 
 ## Status e Progresso (2026-11-24)
 
+**Atualização local da RX 580, 26/11/2026.** A abertura chega aos créditos animados e às legendas após o carregamento. A primeira cena 3D e a jogabilidade ainda aguardam confirmação. O perfil de execução, as capturas e os próximos ajustes estão no [guia de continuidade da RX 580](docs/continuidade-rx580.md).
+
 **Ainda não jogável no mundo 3D.** O título inicia, roda os menus e vídeos a 30 fps cravados, salva perfil/configurações e carrega o mundo 3D, onde ainda ocorrem descartes de shaders não traduzidos e timeouts (TDR) em submissões pesadas de `DispatchMesh`.
 
 ### Testes reais em hardware (NVIDIA Blackwell)
@@ -100,6 +102,7 @@ Principais variáveis de ambiente no `diag`:
 - `VICTORY_D3D12_DRED=1` — grava breadcrumbs DRED em `crashes.log` se ocorrer `DEVICE_HUNG`
 - `VICTORY_D3D12_DEBUG=1` / `VICTORY_D3D12_GBV=1` — D3D12 Debug Layer e GPU-Based Validation
 - `VICTORY_CAPTURE=<pasta>` / `VICTORY_CAPTURE_FRAMES=<lista>` / `VICTORY_DUMP_TARGETS=1` — salva frames PNG e render targets
+- `VICTORY_CAPTURE_FULL=1` — grava os PNGs na resolução de origem, preservando cada pixel
 - `VICTORY_SHADER_LOOP_LIMIT=<n>` — limita iterações de loops em shaders traduzidos
 - `VICTORY_SKIP_PIPELINES=<hash>,...` — pula draws/dispatches de hashes específicos
 

@@ -244,22 +244,24 @@ pub(crate) fn pc_format(format: u32) -> u32 {
 /// (NVIDIA) refused the whole texture, so every pass that wrote it drew
 /// nothing. There 8-bit RGBA stands in: the same channels in the same
 /// order, every 4-bit level exact and every 5-bit level within 1/510.
+/// Shared-exponent RGB9E5 (67) can also be sampled on Polaris, but cannot
+/// be an RTV or typed UAV there. RGBA16_FLOAT (10) covers its HDR range.
 /// The title's pipelines and views of such targets name the stand-in too
 /// ([`view_format`], the host view checks).
 /// shortcut: copies between such a target and a texture the title fills
-/// itself in the 16-bit format are skipped ([`stands_in`]); convert them
+/// itself in the original format are skipped ([`stand_in_format`]); convert them
 /// if a pass turns out to need one.
 pub(crate) fn target_format(format: u32) -> u32 {
-    const STAND_INS: [(u32, u32); 2] = [(86, 28), (115, 28)];
+    const STAND_INS: [(u32, u32); 3] = [(86, 28), (115, 28), (67, 10)];
     let Some(i) = STAND_INS.iter().position(|&(f, _)| f == format) else {
         return format;
     };
     #[cfg(windows)]
     {
         use windows::Win32::Graphics::Direct3D12::*;
-        static REFUSED: std::sync::OnceLock<[bool; 2]> = std::sync::OnceLock::new();
+        static REFUSED: std::sync::OnceLock<[bool; STAND_INS.len()]> = std::sync::OnceLock::new();
         let refused = REFUSED.get_or_init(|| {
-            STAND_INS.map(|(f, _)| {
+            STAND_INS.map(|(f, replacement)| {
                 let Some(host) = crate::host::host() else {
                     return false;
                 };
@@ -279,7 +281,7 @@ pub(crate) fn target_format(format: u32) -> u32 {
                     | D3D12_FORMAT_SUPPORT1_TYPED_UNORDERED_ACCESS_VIEW.0;
                 let refused = asked.is_err() || support.Support1.0 & both != both;
                 if refused {
-                    tracing::info!(format = f, "the host does not render to this format: 8-bit RGBA stands in");
+                    tracing::info!(format = f, replacement, "using a host format for writable textures");
                 }
                 refused
             })
@@ -291,18 +293,20 @@ pub(crate) fn target_format(format: u32) -> u32 {
     format
 }
 
-/// Whether the host copy of the title texture `this` is in a stand-in
-/// format ([`target_format`]): its texels are not laid out as the title's.
+/// The stand-in format used by the host copy, if its texel layout differs.
 #[cfg(windows)]
-pub(crate) fn stands_in(this: This) -> bool {
+pub(crate) fn stand_in_format(this: This) -> Option<u32> {
     if this.is_null() {
-        return false;
+        return None;
     }
     let own = pc_format(resource(this).desc.format);
-    target_format(own) != own
-        && host_resource(this)
-            // SAFETY: a live resource.
-            .is_some_and(|host| unsafe { host.GetDesc() }.Format.0 as u32 == target_format(own))
+    let target = target_format(own);
+    if target == own {
+        return None;
+    }
+    let host = host_resource(this)?;
+    // SAFETY: a live resource.
+    (unsafe { host.GetDesc() }.Format.0 as u32 == target).then_some(target)
 }
 
 /// Depth textures the title also asks unordered access for (the console
@@ -2590,6 +2594,33 @@ mod tests {
             mip_levels: mips,
             layout: 0,
             ..buffer(0)
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn rgb9e5_preserves_sampled_images_and_can_be_a_writable_target() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
+        let Some(host) = crate::host::host() else { return };
+        let packed = DXGI_FORMAT_R9G9B9E5_SHAREDEXP.0 as u32;
+        for flags in [0, 1, 4, 5] {
+            let desc = ResourceDesc { flags, ..texture(32, 16, packed, 1) };
+            let image = host_texture_dropped(&desc, 0, std::ptr::null(), 0).expect("create RGB9E5 texture");
+            let expected = if flags == 0 { packed } else { target_format(packed) };
+            // SAFETY: this test owns the texture through the descriptor creation.
+            let format = unsafe { image.GetDesc() }.Format;
+            assert_eq!(format.0 as u32, expected);
+            if flags & 1 != 0 {
+                let rtv = D3D12_RENDER_TARGET_VIEW_DESC {
+                    Format: format,
+                    ViewDimension: D3D12_RTV_DIMENSION_TEXTURE2D,
+                    ..Default::default()
+                };
+                host.rtv(Some(&image), Some(&rtv));
+                // SAFETY: querying the live device after the void-returning API.
+                unsafe { host.device.GetDeviceRemovedReason() }.expect("create RGB9E5 target view");
+            }
         }
     }
 

@@ -43,7 +43,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `diag` builds) share pre-compiled shaders on disk without orphaning cache
 /// entries on unrelated runtime edits. Bump this constant whenever shader
 /// translation semantics change.
-const TRANSLATOR_SCHEMA: &[u8] = b"victory-shader-schema-v5";
+const TRANSLATOR_SCHEMA: &[u8] = b"victory-shader-schema-v7";
 
 ///Shadercache statistics `(hits, misses)` since process start.
 pub fn cache_counts() -> (u64, u64) {

@@ -168,29 +168,29 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             ];
             let end = regs[end_reg as usize & 15] as usize;
             let start = ctx.Rax as usize;
-            if end > start && end - start < 2 << 30 {
-                // Region by region: a block may lie across several (the title's pages are
-                // mapped one view each), and one answer for all of it was a refusal, after
-                // which every 64-byte line took an exception of its own.
-                let mut at = start;
-                while at < end {
-                    let Some(to) = writable_to(at, end) else { break };
-                    // SAFETY: committed and writable from `at` to `to`.
-                    unsafe { std::ptr::write_bytes(at as *mut u8, 0, to - at) };
-                    at = to;
-                }
-                if at == start {
-                    return 0;
-                }
-                ZEROED.fetch_add((at - start) as u64, Relaxed);
-                if at < end {
-                    // What follows is not writable: the loop goes on there (the same
-                    // instruction again), where the real one faults too.
-                    ctx.Rax = at as u64;
-                    return CONTINUE_EXECUTION;
-                }
+            // CLZERO clears an aligned line. ADD keeps the low bits of RAX, and
+            // the unsigned loop test follows the first iteration even for an empty range.
+            let lines = end.saturating_sub(start).div_ceil(64).max(1);
+            let first = start & !63;
+            let Some(stop) = first.checked_add(lines.min((2 << 30) / 64) * 64) else { return 0 };
+            let mut at = first;
+            while at < stop {
+                let Some(to) = writable_to(at, stop) else { break };
+                // SAFETY: the queried range is committed and writable.
+                unsafe { std::ptr::write_bytes(at as *mut u8, 0, to - at) };
+                at = to;
             }
-            ctx.Rax = end as u64;
+            let cleared = at - first;
+            if cleared == 0 {
+                return 0;
+            }
+            ZEROED.fetch_add(cleared as u64, Relaxed);
+            ctx.Rax = ctx.Rax.wrapping_add(cleared as u64);
+            let limit = if end_reg == 0 { ctx.Rax } else { end as u64 };
+            ctx.EFlags = ctx.EFlags & !crate::crash::CMP_FLAGS | crate::crash::cmp_flags(ctx.Rax, limit);
+            if ctx.Rax < limit {
+                return CONTINUE_EXECUTION; // resume the loop at the first unprocessed line
+            }
         }
         ConsoleOnly::Rdpru => {
             let mut v = 0i64;
@@ -246,4 +246,35 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
         );
     }
     CONTINUE_EXECUTION
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[repr(align(64))]
+    struct Lines([u8; 256]);
+
+    #[test]
+    fn clzero_loop_clears_whole_lines_and_leaves_the_final_comparison() {
+        let code = [0x0fu8, 0x01, 0xfc, 0x48, 0x83, 0xc0, 0x40, 0x4c, 0x39, 0xd0, 0x72, 0xf4];
+        for (start, limit, next, cleared) in [(67, 67, 131, 128), (67, 160, 195, 192), (64, 192, 192, 192)] {
+            let mut lines = Lines([0x5a; 256]);
+            let base = lines.0.as_mut_ptr() as u64;
+            // SAFETY: zero is a valid initial state for this plain register record.
+            let mut ctx: CONTEXT = unsafe { std::mem::zeroed() };
+            ctx.Rip = code.as_ptr() as u64;
+            ctx.Rax = base + start;
+            ctx.R10 = base + limit;
+            ctx.EFlags = 0x202 | crate::crash::CMP_FLAGS;
+            // SAFETY: the decoded loop and its entire destination are live in this scope.
+            assert_eq!(unsafe { emulate(&mut ctx) }, CONTINUE_EXECUTION);
+            assert_eq!(ctx.Rip, code.as_ptr() as u64 + code.len() as u64);
+            assert_eq!(ctx.Rax, base + next);
+            assert_eq!(ctx.EFlags, 0x202 | crate::crash::cmp_flags(base + next, base + limit));
+            assert_eq!(lines.0[..64], [0x5a; 64]);
+            assert!(lines.0[64..cleared].iter().all(|&v| v == 0));
+            assert!(lines.0[cleared..].iter().all(|&v| v == 0x5a));
+        }
+    }
 }

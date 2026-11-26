@@ -11,7 +11,7 @@ pub enum ConsoleOnly {
     Clwb,
     /// `clzero`: zero the 64-byte cache line at rAX
     Clzero,
-    /// `clzero` loop: `clzero; add rax, 0x40; cmp rax, <reg>; jb -12` – zero `[rax..reg)`
+    /// `clzero; add rax, 0x40; cmp rax, <reg>; jb -12`: clear whole cache lines.
     ClzeroLoop { end_reg: u8 },
     /// `rdpru`: ecx = 0 MPERF / 1 APERF → edx:eax (a counter)
     Rdpru,
@@ -122,6 +122,7 @@ pub fn decode(code: &[u8]) -> Option<(ConsoleOnly, usize)> {
                 && code[i + 3..i + 7] == [0x48, 0x83, 0xC0, 0x40]
                 && (code[i + 7] == 0x48 || code[i + 7] == 0x4C)
                 && code[i + 8] == 0x39
+                && code[i + 9] & 0xc7 == 0xc0 // register comparison with RAX as the left operand
                 && code[i + 10..i + 12] == [0x72, 0xF4]
             {
                 let rex_r = code[i + 7] == 0x4C;

@@ -244,6 +244,24 @@ impl Wide {
     fn ptr(&self) -> *const u16 {
         self.1.as_ref().map_or(self.0, |p| p.as_ptr())
     }
+
+    #[cfg(feature = "diagnostics")]
+    fn report_failed_open(&self, handle: Handle, operation: &str) {
+        use windows_sys::Win32::Foundation::{GetLastError, INVALID_HANDLE_VALUE, SetLastError};
+        if handle != INVALID_HANDLE_VALUE || self.0.is_null() {
+            return;
+        }
+        // SAFETY: wide_for already read this caller's NUL-terminated path.
+        unsafe {
+            let error = GetLastError();
+            if tracing::enabled!(tracing::Level::DEBUG) {
+                let len = (0..).take_while(|&i| *self.0.add(i) != 0).count();
+                let path = String::from_utf16_lossy(std::slice::from_raw_parts(self.0, len));
+                tracing::debug!(operation, path, error, "title file open failed");
+            }
+            SetLastError(error);
+        }
+    }
 }
 
 fn wide(path: *const u16) -> Wide {
@@ -341,7 +359,7 @@ pub extern "system" fn CreateFileW(
     template: Handle,
 ) -> Handle {
     let p = wide_for(path, archive_read(access, disposition, flags));
-    host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
+    let handle = host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
         share,
@@ -349,7 +367,10 @@ pub extern "system" fn CreateFileW(
         disposition,
         flags,
         template,
-    )
+    );
+    #[cfg(feature = "diagnostics")]
+    p.report_failed_open(handle, "CreateFileW");
+    handle
 }
 
 pub extern "system" fn CreateFileA(
@@ -523,10 +544,13 @@ pub extern "system" fn GetDiskFreeSpaceW(
 
 pub extern "system" fn FindFirstFileW(path: *const u16, data: *mut c_void) -> Handle {
     let p = wide_for(path, true);
-    host!("kernel32.dll", "FindFirstFileW": extern "system" fn(*const u16, *mut c_void) -> Handle)(
+    let handle = host!("kernel32.dll", "FindFirstFileW": extern "system" fn(*const u16, *mut c_void) -> Handle)(
         p.ptr(),
         data,
-    )
+    );
+    #[cfg(feature = "diagnostics")]
+    p.report_failed_open(handle, "FindFirstFileW");
+    handle
 }
 
 pub extern "system" fn FindFirstFileExW(

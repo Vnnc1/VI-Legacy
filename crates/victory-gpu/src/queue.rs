@@ -585,12 +585,46 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     }
 }
 
-/// The start of a present plane: frame token, then the plane's resources.
+/// One PresentX display plane. The array stride on Series consoles is 0x48.
 #[repr(C)]
 pub(crate) struct Plane {
     token: u64,
     count: u32,
     resources: *const This,
+    source: *const [i32; 4],
+    placement: *const [f32; 4],
+    color_space: u32,
+    filter: u32,
+    extension_count: u32,
+    extensions: *const u8,
+    flags: u32,
+}
+
+#[cfg(windows)]
+impl Plane {
+    fn surface(&self) -> Option<crate::host::display::Surface> {
+        if self.count != 1
+            || self.color_space != 0
+            || self.filter != 0
+            || self.flags != 0
+            || self.extension_count != 0
+        {
+            return None;
+        }
+        // SAFETY: PresentX supplies one resource and optional rectangles for this view.
+        let (resource, source, placement) = unsafe {
+            (
+                *self.resources.as_ref()?,
+                self.source.as_ref().copied(),
+                self.placement.as_ref().copied(),
+            )
+        };
+        Some(crate::host::display::Surface {
+            image: crate::resource::host_copy(resource)?,
+            source,
+            placement: placement.unwrap_or([0., 0., 1., 1.]),
+        })
+    }
 }
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
@@ -752,8 +786,7 @@ pub(crate) fn presented() -> u64 {
 
 /// Shows the first plane's first resource in our window.
 ///
-/// shortcut: one plane, no scaling or placement, the source expected in
-/// the common state.
+/// The common two-plane SDR layout is composed before presenting.
 extern "system" fn present(
     _: This,
     planes: u32,
@@ -815,6 +848,32 @@ extern "system" fn present(
         }
     }
     #[cfg(windows)]
+    if planes == 2 && !plane_parameters.is_null() {
+        // SAFETY: the caller supplies two consecutive plane descriptions.
+        let pair = unsafe { &*plane_parameters.cast::<[Plane; 2]>() };
+        if let (Some(base), Some(overlay), Some(host)) =
+            (pair[0].surface(), pair[1].surface(), crate::host::host())
+        {
+            match host.present_pair(&base, &overlay, frame) {
+                Ok(shown) => {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        // SAFETY: surface() checked that this plane lists one resource.
+                        let resource = unsafe { *pair[0].resources };
+                        blinks(frame, resource, base.image.state.load(Ordering::Relaxed), shown);
+                    }
+                    #[cfg(not(feature = "diagnostics"))]
+                    let _ = shown;
+                    return S_OK;
+                }
+                Err(error) => {
+                    static ONCE: std::sync::Once = std::sync::Once::new();
+                    ONCE.call_once(|| tracing::warn!(%error, "display planes could not be composed"));
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
     if planes > 0
         // SAFETY: the title passes `planes` plane descriptions.
         && let Some(plane) = unsafe { plane_parameters.as_ref() }
@@ -843,19 +902,17 @@ extern "system" fn present(
 /// not, with what was presented and how many draws ran since.
 #[cfg(all(windows, feature = "diagnostics"))]
 fn blinks(frame: u64, resource: This, state: u32, shown: Option<bool>) {
-    static LAST: std::sync::Mutex<(bool, u64, u64)> = std::sync::Mutex::new((false, 0, 0));
+    static LAST: std::sync::Mutex<(Option<bool>, u64, u64)> = std::sync::Mutex::new((None, 0, 0));
     let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
     let drawn = crate::draw::drawn();
-    let black = shown.unwrap_or(false);
     let draws = crate::draw::take_frame();
-    if black && !last.0 {
+    if shown == Some(true) && last.0 == Some(false) {
         last.2 += 1;
         tracing::warn!(
             frame,
             resource = ?resource,
             state = format_args!("{state:#x}"),
             draws = drawn - last.1,
-            copied = shown.is_some(),
             black_frames = last.2,
             levels = ?crate::capture::recent_levels(),
             "a black frame after a frame that was not"
@@ -870,7 +927,7 @@ fn blinks(frame: u64, resource: This, state: u32, shown: Option<bool>) {
     if AFTER.load(Ordering::Relaxed) == frame {
         tracing::warn!(frame, levels = ?crate::capture::recent_levels(), "levels after the black frame");
     }
-    *last = (black, drawn, last.2);
+    *last = (shown, drawn, last.2);
 }
 
 /// A run of destination pages: how they are mapped (0 pool pages from
@@ -1004,6 +1061,15 @@ static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn present_planes_use_the_console_array_stride() {
+        assert_eq!(size_of::<Plane>(), 0x48);
+        assert_eq!(std::mem::offset_of!(Plane, resources), 0x10);
+        assert_eq!(std::mem::offset_of!(Plane, placement), 0x20);
+        assert_eq!(std::mem::offset_of!(Plane, flags), 0x40);
+    }
 
     /// Where a queue's signal is: newer layouts have it two slots later.
     /// Another test may switch layouts while this one runs, so the queue's

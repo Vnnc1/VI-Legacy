@@ -3,7 +3,7 @@
 //! Serializing goes to the host's `D3D12SerializeRootSignature` (or its
 //! versioned form): the description is laid out as on PC, and the blob it
 //! returns works as the console's, whose two methods sit in the same slots.
-//! The console's own flags (bit 24 and up) are dropped first.
+//! The flags match the binding model used by the translated shaders.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::ffi::{CStr, c_void};
@@ -26,6 +26,8 @@ const ROOT_SIGNATURE_IIDS: [Iid; 3] = [
 ];
 
 const CONSOLE_FLAGS: u32 = 0xff00_0000;
+// D3D12_ROOT_SIGNATURE_FLAG_{CBV_SRV_UAV,SAMPLER}_HEAP_DIRECTLY_INDEXED.
+const DIRECTLY_INDEXED_HEAPS: u32 = 0x400 | 0x800;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -78,17 +80,21 @@ fn host_export(cache: &OnceLock<Option<usize>>, name: &CStr) -> Option<usize> {
     })
 }
 
-fn without_console_flags(desc: Desc) -> Desc {
-    if desc.flags & CONSOLE_FLAGS != 0 {
+fn for_shader_model(desc: Desc, shader_model: u32) -> Desc {
+    // SM 6.5 binds these heaps through descriptor tables. Older D3D12
+    // serializers reject the SM 6.6 flags even before device creation.
+    let mut flags = desc.flags & !CONSOLE_FLAGS;
+    if shader_model < 0x66 {
+        flags &= !DIRECTLY_INDEXED_HEAPS;
+    }
+    if flags != desc.flags {
         tracing::debug!(
             flags = format_args!("{:#x}", desc.flags),
-            "console root signature flags dropped"
+            host_flags = format_args!("{flags:#x}"),
+            "root signature flags translated"
         );
     }
-    Desc {
-        flags: desc.flags & !CONSOLE_FLAGS,
-        ..desc
-    }
+    Desc { flags, ..desc }
 }
 
 /// `d3d12_xs!D3D12SerializeRootSignature`.
@@ -110,7 +116,7 @@ pub extern "system" fn serialize(
     // SAFETY: the export has this signature; it takes what the title passed.
     unsafe {
         std::mem::transmute::<usize, Serialize>(address)(
-            &without_console_flags(desc),
+            &for_shader_model(desc, victory_shader::emit::host_shader_model()),
             version,
             blob,
             error,
@@ -134,7 +140,7 @@ pub extern "system" fn serialize_versioned(
         return E_NOTIMPL;
     };
     let desc = VersionedDesc {
-        desc: without_console_flags(desc.desc),
+        desc: for_shader_model(desc.desc, victory_shader::emit::host_shader_model()),
         ..desc
     };
     // SAFETY: the export has this signature; it takes what the title passed.
@@ -216,6 +222,21 @@ static FUNCTIONS: Table<24> = {
 mod tests {
     use super::*;
     use crate::object::{S_OK, slot};
+
+    #[test]
+    fn direct_heap_flags_follow_the_translated_shader_model() {
+        for heaps in [0x400, 0x800, DIRECTLY_INDEXED_HEAPS] {
+            let desc = Desc {
+                parameter_count: 0,
+                parameters: std::ptr::null(),
+                sampler_count: 0,
+                samplers: std::ptr::null(),
+                flags: 0x0200_0001 | heaps,
+            };
+            assert_eq!(for_shader_model(desc, 0x65).flags, 1);
+            assert_eq!(for_shader_model(desc, 0x66).flags, 1 | heaps);
+        }
+    }
 
     /// One 32-bit constant at b0, serialized by the host, then created.
     #[cfg(windows)]

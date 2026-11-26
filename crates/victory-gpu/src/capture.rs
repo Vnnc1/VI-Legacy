@@ -1,7 +1,7 @@
 //! Presented frames written to PNG files, to see what reaches the screen:
 //! with `VICTORY_CAPTURE=<folder>`, every frame whose number is a power of
 //! two (the frames the log reports) is saved as `frame-<n>.png`, at half
-//! size. Only in builds with diagnostics.
+//! size by default. `VICTORY_CAPTURE_FULL=1` keeps every pixel. Only in builds with diagnostics.
 
 use std::path::PathBuf;
 
@@ -167,17 +167,22 @@ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, ro
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
 }
 
-/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size.
+/// Saves 8-bit RGBA or BGRA rows as `<name>.png`.
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
-    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
-    let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
-    for y in 0..h as usize {
+    if width == 0 || height == 0 {
+        return;
+    }
+    let full_size = std::env::var_os("VICTORY_CAPTURE_FULL").is_some_and(|value| value == "1");
+    let step = if full_size { 1 } else { 2 };
+    let (w, h) = ((width as usize / step).max(1), (height as usize / step).max(1));
+    // A PNG filter byte per row, followed by tightly packed RGB.
+    let mut raw = Vec::with_capacity((w * 3 + 1) * h);
+    for y in 0..h {
         raw.push(0);
-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
-        for x in 0..w as usize {
-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
+        let row = &rows[y * step * pitch..];
+        for x in 0..w {
+            let p = &row[x * step * 4..][..3];
             if bgra {
                 raw.extend([p[2], p[1], p[0]]);
             } else {
@@ -187,8 +192,8 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
     }
     let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
     let mut header = Vec::new();
-    header.extend(w.to_be_bytes());
-    header.extend(h.to_be_bytes());
+    header.extend((w as u32).to_be_bytes());
+    header.extend((h as u32).to_be_bytes());
     header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
     chunk(&mut png, b"IHDR", &header);
     let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
@@ -911,12 +916,12 @@ pub(crate) fn probe(
 }
 
 /// Whether every pixel [`probe`] read is (near) black.
-pub(crate) fn black(buffer: &ID3D12Resource) -> bool {
+pub(crate) fn black(buffer: &ID3D12Resource) -> Option<bool> {
     let mut data = std::ptr::null_mut();
     // SAFETY: the copies finished (every submission is waited for).
     unsafe {
         if buffer.Map(0, None, Some(&mut data)).is_err() {
-            return false;
+            return None;
         }
         let bytes =
             std::slice::from_raw_parts(data.cast::<u8>(), (SLOT * u64::from(GRID * GRID)) as usize);
@@ -931,7 +936,7 @@ pub(crate) fn black(buffer: &ID3D12Resource) -> bool {
             levels.pop_front();
         }
         levels.push_back(level);
-        level < 8
+        Some(level < 8)
     }
 }
 

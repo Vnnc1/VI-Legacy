@@ -92,6 +92,7 @@ pub(crate) mod flags {
     pub const STENCIL_REF: u64 = 1 << 11;
     pub const TYPED_UAV_LOADS: u64 = 1 << 13;
     pub const ENABLE_64_UAVS: u64 = 1 << 15;
+    pub const UAVS_EVERY_STAGE: u64 = 1 << 16;
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
     pub const INT64: u64 = 1 << 20;
@@ -780,6 +781,17 @@ impl Shader {
                 self.flags &= !flags::BARYCENTRICS;
             }
         }
+        // DXIL counts declared UAV ranges, including SM 6.5 descriptor tables.
+        // SM 6.6 handles indexed directly from a heap do not declare a range.
+        let declares_uav = if self.sm65 {
+            !self.uav_ranges.is_empty()
+        } else {
+            !self.root_uavs.is_empty()
+        };
+        let compute = self.threads.is_some() && self.mesh.is_none() && self.geometry.is_none();
+        if declares_uav && !self.pixel && !compute {
+            self.flags |= flags::UAVS_EVERY_STAGE;
+        }
         let mut resources = None;
         let mut bindings = Vec::new();
         let i32c = |s: &mut Self, v: u32| {
@@ -979,9 +991,18 @@ impl Shader {
                                     }
                                     _ => {
                                         let comp = (props.1 & 0xff).max(1);
+                                        // SM 6.5 gets the channel count from the LLVM type in
+                                        // dx.resources. A scalar here describes a one-channel load.
+                                        let channels = (props.1 >> 8) & 0xff;
+                                        let scalar = if comp == 9 { self.t.f32 } else { self.t.i32 };
+                                        let element = if channels > 1 {
+                                            self.m.vector(channels, scalar)
+                                        } else {
+                                            scalar
+                                        };
                                         let elem = self.m.named_struct(
-                                            &format!("struct.Uav{shape}_{comp}"),
-                                            vec![self.t.i32],
+                                            &format!("struct.Uav{shape}_{comp}_{channels}"),
+                                            vec![element],
                                         );
                                         let arr = self.m.array(0, elem);
                                         let ptr = self.m.ptr(arr);
@@ -1399,6 +1420,9 @@ impl Shader {
         dxil.extend(&bitcode);
 
         let mut features = 0u64;
+        if self.flags & flags::UAVS_EVERY_STAGE != 0 {
+            features |= 0x4;
+        }
         if self.flags & flags::DOUBLES != 0 {
             features |= 0x1;
         }
@@ -1551,6 +1575,61 @@ fn reconcile_row_interp(elems: &mut [SigElement]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declared_graphics_uavs_set_the_container_requirement() {
+        use super::super::bitcode::Term;
+
+        for sm65 in [false, true] {
+            for (pixel, compute, has_uav, expected) in [
+                (false, false, true, true),
+                (false, false, false, false),
+                (true, false, true, false),
+                (false, true, true, false),
+            ] {
+                let mut shader = Shader::new(pixel);
+                shader.sm65 = sm65;
+                shader.threads = compute.then_some([1, 1, 1]);
+                if has_uav {
+                    shader.root_uav_handle(0);
+                }
+                shader.m.terminate(shader.entry, Term::Ret);
+                let dxil = shader.finish();
+                let container = crate::Container::parse(&dxil).unwrap();
+                let sfi = container.part(crate::FourCC::SFI0).unwrap();
+                let bits = u64::from_le_bytes(sfi.data.try_into().unwrap());
+                assert_eq!(bits & 4 != 0, expected);
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn sm65_typed_uav_loads_declare_their_channel_count() {
+        use super::super::bitcode::Term;
+        let Ok(mut validator) = super::super::validator::Validator::load(
+            super::super::validator::Validator::default_path().as_deref(),
+        ) else { return };
+        for channels in [1, 4] {
+            let mut s = Shader::new(true);
+            s.sm65 = true;
+            s.outputs.push(elem("SV_Target", 16, 9, 0, 0, 0, 1));
+            let b = s.entry;
+            let zero = s.m.i32(0);
+            let undef = s.m.undef(s.t.i32);
+            let handle = s.heap_handle(b, zero, false, false, (0x1002, channels << 8 | 9));
+            let load = s.op(b, "textureLoad.f32", Attr::ReadOnly, s.t.res_ret, 66,
+                &[handle, undef, zero, zero, undef, undef, undef, undef]);
+            let value = s.m.extract(b, load, channels - 1);
+            let col = s.m.i8(0);
+            s.op(b, "storeOutput.f32", Attr::NoUnwind, s.t.void, 5, &[zero, zero, col, value]);
+            if channels > 1 {
+                s.flags |= flags::TYPED_UAV_LOADS;
+            }
+            s.m.terminate(b, Term::Ret);
+            validator.validate(&mut s.finish()).unwrap();
+        }
+    }
 
     fn elem(name: &str, kind: u8, comp: u8, interp: u8, row: u32, col: u8, usage: u8) -> SigElement {
         SigElement {

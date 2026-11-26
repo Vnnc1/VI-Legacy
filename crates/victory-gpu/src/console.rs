@@ -26,6 +26,14 @@ impl Console {
         }
     }
 
+    /// Compute units exposed by the selected console to its titles.
+    pub const fn compute_units(self) -> u32 {
+        match self {
+            Self::SeriesX => 52,
+            Self::SeriesS => 20,
+        }
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             Console::SeriesX => "Xbox Series X",

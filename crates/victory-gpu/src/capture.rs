@@ -67,7 +67,7 @@ pub(crate) fn listed(n: u64) -> bool {
 pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
     use std::io::Write;
     let frame = crate::queue::presented() + 1;
-    if !listed(frame) {
+    if !listed(frame) && !target_frame(frame) {
         // Before the world: the last lines are kept, and written out when
         // it starts (`before-world-ops.txt`): what the title drew just
         // before (the title shows a title card there, whose text
@@ -465,14 +465,27 @@ pub(crate) fn draw_target(list: &crate::host::HostList, frame: u64, target: crat
 static TARGETS: std::sync::Mutex<Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)>> =
     std::sync::Mutex::new(Vec::new());
 
-fn dump_on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| folder().is_some() && std::env::var_os("VICTORY_DUMP_TARGETS").is_some())
+/// A single transition frame can have hundreds of targets. With
+/// VICTORY_DUMP_TARGETS=world+N read them back only on that relative frame.
+pub(crate) fn target_frame(frame: u64) -> bool {
+    enum Frames { Off, Listed, After(u64) }
+    static FRAMES: std::sync::OnceLock<Frames> = std::sync::OnceLock::new();
+    match FRAMES.get_or_init(|| {
+        let Some(setting) = std::env::var_os("VICTORY_DUMP_TARGETS").filter(|_| folder().is_some()) else { return Frames::Off };
+        match setting.to_string_lossy().strip_prefix("world+") {
+            Some(offset) => offset.parse().map_or(Frames::Off, Frames::After),
+            None => Frames::Listed,
+        }
+    }) {
+        Frames::After(offset) => frame.checked_sub(WORLD.load(std::sync::atomic::Ordering::Relaxed)) == Some(*offset),
+        Frames::Listed => listed(frame),
+        Frames::Off => false,
+    }
 }
 
 /// Notes a title texture the frame being built renders to or writes.
 pub(crate) fn note_target(resource: crate::object::This) {
-    if resource.is_null() || !dump_on() || !listed(crate::queue::presented() + 1) {
+    if resource.is_null() || !target_frame(crate::queue::presented() + 1) {
         return;
     }
     let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
@@ -486,19 +499,54 @@ pub(crate) fn note_target(resource: crate::object::This) {
 /// At the present of frame `frame`: saves the noted targets.
 pub(crate) fn dump_targets(frame: u64) {
     use std::sync::atomic::Ordering::Relaxed;
+    // Limit the readbacks themselves, so a diagnostic frame can fit in RAM.
+    static EXTENTS: std::sync::OnceLock<Option<Vec<(u64, u32)>>> = std::sync::OnceLock::new();
+    let extents = EXTENTS.get_or_init(|| {
+        let setting = std::env::var("VICTORY_DUMP_EXTENTS").ok()?;
+        Some(setting.split(',').filter_map(|extent| {
+            let (w, h) = extent.trim().split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        }).collect())
+    });
     let targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
     let Some(host) = crate::host::host() else { return };
     for (i, (resource, copy)) in targets.iter().enumerate() {
         let texture = &copy.texture;
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
-        if d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        if d.SampleDesc.Count > 1 || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || extents.as_ref().is_some_and(|sizes| !sizes.contains(&(d.Width, d.Height)))
+        {
             continue;
         }
         // Every submission has run; the dump's list moves it there and back.
         let state = copy.state.load(Relaxed);
         dump_one(host, texture, state, frame, i, *resource as crate::object::This, &d);
     }
+}
+
+/// Save the exact host texture consumed by the display compositor, retaining
+/// its title resource identity so it can be matched to a producer in the trace.
+pub(crate) fn display_plane(
+    host: &crate::host::Host,
+    frame: u64,
+    plane: usize,
+    resource: crate::object::This,
+    surface: &crate::host::display::Surface,
+) {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("VICTORY_CAPTURE_PLANES").is_some_and(|v| v == "1"))
+        || !target_frame(frame)
+    {
+        return;
+    }
+    let texture = &surface.image.texture;
+    // SAFETY: the surface owns this texture through the capture.
+    let d = unsafe { texture.GetDesc() };
+    let state = surface.image.state.load(std::sync::atomic::Ordering::Relaxed);
+    tracing::info!(frame, plane, ?resource, source = ?surface.source, placement = ?surface.placement,
+        width = d.Width, height = d.Height, "compositor input surface");
+    dump_one(host, texture, state, frame, 950 + plane, resource, &d);
 }
 
 fn dump_one(

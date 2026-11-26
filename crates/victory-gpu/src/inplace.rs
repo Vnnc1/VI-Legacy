@@ -1021,6 +1021,85 @@ pub(crate) fn tick() {
 mod tests {
     use super::*;
 
+    /// Probe the legacy device interface on a bounded alias of committed pages
+    /// within a larger reserved section, without touching any game allocations.
+    #[test]
+    #[ignore = "reports a capability of the installed physical adapter"]
+    fn native_reserved_section_alias() {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        const LEN: usize = 2 * K64;
+        // SAFETY: the test owns both views and releases the resource and heap before unmapping.
+        unsafe {
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("native D3D12 device");
+            let mut rig = Rig::new(&device.unwrap()).expect("test queue");
+            let handle = mem::CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_RESERVE, 0, (8 * K64) as u32, std::ptr::null());
+            assert!(!handle.is_null());
+            let title = mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, K64 as u32, LEN);
+            let alias = mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, K64 as u32, LEN);
+            assert!(!title.Value.is_null() && !alias.Value.is_null());
+            let at = mem::VirtualAlloc(title.Value, LEN, mem::MEM_COMMIT, mem::PAGE_READWRITE).cast::<u8>();
+            assert_eq!(at.cast(), title.Value);
+            fill(at, LEN, 17);
+            let heap = open(&rig.device, From::Region(alias.Value as usize));
+            eprintln!("bounded alias of a reserved section via Device3: {}", hr(&heap));
+            {
+                let heap = heap.expect("the physical adapter must accept the bounded alias for this probe");
+                let bytes = heap.GetDesc().SizeInBytes;
+                assert_eq!(bytes, LEN as u64, "opened more than the bounded alias");
+                let resource = place(&rig.device, &heap, 0, LEN as u64).expect("placed buffer");
+                assert!(same(at, &rig.fetch(&resource, 0, LEN).expect("CPU to GPU")));
+                let changed = [0x85, 0x19, 0xe7, 0x31];
+                rig.store(&resource, K64 as u64, &changed).expect("GPU to CPU");
+                assert!(same(at.add(K64), &changed));
+                eprintln!("opened {bytes} bytes; GPU read and write verified through the other view");
+
+                // Submit a copy of the old pages, held behind a CPU-controlled fence.
+                // Rebind the simulated title VA to other pages before letting the GPU read.
+                let gate: ID3D12Fence = rig.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                let back = rig.committed(D3D12_HEAP_TYPE_READBACK, 4, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
+                let next_alias = mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, (4 * K64) as u32, LEN);
+                assert!(!next_alias.Value.is_null());
+                assert_eq!(mem::VirtualAlloc(next_alias.Value, LEN, mem::MEM_COMMIT, mem::PAGE_READWRITE), next_alias.Value);
+                let next_heap = open(&rig.device, From::Region(next_alias.Value as usize)).expect("replacement alias");
+                let next_resource = place(&rig.device, &next_heap, 0, LEN as u64).unwrap();
+                let next_bytes = [0x42, 0x1c, 0xa8, 0x03];
+                std::ptr::copy_nonoverlapping(next_bytes.as_ptr(), next_alias.Value.cast::<u8>().add(K64), next_bytes.len());
+                rig.allocator.Reset().unwrap();
+                rig.list.Reset(&rig.allocator, None).unwrap();
+                rig.list.CopyBufferRegion(&back, 0, &resource, K64 as u64, 4);
+                rig.list.Close().unwrap();
+                rig.queue.Wait(&gate, 1).unwrap();
+                rig.queue.ExecuteCommandLists(&[Some(rig.list.cast().unwrap())]);
+                rig.done += 1;
+                rig.queue.Signal(&rig.fence, rig.done).unwrap();
+                let unmapped = mem::UnmapViewOfFile(title);
+                let next_title = mem::MapViewOfFileEx(handle, mem::FILE_MAP_WRITE, 0, (4 * K64) as u32, LEN, title.Value);
+                gate.Signal(1).unwrap();
+                rig.fence.SetEventOnCompletion(rig.done, rig.event).unwrap();
+                assert_eq!(WaitForSingleObject(rig.event, 10_000).0, 0, "copy must retire");
+                rig.device.GetDeviceRemovedReason().unwrap();
+                assert_ne!(unmapped, 0);
+                assert_eq!(next_title.Value, title.Value, "reuse exactly the former title VA");
+                let mut result = std::ptr::null_mut();
+                back.Map(0, None, Some(&mut result)).unwrap();
+                let old_bytes = result.cast::<[u8; 4]>().read();
+                back.Unmap(0, None);
+                assert_eq!(old_bytes, changed, "submitted work must still see the old mapping");
+                assert!(same(next_title.Value.cast::<u8>().add(K64), &next_bytes));
+                assert_eq!(rig.fetch(&next_resource, K64 as u64, 4).unwrap(), next_bytes, "new work must see the replacement pages");
+                drop(next_resource);
+                drop(next_heap);
+                assert_ne!(mem::UnmapViewOfFile(next_alias), 0);
+                assert_ne!(mem::UnmapViewOfFile(next_title), 0);
+                eprintln!("same title VA remapped with a copy queued: the old and new GPU bindings saw their respective pages");
+            }
+            assert_ne!(mem::UnmapViewOfFile(alias), 0);
+            CloseHandle(handle);
+        }
+    }
+
     /// Views as the runtime tells them: a range inside one view, or over
     /// views that continue each other in one section, is one run; over
     /// views from elsewhere it is scattered; over a gap it has holes.

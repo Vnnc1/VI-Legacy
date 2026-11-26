@@ -51,7 +51,7 @@ pub(crate) struct Host {
     dsvs: ID3D12DescriptorHeap,
     dsv_size: u32,
     next_dsv: AtomicU32,
-    /// With `VICTORY_D3D12_DEBUG` set (diagnostics builds): the debug
+    /// With `VICTORY_D3D12_DEBUG` set (d3d12-debug builds): the debug
     /// layer's messages.
     messages: Option<ID3D12InfoQueue>,
     next_rtv: AtomicU32,
@@ -555,9 +555,9 @@ pub(crate) fn host() -> Option<&'static Host> {
 fn create() -> windows::core::Result<Host> {
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
-        // The debug layer only in builds with diagnostics.
+        // This switch can also validate the uninstrumented command path.
         let debug =
-            cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_D3D12_DEBUG").is_some();
+            cfg!(feature = "d3d12-debug") && std::env::var_os("VICTORY_D3D12_DEBUG").is_some();
         if debug {
             let mut layer: Option<ID3D12Debug> = None;
             match D3D12GetDebugInterface(&mut layer) {
@@ -1652,6 +1652,7 @@ enum Step {
 /// the upload buffers its GPU commands read, kept until the list is reset.
 #[derive(Default)]
 struct Deferred {
+    spatial_scene: Option<std::sync::Arc<crate::resource::HostTexture>>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -2725,7 +2726,7 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
     #[cfg(feature = "diagnostics")]
-    if crate::capture::draw_ps().is_some() {
+    if crate::capture::folder().is_some() {
         let captures = std::mem::take(&mut list.deferred().captures);
         for save in captures {
             save();
@@ -2870,6 +2871,29 @@ impl Host {
             };
             let supported = ok && options.DepthBoundsTestSupported.as_bool();
             tracing::info!(supported, "host depth bounds support");
+            supported
+        })
+    }
+
+    /// Whether the host GPU supports conservative rasterization; logged once.
+    pub(crate) fn conservative_raster(&self) -> bool {
+        static CONSERVATIVE: OnceLock<bool> = OnceLock::new();
+        *CONSERVATIVE.get_or_init(|| {
+            let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+            // SAFETY: writes `options` of the given size.
+            let ok = unsafe {
+                self.device
+                    .CheckFeatureSupport(
+                        D3D12_FEATURE_D3D12_OPTIONS,
+                        (&raw mut options).cast(),
+                        size_of_val(&options) as u32,
+                    )
+                    .is_ok()
+            };
+            let supported = ok
+                && options.ConservativeRasterizationTier
+                    != D3D12_CONSERVATIVE_RASTERIZATION_TIER_NOT_SUPPORTED;
+            tracing::info!(supported, "host conservative rasterization support");
             supported
         })
     }
@@ -4100,6 +4124,14 @@ impl Host {
             lists.push(Some(check));
         }
         let prepared = std::time::Instant::now();
+        // Scene and compositor commands share this ordered native queue.
+        // Publish the last producer in submission order while holding its lock.
+        // Waiting for the CPU readback worker would miss the following present.
+        if display::spatial_source().is_some()
+            && let Some(image) = runs.iter().rev().find_map(|list| list.deferred().spatial_scene.clone())
+        {
+            display::publish_scene((crate::queue::presented() + 1, image));
+        }
         if late {
             *submitted += 1;
             // SAFETY: closed lists; the fence is ours.
@@ -5048,6 +5080,18 @@ impl HostList {
     pub(crate) fn capture_after(&self, buffer: ID3D12Resource, save: impl FnOnce(&ID3D12Resource) + Send + 'static) {
         self.keep(&buffer);
         self.deferred().captures.push(Box::new(move || save(&buffer)));
+    }
+
+    pub(crate) fn spatial_scene(&self, target: crate::object::This) {
+        let Some(image) = crate::resource::host_copy(target) else { return };
+        // SAFETY: the copy holds the native texture alive.
+        let d = unsafe { image.texture.GetDesc() };
+        if matches!(d.Format.0, 9 | 10) && d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            && d.DepthOrArraySize == 1 && d.SampleDesc.Count == 1
+            && !d.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+        {
+            self.deferred().spatial_scene = Some(image);
+        }
     }
 
     /// Locates a small, scratch-backed constant view by its actual bound VA.

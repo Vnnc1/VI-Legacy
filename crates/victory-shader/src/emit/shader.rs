@@ -85,6 +85,24 @@ pub const USER_VIEW_ADDRESS: u32 = 0x101;
 /// a spilled user-data table.
 pub const USER_VIEW_BIAS: u32 = 0x103;
 
+/// Internal root UAV `u251` in [`ROOT_CBV_SPACE`] for software mesh-shader
+/// emulation (`mesh_emul`): dword 0 is the per-draw vertex/primitive dword
+/// cursor, and bytes `16..36` hold `D3D12_DRAW_INDEXED_ARGUMENTS` (dword 4 at
+/// byte `16` is `IndexCountPerInstance`, incremented atomically per triangle).
+pub const SLOT_MESH_CTRL: u8 = 251;
+/// Internal root UAV/SRV `u250`/`t250` in [`ROOT_CBV_SPACE`] holding emitted
+/// mesh-shader vertex and primitive attributes as 32-bit dwords.
+pub const SLOT_MESH_VTX: u8 = 250;
+/// Internal root UAV `u249` in [`ROOT_CBV_SPACE`] holding emitted `u32`
+/// triangle indices for the passthrough vertex stage.
+pub const SLOT_MESH_IDX: u8 = 249;
+/// Byte offset of `D3D12_DRAW_INDEXED_ARGUMENTS` inside [`SLOT_MESH_CTRL`].
+pub const MESH_CTRL_ARGS_OFFSET: u32 = 16;
+/// Capacity of the [`SLOT_MESH_VTX`] buffer in 32-bit dwords (32 MiB).
+pub const MESH_VTX_CAP_DWORDS: u32 = 8 * 1024 * 1024;
+/// Capacity of the [`SLOT_MESH_IDX`] buffer in `u32` indices (8 MiB).
+pub const MESH_IDX_CAP: u32 = 2 * 1024 * 1024;
+
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
     pub const RAW_BUFFERS: u64 = 1 << 4;

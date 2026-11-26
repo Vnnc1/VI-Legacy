@@ -779,7 +779,47 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(feature = "diagnostics")]
+/// Per-present timing for a hardware run without the GPU capture instrumentation.
+#[cfg(windows)]
+fn record_frame_time(frame: u64) {
+    use std::io::{BufWriter, Write};
+    use std::sync::{Mutex, OnceLock};
+    use std::time::Instant;
+
+    struct Trace {
+        out: BufWriter<std::fs::File>,
+        start: Instant,
+        last: Instant,
+        flushed: Instant,
+        draws: u64,
+    }
+    static TRACE: OnceLock<Option<Mutex<Trace>>> = OnceLock::new();
+    let Some(trace) = TRACE.get_or_init(|| {
+        let path = std::env::var_os("VICTORY_FRAME_TIMES")?;
+        let file = std::fs::File::create_new(path).map_err(|error| {
+            tracing::warn!(%error, "could not create the frame timing trace");
+        }).ok()?;
+        let mut out = BufWriter::new(file);
+        writeln!(out, "frame,elapsed_us,interval_us,draws").ok()?;
+        let start = Instant::now();
+        Some(Mutex::new(Trace { out, start, last: start, flushed: start, draws: 0 }))
+    }) else { return };
+    let mut trace = trace.lock().unwrap_or_else(|e| e.into_inner());
+    let now = Instant::now();
+    let elapsed = (now - trace.start).as_micros();
+    let interval = (now - trace.last).as_micros();
+    let draws = crate::draw::drawn();
+    let added = draws.saturating_sub(trace.draws);
+    trace.last = now;
+    trace.draws = draws;
+    let _ = writeln!(trace.out, "{frame},{elapsed},{interval},{added}");
+    if (now - trace.flushed).as_secs() >= 1 {
+        let _ = trace.out.flush();
+        trace.flushed = now;
+    }
+}
+
+#[cfg(any(windows, feature = "diagnostics"))]
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
@@ -812,6 +852,8 @@ extern "system" fn present(
     #[cfg(windows)]
     release_held(forces());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(windows)]
+    record_frame_time(frame);
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();
         #[cfg(windows)]
@@ -843,7 +885,7 @@ extern "system" fn present(
     #[cfg(all(windows, feature = "diagnostics"))]
     {
         crate::capture::frame_drew(frame, crate::draw::drawn());
-        if crate::capture::listed(frame) {
+        if crate::capture::target_frame(frame) {
             crate::capture::dump_targets(frame);
         }
     }
@@ -854,6 +896,12 @@ extern "system" fn present(
         if let (Some(base), Some(overlay), Some(host)) =
             (pair[0].surface(), pair[1].surface(), crate::host::host())
         {
+            #[cfg(feature = "diagnostics")]
+            for (i, surface) in [&base, &overlay].into_iter().enumerate() {
+                // SAFETY: both surface() calls above verified one resource per plane.
+                let resource = unsafe { *pair[i].resources };
+                crate::capture::display_plane(host, frame, i, resource, surface);
+            }
             match host.present_pair(&base, &overlay, frame) {
                 Ok(shown) => {
                     #[cfg(feature = "diagnostics")]

@@ -18,6 +18,9 @@ use victory_shader::emit::{StaticSampler, UserData};
 use victory_shader::resource::RootIndexedView;
 use victory_shader::{HwStage, RootType};
 
+#[cfg(windows)]
+pub(crate) mod mesh;
+
 static CACHE: OnceLock<Cache> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static MISSES: AtomicU64 = AtomicU64::new(0);
@@ -415,7 +418,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
 mod tests {
     use super::*;
 
-    fn shader() -> HostShader {
+    pub(super) fn shader() -> HostShader {
         HostShader {
             stage: HwStage::Ps,
             dxil: b"DXBC and the rest".to_vec(),

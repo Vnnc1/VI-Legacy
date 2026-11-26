@@ -55,7 +55,7 @@
 //!   require SM 6.6 atomic support on typed and descriptor-heap resources.
 //!
 //! Entry points: [`translate`] (container bytes as the title passes them
-//! at pipeline creation → [`HostShader`]), [`emit`] (the same with the
+//! at pipeline creation â†’ [`HostShader`]), [`emit`] (the same with the
 //! earlier stages already run). The root constants of each stage must
 //! cover [`HostShader::user_data_dwords`]. Stability: these types and the
 //! binding scheme are what pipeline creation builds on; changes are
@@ -89,6 +89,7 @@ mod intersect_tests;
 #[cfg(all(windows, any(test, feature = "host")))]
 pub mod host;
 mod lower;
+mod mesh_emul;
 mod own_bits;
 mod rect;
 mod sampler;
@@ -111,13 +112,14 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use bitcode::census;
 pub use sampler::StaticSampler;
 pub use lower::{host_max_wave, set_host_max_wave};
+pub use mesh_emul::{EmulatedMesh, emulate_mesh};
 pub use rect::rect_list_gs;
 pub use shader::{
-    HEAP_SPACE_BASE, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS,
-    SLOT_MEMORY, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_VIEW_BYTES, SLOT_VIEWS, SLOT_VIEWS_COUNT,
-    USER_DATA_SPACE, USER_MEMORY_BASE,
-    USER_VIEW_ADDRESS, USER_VIEW_BIAS, host_shader_model, set_host_shader_model,
-    set_view_heap_limit, view_heap_limit,
+    HEAP_SPACE_BASE, MEMORY_FAULTS, MEMORY_PAGES, MESH_CTRL_ARGS_OFFSET, MESH_IDX_CAP,
+    MESH_VTX_CAP_DWORDS, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_MESH_CTRL,
+    SLOT_MESH_IDX, SLOT_MESH_VTX, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_VIEW_BYTES, SLOT_VIEWS,
+    SLOT_VIEWS_COUNT, USER_DATA_SPACE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+    host_shader_model, set_host_shader_model, set_view_heap_limit, view_heap_limit,
 };
 
 /// The loop limit without an override: 4096.

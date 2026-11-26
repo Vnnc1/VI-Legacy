@@ -24,6 +24,39 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+struct CopyHistory {
+    pages: Vec<u64>,
+    // Latest and widest synchronized intervals. A partial page outside the
+    // queried interval must still be treated as stale.
+    ranges: [(usize, usize, u64); 2],
+}
+
+impl CopyHistory {
+    fn range_epoch(&self, from: usize, to: usize) -> u64 {
+        self.ranges
+            .iter()
+            .filter(|&&(start, end, _)| start <= from && to <= end)
+            .map(|&(_, _, epoch)| epoch)
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn remember(&mut self, from: usize, to: usize, epoch: u64) {
+        self.ranges[0] = (from, to, epoch);
+        if to - from >= self.ranges[1].1 - self.ranges[1].0 {
+            self.ranges[1] = (from, to, epoch);
+        }
+    }
+}
+
+fn reuse_partial_ranges() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_PARTIAL_REFRESH").is_some_and(|v| v == "1"))
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) static PARTIAL_SAVED_BYTES: AtomicU64 = AtomicU64::new(0);
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
@@ -34,7 +67,7 @@ pub(crate) struct Shadow {
     len: u64,
     /// Per page of title memory from `start`'s on: the write-watch asking
     /// after which it was last copied (0: never).
-    copied: Mutex<Vec<u64>>,
+    copied: Mutex<CopyHistory>,
     /// Whether the memory is write-watched: unknown, yes, no.
     watched: AtomicU8,
     /// Ranges shaders of a submission not yet copied back may be writing:
@@ -1541,7 +1574,7 @@ pub(crate) fn window_use() -> [u64; 8] {
     let loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
     for s in loose.values() {
         let copied = s.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let pages = copied.iter().filter(|&&at| at != 0).count() as u64;
+        let pages = copied.pages.iter().filter(|&&at| at != 0).count() as u64;
         out[0] += (pages * PAGE as u64).min(s.len);
         if crate::host::references(&s.buffer) > 1 {
             out[1] += 1;
@@ -1717,7 +1750,10 @@ impl Shadow {
             gpu,
             start,
             len,
-            copied: Mutex::new(vec![0; pages as usize]),
+            copied: Mutex::new(CopyHistory {
+                pages: vec![0; pages as usize],
+                ranges: [(0, 0, 0); 2],
+            }),
             watched: AtomicU8::new(0),
             pending: Mutex::default(),
             flights: Mutex::default(),
@@ -2222,7 +2258,7 @@ impl Shadow {
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         busy.into_iter().any(|(a, e)| match crate::watch::asked(a, e) {
             Some((_, written)) => written.into_iter().any(|(page, write)| {
-                page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at)
+                page >= base && copied.pages.get(page - base).is_none_or(|&at| at == 0 || write > at)
             }),
             None => true,
         })
@@ -2280,7 +2316,7 @@ impl Shadow {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                 written
                     .into_iter()
-                    .filter(|&(page, write)| page >= base && copied.get(page - base).is_none_or(|&at| at == 0 || write > at))
+                    .filter(|&(page, write)| page >= base && copied.pages.get(page - base).is_none_or(|&at| at == 0 || write > at))
                     .map(|(page, _)| page)
                     .collect()
             };
@@ -2346,7 +2382,7 @@ impl Shadow {
                 // only whole pages, and the page is looked at again.
                 if (page * PAGE).max(start) >= a && ((page + 1) * PAGE).min(end) <= e {
                     let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(at) = copied.get_mut(page - base) {
+                    if let Some(at) = copied.pages.get_mut(page - base) {
                         *at = now;
                     }
                 }
@@ -2402,7 +2438,7 @@ impl Shadow {
         if self.watched.load(Ordering::Relaxed) != NOT_WATCHED {
             if let Some((now, written)) = crate::watch::writes(from, to, true) {
                 self.watched.store(1, Ordering::Relaxed);
-                let copied = self.copy_stale(from, to, now, &written);
+                let copied = self.copy_stale(from, to, now, &written, reuse_partial_ranges());
                 #[cfg(feature = "diagnostics")]
                 {
                     use crate::copystat::{C, add};
@@ -2426,10 +2462,20 @@ impl Shadow {
     /// Copies the pages of `[from, to)` written after their last copy
     /// (`written`: last writes by page, in page order; `now`: this
     /// asking), whole pages within the buffer.
-    fn copy_stale(&self, from: usize, to: usize, now: u64, written: &[(usize, u64)]) -> usize {
+    fn copy_stale(
+        &self,
+        from: usize,
+        to: usize,
+        now: u64,
+        written: &[(usize, u64)],
+        reuse: bool,
+    ) -> usize {
         let base = self.start as usize / PAGE;
         let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let mut writes = written.iter().peekable();
+        let ranged = if reuse { copied.range_epoch(from, to) } else { 0 };
+        #[cfg(feature = "diagnostics")]
+        let mut saved = 0u64;
         let (mut bytes, mut run) = (0, None);
         let last = (to - 1) / PAGE;
         for page in from / PAGE..=last {
@@ -2440,8 +2486,13 @@ impl Shadow {
                 }
                 _ => 0,
             };
-            let at = &mut copied[page - base];
-            if *at == 0 || write > *at {
+            let at = &mut copied.pages[page - base];
+            let taken = (*at).max(ranged);
+            #[cfg(feature = "diagnostics")]
+            if (*at == 0 || write > *at) && taken != 0 && write <= taken {
+                saved += ((to.min((page + 1) * PAGE)) - from.max(page * PAGE)) as u64;
+            }
+            if taken == 0 || write > taken {
                 // A page only partly in the range is copied in part: it
                 // stays stale for the rest.
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -2456,6 +2507,13 @@ impl Shadow {
         // Cut to the range: next to it shaders may be writing the copy.
         if let Some(first) = run {
             bytes += self.copy((first * PAGE).max(from), ((last + 1) * PAGE).min(to));
+        }
+        if reuse {
+            copied.remember(from, to, now);
+        }
+        #[cfg(feature = "diagnostics")]
+        if saved > 0 {
+            PARTIAL_SAVED_BYTES.fetch_add(saved, Ordering::Relaxed);
         }
         bytes
     }
@@ -2710,16 +2768,18 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
     {
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
         let keys: Vec<(u64, u64)> = map
-            .range((at.saturating_sub(WINDOW), 0)..(end, 0))
-            .filter(|(key, shadow)| shadow.place.is_some() && key.0 + key.1 > at)
+            // A sized request can span several 4 MiB cells.
+            .range(..(end, 0))
+            .filter(|(key, shadow)| shadow.place.is_some() && key.0.saturating_add(key.1) > at)
             .map(|(key, _)| *key)
             .collect();
         gone.extend(keys.into_iter().filter_map(|key| map.remove(&key)));
     }
     {
-        // As `lookup` finds a buffer: among the 256 that start below.
+        // Evict every overlapping binding, including large parent buffers
+        // hidden behind any number of shorter, more recent registrations.
         let mut map = buffers();
-        for (_, entry) in map.range_mut(..(end, 0)).rev().take(256) {
+        for (_, entry) in map.range_mut(..(end, 0)) {
             if entry.end > at && entry.shadow.as_ref().is_some_and(|s| s.place.is_some()) {
                 gone.extend(entry.shadow.take());
             }
@@ -3063,6 +3123,28 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
 #[cfg(test)]
 mod window_tests {
     use super::{WINDOW, cover, grid, holder, longest_tail, tail_of, window_of};
+
+    #[test]
+    fn partial_refresh_preserves_new_writes_and_unseen_bytes() {
+        use super::{PAGE, Shadow, host};
+        let Some(host) = host() else { return };
+        let (buffer, destination) = host.shared_buffer(PAGE as u64).expect("a shared buffer");
+        let mut source = vec![0x72u8; PAGE * 2];
+        let start = (source.as_ptr() as usize).next_multiple_of(PAGE);
+        let offset = start - source.as_ptr() as usize;
+        let shadow = Shadow::new(buffer, destination, 0, start as u64, PAGE as u64);
+        let page = start / PAGE;
+        assert_eq!(shadow.copy_stale(start + 64, start + 128, 1, &[], true), 64);
+        assert_eq!(shadow.copy_stale(start + 72, start + 90, 2, &[], true), 0);
+        assert_eq!(shadow.copy_stale(start + 160, start + 192, 3, &[], true), 32);
+        source[offset + 75] = 0x91;
+        let dirty = [(page, 4)];
+        assert_eq!(shadow.copy_stale(start + 72, start + 90, 4, &dirty, true), 18);
+        // Refreshing a smaller slice after a write does not validate the tail.
+        assert_eq!(shadow.copy_stale(start + 115, start + 120, 5, &dirty, true), 5);
+        // SAFETY: CPU-visible mapped buffer kept alive by shadow for the test.
+        unsafe { assert_eq!((*destination.add(75), *destination.add(165)), (0x91, 0x72)) };
+    }
 
     /// An ask that may take any window takes the longest that holds all of
     /// it, and none that holds only a part.

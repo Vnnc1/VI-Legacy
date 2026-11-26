@@ -21,7 +21,9 @@ tempfile.workspace = true
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
-diagnostics = []
+diagnostics = ["d3d12-debug"]
+# Enable the native validation layer without changing the commands recorded by the runtime.
+d3d12-debug = []
 
 [lints]
 workspace = true

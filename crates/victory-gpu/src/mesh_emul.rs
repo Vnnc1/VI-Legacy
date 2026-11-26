@@ -1,0 +1,275 @@
+//! Host GPU scratch buffers and command-recording helpers for SM 6.5 software
+//! mesh-shader emulation (`victory_shader::emit::emulate_mesh`).
+
+use std::sync::OnceLock;
+
+use victory_shader::emit::{MESH_CTRL_ARGS_OFFSET, MESH_IDX_CAP, MESH_VTX_CAP_DWORDS};
+use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_UINT;
+
+use crate::host::{HostList, host, name, transition};
+
+pub(crate) struct MeshScratch {
+    pub(crate) ctrl_buf: ID3D12Resource,
+    pub(crate) vtx_buf: ID3D12Resource,
+    pub(crate) idx_buf: ID3D12Resource,
+    init_upload: ID3D12Resource,
+    pub(crate) ctrl_gpu: u64,
+    pub(crate) vtx_gpu: u64,
+    pub(crate) idx_gpu: u64,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for MeshScratch {}
+// SAFETY: as above.
+unsafe impl Sync for MeshScratch {}
+
+const INIT_BYTES: u64 = 36;
+
+pub(crate) fn scratch() -> Option<&'static MeshScratch> {
+    static SCRATCH: OnceLock<Option<MeshScratch>> = OnceLock::new();
+    SCRATCH.get_or_init(make).as_ref()
+}
+
+fn make() -> Option<MeshScratch> {
+    let h = host()?;
+    let vtx_bytes = u64::from(MESH_VTX_CAP_DWORDS) * 4;
+    let idx_bytes = u64::from(MESH_IDX_CAP) * 4;
+    let ctrl_buf = h.uav_buffer(64)?;
+    let vtx_buf = h.uav_buffer(vtx_bytes)?;
+    let idx_buf = h.uav_buffer(idx_bytes)?;
+    let (init_upload, ptr) = h.upload_buffer(64)?;
+    name(&ctrl_buf, || "mesh emul ctrl".into());
+    name(&vtx_buf, || "mesh emul vertices".into());
+    name(&idx_buf, || "mesh emul indices".into());
+    name(&init_upload, || "mesh emul init".into());
+    // Bytes 0..16: `[vtx_cursor=0, 0, 0, 0]`.
+    // Bytes 16..36: `D3D12_DRAW_INDEXED_ARGUMENTS { IndexCountPerInstance: 0,
+    // InstanceCount: 1, StartIndexLocation: 0, BaseVertexLocation: 0,
+    // StartInstanceLocation: 0 }`.
+    let words: [u32; 9] = [0, 0, 0, 0, 0, 1, 0, 0, 0];
+    // SAFETY: `upload_buffer(64)` handed back at least 36 writable bytes.
+    unsafe {
+        std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), ptr, size_of_val(&words));
+    }
+    // SAFETY: live D3D12 buffer resources.
+    let (ctrl_gpu, vtx_gpu, idx_gpu) = unsafe {
+        (
+            ctrl_buf.GetGPUVirtualAddress(),
+            vtx_buf.GetGPUVirtualAddress(),
+            idx_buf.GetGPUVirtualAddress(),
+        )
+    };
+    tracing::info!(
+        vtx_mb = vtx_bytes >> 20,
+        idx_mb = idx_bytes >> 20,
+        "SM 6.5 software mesh-shader scratch buffers allocated"
+    );
+    Some(MeshScratch {
+        ctrl_buf,
+        vtx_buf,
+        idx_buf,
+        init_upload,
+        ctrl_gpu,
+        vtx_gpu,
+        idx_gpu,
+    })
+}
+
+fn uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
+    D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: borrowed pointer, never released by the barrier.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    }
+}
+
+/// Resets `ctrl_buf` and transitions `ctrl_buf`, `vtx_buf`, `idx_buf` from
+/// `COMMON` into `UNORDERED_ACCESS` ahead of the emulated mesh compute pass.
+pub(crate) fn begin_compute(list: &HostList, s: &MeshScratch) {
+    let l = &list.list;
+    // SAFETY: open command list and live scratch resources resting in COMMON.
+    unsafe {
+        l.ResourceBarrier(&[
+            transition(&s.ctrl_buf, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST),
+            transition(
+                &s.vtx_buf,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ),
+            transition(
+                &s.idx_buf,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            ),
+        ]);
+        l.CopyBufferRegion(&s.ctrl_buf, 0, &s.init_upload, 0, INIT_BYTES);
+        l.ResourceBarrier(&[transition(
+            &s.ctrl_buf,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        )]);
+    }
+}
+
+/// Transitions `ctrl_buf`, `vtx_buf`, `idx_buf` from `UNORDERED_ACCESS` into
+/// their graphics read states (`INDIRECT_ARGUMENT`, `NON_PIXEL_SHADER_RESOURCE`,
+/// `INDEX_BUFFER`) and binds the index buffer + triangle-list topology.
+pub(crate) fn compute_to_graphics(list: &HostList, s: &MeshScratch) {
+    let l = &list.list;
+    let ibv = D3D12_INDEX_BUFFER_VIEW {
+        BufferLocation: s.idx_gpu,
+        SizeInBytes: MESH_IDX_CAP * 4,
+        Format: DXGI_FORMAT_R32_UINT,
+    };
+    // SAFETY: open command list and live scratch resources in UNORDERED_ACCESS.
+    unsafe {
+        l.ResourceBarrier(&[
+            uav_barrier(&s.ctrl_buf),
+            uav_barrier(&s.vtx_buf),
+            uav_barrier(&s.idx_buf),
+            transition(
+                &s.ctrl_buf,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            ),
+            transition(
+                &s.vtx_buf,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            ),
+            transition(
+                &s.idx_buf,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_INDEX_BUFFER,
+            ),
+        ]);
+        l.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+        l.IASetIndexBuffer(Some(&ibv));
+    }
+}
+
+/// Executes the indirect indexed draw from `ctrl_buf + 16` and returns all
+/// scratch buffers to `COMMON` for the next emulated mesh draw.
+pub(crate) fn finish_graphics(
+    list: &HostList,
+    s: &MeshScratch,
+    indexed_sig: &ID3D12CommandSignature,
+) {
+    let l = &list.list;
+    // SAFETY: open command list, live signature and scratch buffers.
+    unsafe {
+        l.ExecuteIndirect(
+            indexed_sig,
+            1,
+            &s.ctrl_buf,
+            u64::from(MESH_CTRL_ARGS_OFFSET),
+            None::<&ID3D12Resource>,
+            0,
+        );
+    }
+    abort_graphics(list, s);
+}
+
+/// Read the indirect arguments and a prefix of each output after the indexed draw.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn capture_output(
+    list: &HostList,
+    s: &MeshScratch,
+    pipeline: &str,
+    indirect_args: Option<(&ID3D12Resource, u64)>,
+) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNT: AtomicUsize = AtomicUsize::new(0);
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("VICTORY_MESH_OUTPUT_PROBE").is_some_and(|v| v == "1")) {
+        return;
+    }
+    let frame = crate::queue::presented() + 1;
+    if !crate::capture::target_frame(frame) {
+        return;
+    }
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    if n >= 32 {
+        return;
+    }
+    let prefix = format!("mesh-{frame}-{n:02}");
+    tracing::info!(frame, sample = n, pipeline, "capturing emulated mesh output");
+    if let Some((args, offset)) = indirect_args {
+        let indirect = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+        let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        // SAFETY: indirect::bound leaves the clamped argument buffer in INDIRECT_ARGUMENT.
+        unsafe { list.list.ResourceBarrier(&[transition(args, indirect, copy)]) };
+        crate::capture::draw_buffer(list, format!("{prefix}-dispatch"), args, offset, 12);
+        // SAFETY: the caller will return the argument buffer to its resting state.
+        unsafe { list.list.ResourceBarrier(&[transition(args, copy, indirect)]) };
+    }
+    for (kind, source, len) in [
+        ("args", &s.ctrl_buf, 36),
+        ("indices", &s.idx_buf, 256),
+        ("vertices", &s.vtx_buf, 256),
+    ] {
+        let common = D3D12_RESOURCE_STATE_COMMON;
+        let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        // SAFETY: finish_graphics restored COMMON on each live output.
+        unsafe { list.list.ResourceBarrier(&[transition(source, common, copy)]) };
+        crate::capture::draw_buffer(list, format!("{prefix}-{kind}"), source, 0, len);
+        // SAFETY: draw_buffer only reads the selected region.
+        unsafe { list.list.ResourceBarrier(&[transition(source, copy, common)]) };
+    }
+}
+
+/// Restore the scratch state even when binding the graphics PSO failed.
+pub(crate) fn abort_graphics(list: &HostList, s: &MeshScratch) {
+    // SAFETY: begin_graphics put each live buffer into this read state.
+    unsafe {
+        list.list.ResourceBarrier(&[
+            transition(
+                &s.ctrl_buf,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_COMMON,
+            ),
+            transition(
+                &s.vtx_buf,
+                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                D3D12_RESOURCE_STATE_COMMON,
+            ),
+            transition(
+                &s.idx_buf,
+                D3D12_RESOURCE_STATE_INDEX_BUFFER,
+                D3D12_RESOURCE_STATE_COMMON,
+            ),
+        ]);
+    }
+}
+
+/// Aborts an emulated mesh draw after [`begin_compute`] if binding failed,
+/// returning all scratch buffers cleanly to `COMMON`.
+pub(crate) fn abort_compute(list: &HostList, s: &MeshScratch) {
+    // SAFETY: open command list and live scratch resources in UNORDERED_ACCESS.
+    unsafe {
+        list.list.ResourceBarrier(&[
+            transition(
+                &s.ctrl_buf,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
+            ),
+            transition(
+                &s.vtx_buf,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
+            ),
+            transition(
+                &s.idx_buf,
+                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                D3D12_RESOURCE_STATE_COMMON,
+            ),
+        ]);
+    }
+}

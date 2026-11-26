@@ -345,11 +345,17 @@ fn spawn_worker(i: usize) -> bool {
     spawned.is_ok()
 }
 
-/// Starts the workers (half the logical processors, 2 to 8) on first use.
+/// Starts the pipeline workers. A small RAM budget can make concurrent
+/// driver compilations expensive. Keep the usual pool unless explicitly set.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
-        let workers = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8));
+        let usual = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8));
+        let workers = std::env::var("VICTORY_PIPELINE_WORKERS")
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .map_or(usual, |n| n.clamp(1, 64));
+        tracing::info!(workers, "starting host pipeline workers");
         let mut running = false;
         for i in 0..workers {
             running |= spawn_worker(i);

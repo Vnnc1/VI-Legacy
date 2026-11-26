@@ -1316,7 +1316,7 @@ pub(crate) fn room_for_short() -> bool {
     if percent == 0 {
         return false;
     }
-    if commit_short(50) {
+    if commit_short(50) || ram_short(50) {
         COMMIT_SHORT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return false;
     }
@@ -1516,7 +1516,7 @@ pub(crate) fn room() -> bool {
     let filled = KINDS[1].load(Relaxed);
     let video = crate::host::host().and_then(|h| h.video_memory());
     let floor = video.map_or(FLOOR, |[budget, ..]| (budget / 4).min(FLOOR));
-    if filled >= floor && commit_short(100) {
+    if filled >= floor && (commit_short(100) || ram_short(100)) {
         COMMIT_SHORT[0].fetch_add(1, Relaxed);
         return false;
     }
@@ -1584,6 +1584,61 @@ fn commit_short(percent: u64) -> bool {
         m.ullAvailPageFile
     };
     short_of_commit(left, reserve, percent)
+}
+
+/// Physical-RAM reserve (`VICTORY_RAM_RESERVE_MB`; defaults to 1536 MiB on
+/// hosts with at most 20 GiB of physical RAM, `0` disables it) preventing
+/// non-local GPU memory spillover from swap-thrashing 16 GiB machines even when
+/// Windows has a large pagefile.
+#[cfg(windows)]
+fn ram_short(percent: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    static RESERVE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let reserve = *RESERVE.get_or_init(|| {
+        let configured = std::env::var("VICTORY_RAM_RESERVE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let mb = match configured {
+            Some(mb) => mb.min(32_768),
+            None => {
+                // SAFETY: plain data filled by `GlobalMemoryStatusEx`.
+                let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+                m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+                let total = if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 {
+                    m.ullTotalPhys
+                } else {
+                    u64::MAX
+                };
+                if total <= (20 << 30) { 1536 } else { 0 }
+            }
+        };
+        let bytes = mb << 20;
+        if bytes > 0 {
+            tracing::info!(
+                reserve_mb = mb,
+                "VICTORY_RAM_RESERVE_MB: switching indexed textures to lower mips when free physical RAM drops below reserve"
+            );
+        }
+        bytes
+    });
+    if reserve == 0 {
+        return false;
+    }
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static AVAIL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let tenth = crate::host::now_ms() / 100 + 1;
+    let avail = if LAST.load(Relaxed) == tenth {
+        AVAIL.load(Relaxed)
+    } else {
+        let Some(avail) = crate::host::available_physical_ram() else {
+            return false;
+        };
+        AVAIL.store(avail, Relaxed);
+        LAST.store(tenth, Relaxed);
+        avail
+    };
+    short_of_commit(avail, reserve, percent)
 }
 
 /// The share of the card's budget, in percent, up to which host copies of

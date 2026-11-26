@@ -825,7 +825,7 @@ extern "system" fn copy_buffer_region(
     let _ = (this, dst, dst_offset, src, src_offset, len);
 }
 
-/// Whether the host copies use different substitutions or omit mip levels.
+/// Whether the host copies use different texel layouts.
 #[cfg(windows)]
 fn unlike(dst: This, src: This) -> bool {
     let unlike = crate::resource::stand_in_format(dst) != crate::resource::stand_in_format(src);
@@ -835,14 +835,47 @@ fn unlike(dst: This, src: This) -> bool {
             tracing::warn!(?dst, ?src, "copy between incompatible host texel layouts skipped")
         });
     }
-    let short = crate::resource::dropped(dst) > 0 || crate::resource::dropped(src) > 0;
-    if short {
-        static ONCE: std::sync::Once = std::sync::Once::new();
-        ONCE.call_once(|| {
-            tracing::warn!(?dst, ?src, "copy with a texture whose host copy leaves out its largest mips skipped")
-        });
+    unlike
+}
+
+/// D3D numbers mips first, then slices and planes. A shortened texture
+/// keeps each surviving mip's texel coordinates but renumbers its subresources.
+#[cfg(any(windows, test))]
+fn retained_subresource(index: u32, kept: u32, dropped: u32) -> Option<u32> {
+    if dropped == 0 {
+        return Some(index);
     }
-    unlike || short
+    let original = kept.checked_add(dropped)?;
+    let level = (index % original).checked_sub(dropped)?;
+    (index / original).checked_mul(kept)?.checked_add(level)
+}
+
+#[cfg(windows)]
+fn copy_retained_mips() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("VICTORY_RETAINED_MIP_COPIES").is_some_and(|value| value == "1"))
+}
+
+#[cfg(windows)]
+fn host_subresource(resource: This, texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, index: u32) -> Option<u32> {
+    let dropped = crate::resource::dropped(resource);
+    if dropped == 0 {
+        return Some(index);
+    }
+    if !copy_retained_mips() {
+        return None;
+    }
+    // SAFETY: the caller holds the live host texture.
+    let kept = u32::from(unsafe { texture.GetDesc() }.MipLevels);
+    let result = retained_subresource(index, kept, dropped);
+    if let Some(host_index) = result {
+        static FIRST_RETAINED: std::sync::Once = std::sync::Once::new();
+        FIRST_RETAINED.call_once(|| tracing::info!(index, host_index, dropped, kept, "copy addresses a retained texture mip"));
+    } else {
+        static FIRST_OMITTED: std::sync::Once = std::sync::Once::new();
+        FIRST_OMITTED.call_once(|| tracing::info!(index, dropped, kept, "copy addresses an omitted texture mip"));
+    }
+    result
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
@@ -856,6 +889,15 @@ extern "system" fn copy_resource(this: This, dst: This, src: This) {
             crate::resource::host_resource(src),
         ) {
             if unlike(dst, src) {
+                return;
+            }
+            let src_dropped = crate::resource::dropped(src);
+            if src_dropped != crate::resource::dropped(dst) {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| tracing::warn!(?dst, ?src, "whole texture copy with different retained mip ranges skipped"));
+                return;
+            }
+            if src_dropped > 0 && !copy_retained_mips() {
                 return;
             }
             // A source the title fills itself is uploaded first (upstream
@@ -960,6 +1002,11 @@ extern "system" fn copy_texture_region(
         if unlike(dst.resource, src.resource) {
             return;
         }
+        let mut to_location = dst;
+        if dst.kind == 0 {
+            let Some(index) = host_subresource(dst.resource, to, dst.footprint.offset as u32) else { return };
+            to_location.footprint.offset = u64::from(index);
+        }
         let mut from = src;
         let _upload; // keeps the source alive while this call records it
         #[cfg(feature = "diagnostics")]
@@ -989,6 +1036,8 @@ extern "system" fn copy_texture_region(
             let Some(texture) = crate::resource::host_resource(src.resource) else {
                 return;
             };
+            let Some(index) = host_subresource(src.resource, texture, src.footprint.offset as u32) else { return };
+            from.footprint.offset = u64::from(index);
             list.twin_use(src.resource, false, false);
             if crate::texture::title_written(texture) {
                 crate::texture::upload(list, src.resource, texture);
@@ -1001,7 +1050,6 @@ extern "system" fn copy_texture_region(
         list.twin_use(dst.resource, false, true);
         ensure_state(list, dst.resource, COPY_DEST);
         crate::texture::host_written(dst.resource);
-        let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
         #[cfg(feature = "diagnostics")]
@@ -1068,9 +1116,6 @@ fn read_back(
     if dst.kind != FOOTPRINT || src.kind == FOOTPRINT {
         return Err("not a texture subresource into a placed footprint");
     }
-    if crate::resource::dropped(src.resource) > 0 {
-        return Err("a texture whose host copy leaves out its largest mips");
-    }
     if (x, y, z) != (0, 0, 0) {
         return Err("a destination corner other than the footprint's");
     }
@@ -1080,6 +1125,7 @@ fn read_back(
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    let index = host_subresource(src.resource, texture, src.footprint.offset as u32).ok_or("requested mip omitted from the host texture")?;
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
@@ -1090,6 +1136,7 @@ fn read_back(
     ensure_state(list, src.resource, COPY_SOURCE);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
+    from.footprint.offset = u64::from(index);
     let mut to = dst;
     to.resource = buffer.as_raw().cast_const().cast();
     to.footprint = footprint;
@@ -1149,7 +1196,7 @@ extern "system" fn resolve(
         use windows::core::Interface;
         const RESOLVE_DEST: u32 = 0x1000;
         const RESOLVE_SOURCE: u32 = 0x2000;
-        if unlike(dst, src) {
+        if unlike(dst, src) || crate::resource::dropped(dst) > 0 || crate::resource::dropped(src) > 0 {
             return;
         }
         // Depth textures shaders also write: what they wrote, first.
@@ -2181,6 +2228,17 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[test]
+    fn shortened_copies_address_the_same_title_mip_in_each_plane() {
+        assert_eq!(retained_subresource(13, 6, 0), Some(13));
+        // Six original levels, two discarded. Verify both sides of each plane boundary.
+        let expected = [None, None, Some(0), Some(1), Some(2), Some(3),
+                        None, None, Some(4), Some(5), Some(6), Some(7)];
+        for (index, host) in expected.into_iter().enumerate() {
+            assert_eq!(retained_subresource(index as u32, 4, 2), host);
+        }
+    }
 
     #[test]
     fn every_inline_command_falls_back_to_the_table() {

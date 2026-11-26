@@ -48,8 +48,9 @@ windows-core = { workspace = true, optional = true }
 tempfile.workspace = true
 
 [features]
+scripted-input = []
 # Debugging switches (scripted keys and the like).
-diagnostics = ["victory-gpu/diagnostics", "victory-loader/diagnostics", "windows-sys/Win32_System_IO", "dep:windows", "dep:windows-core"]
+diagnostics = ["scripted-input", "victory-gpu/diagnostics", "victory-loader/diagnostics", "windows-sys/Win32_System_IO", "dep:windows", "dep:windows-core"]
 
 [lints]
 workspace = true

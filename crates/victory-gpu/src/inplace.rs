@@ -268,7 +268,7 @@ struct Views {
     /// By address: bytes, the section's handle, the offset in it.
     views: BTreeMap<usize, (usize, usize, u64)>,
     /// Sections by handle: bytes, and whether made committed.
-    sections: BTreeMap<usize, (u64, bool)>,
+    sections: BTreeMap<usize, (u64, bool, u64)>,
 }
 
 static VIEWS: Mutex<Views> = Mutex::new(Views { views: BTreeMap::new(), sections: BTreeMap::new() });
@@ -280,7 +280,8 @@ fn views() -> std::sync::MutexGuard<'static, Views> {
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
-    views().sections.insert(section, (bytes, committed));
+    static SERIAL: AtomicU64 = AtomicU64::new(1);
+    views().sections.insert(section, (bytes, committed, SERIAL.fetch_add(1, Ordering::Relaxed)));
 }
 
 /// The runtime mapped `[at, at + len)` as a view of `section` from
@@ -339,6 +340,93 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
 /// [`Cover`] of `[at, at + len)` by the title's views as they are now.
 pub(crate) fn cover(at: usize, len: usize) -> Cover {
     cover_in(&views().views, at, len)
+}
+
+/// Bounded upload-heap CBV experiment. A separately mapped view pins only
+/// the requested pages and remains alive with every command list using it.
+pub(crate) fn constant_budget() -> u64 {
+    static MB: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MB.get_or_init(|| {
+        std::env::var("VICTORY_ALIAS_CBV_MB").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0).min(128) << 20
+    })
+}
+
+static PINNED: AtomicU64 = AtomicU64::new(0);
+struct ConstantView {
+    address: usize,
+    bytes: u64,
+}
+impl Drop for ConstantView {
+    fn drop(&mut self) {
+        if self.address != 0 {
+            // SAFETY: the buffer and heap fields are dropped before the mapping.
+            unsafe {
+                mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: self.address as *mut c_void });
+            }
+        }
+        PINNED.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+pub(crate) struct ConstantAlias {
+    buffer: ID3D12Resource,
+    _heap: ID3D12Heap,
+    _view: ConstantView,
+}
+
+/// Resolve the title address at submission. A changed section or offset
+/// selects a new physical binding even if the title reuses the same VA.
+pub(crate) fn constant_alias(device: &ID3D12Device, address: usize, size: usize) -> Option<(std::sync::Arc<ConstantAlias>, u64)> {
+    type Aliases = BTreeMap<(u64, u64, usize), std::sync::Weak<ConstantAlias>>;
+    static CACHE: Mutex<Aliases> = Mutex::new(BTreeMap::new());
+    if !address.is_multiple_of(256) || !(1..=K64).contains(&size) {
+        return None;
+    }
+    let base = address & !(K64 - 1);
+    let bias = address - base;
+    let len = (bias + size).next_multiple_of(K64);
+    base.checked_add(len)?;
+    let reading = crate::watch::title_memory_reading_now()?;
+    let mappings = views();
+    let Cover::Run(handle, offset) = cover_in(&mappings.views, base, len) else { return None };
+    let &(capacity, _, serial) = mappings.sections.get(&handle)?;
+    if !offset.is_multiple_of(K64 as u64) || offset.checked_add(len as u64)? > capacity {
+        return None;
+    }
+    let key = (serial, offset, len);
+    let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    let alias = if let Some(found) = cache.get(&key).and_then(std::sync::Weak::upgrade) {
+        found
+    } else {
+        let bytes = len as u64;
+        PINNED.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            n.checked_add(bytes).filter(|&total| total <= constant_budget())
+        }).ok()?;
+        let mut view = ConstantView { address: 0, bytes };
+        // SAFETY: the remapping guard holds the physical mapping still
+        // while we open our independent view of the same backing pages.
+        view.address = unsafe { mem::MapViewOfFile(handle as _, mem::FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, len) }.Value as usize;
+        drop(mappings);
+        drop(reading);
+        if view.address == 0 {
+            return None;
+        }
+        let heap = open(device, From::Region(view.address)).ok()?;
+        // SAFETY: a query on the live heap. Drivers opening a larger
+        // region would defeat the pin budget, so fall back immediately.
+        if unsafe { heap.GetDesc() }.SizeInBytes != bytes {
+            return None;
+        }
+        let buffer = place(device, &heap, 0, bytes).ok()?;
+        let new = std::sync::Arc::new(ConstantAlias { buffer, _heap: heap, _view: view });
+        if cache.len() >= 512 {
+            cache.retain(|_, v| v.strong_count() != 0);
+        }
+        cache.insert(key, std::sync::Arc::downgrade(&new));
+        new
+    };
+    // SAFETY: alias owns the buffer for the duration of the binding.
+    let gpu = unsafe { alias.buffer.GetGPUVirtualAddress() } + bias as u64;
+    Some((alias, gpu))
 }
 
 /// Whether `[at, at + len)` is private memory, all committed and
@@ -464,11 +552,22 @@ impl Rig {
     /// `gpu`, the sum of the buffer's first two words in its third.
     fn shade(&mut self, gpu: u64) -> windows::core::Result<()> {
         const SOURCE: &str = "#define RS \"UAV(u0)\"\nRWByteAddressBuffer b : register(u0);\n[RootSignature(RS)]\n[numthreads(1, 1, 1)]\nvoid main() { b.Store(8, b.Load(0) + b.Load(4)); }\n";
+        let (root, pso) = self.compute_program(SOURCE)?;
+        // SAFETY: the root view names a live buffer.
+        self.run(|list| unsafe {
+            list.SetComputeRootSignature(&root);
+            list.SetPipelineState(&pso);
+            list.SetComputeRootUnorderedAccessView(0, gpu);
+            list.Dispatch(1, 1, 1);
+        })
+    }
+
+    fn compute_program(&self, source: &str) -> windows::core::Result<(ID3D12RootSignature, ID3D12PipelineState)> {
         let mut code: Option<ID3DBlob> = None;
         // SAFETY: the source and names live through the call; then the
         // blob's own bytes, which hold the root signature too.
         let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
-            D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("inplace"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None)?;
+            D3DCompile(source.as_ptr().cast(), source.len(), s!("inplace"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None)?;
             let code = code.ok_or_else(windows::core::Error::empty)?;
             let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
             let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
@@ -479,13 +578,7 @@ impl Rig {
             })?;
             (root, pso)
         };
-        // SAFETY: an open list of ours; the view names a live buffer.
-        self.run(|list| unsafe {
-            list.SetComputeRootSignature(&root);
-            list.SetPipelineState(&pso);
-            list.SetComputeRootUnorderedAccessView(0, gpu);
-            list.Dispatch(1, 1, 1);
-        })
+        Ok((root, pso))
     }
 
     /// Milliseconds the card takes to copy `bytes` of `from` into its own
@@ -894,7 +987,7 @@ fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
         big >> 20
     ));
     let mut kinds: BTreeMap<(u64, bool), u64> = BTreeMap::new();
-    for &(bytes, committed) in v.sections.values() {
+    for &(bytes, committed, _) in v.sections.values() {
         *kinds.entry((bytes, committed)).or_default() += 1;
     }
     for ((bytes, committed), n) in kinds {
@@ -1026,14 +1119,12 @@ mod tests {
     #[test]
     #[ignore = "reports a capability of the installed physical adapter"]
     fn native_reserved_section_alias() {
-        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
         const LEN: usize = 2 * K64;
         // SAFETY: the test owns both views and releases the resource and heap before unmapping.
         unsafe {
-            let mut device: Option<ID3D12Device> = None;
-            D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device).expect("native D3D12 device");
-            let mut rig = Rig::new(&device.unwrap()).expect("test queue");
+            let host = crate::host::host().expect("native runtime adapter");
+            let mut rig = Rig::new(&host.device).expect("test queue");
             let handle = mem::CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_RESERVE, 0, (8 * K64) as u32, std::ptr::null());
             assert!(!handle.is_null());
             let title = mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, K64 as u32, LEN);
@@ -1058,6 +1149,19 @@ mod tests {
                 // Submit a copy of the old pages, held behind a CPU-controlled fence.
                 // Rebind the simulated title VA to other pages before letting the GPU read.
                 let gate: ID3D12Fence = rig.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                let table = crate::descriptor::host::HostHeap::new(false, 8).expect("runtime shader-visible heap");
+                let old_slot = table.dynamic(1).unwrap();
+                table.raw_uav_at(old_slot, &resource, K64 as u64, 16);
+                let (root, pso) = rig.compute_program(
+                    "RWByteAddressBuffer b : register(u0);\n[RootSignature(\"DescriptorTable(UAV(u0))\")] [numthreads(1,1,1)] void main(){b.Store(4,b.Load(0)^0x5a72c1e3u);}"
+                ).unwrap();
+                let dispatch = |list: &ID3D12GraphicsCommandList, slot| {
+                    list.SetDescriptorHeaps(&[Some(table.heap.clone())]);
+                    list.SetComputeRootSignature(&root);
+                    list.SetPipelineState(&pso);
+                    list.SetComputeRootDescriptorTable(0, table.gpu_handle(slot));
+                    list.Dispatch(1, 1, 1);
+                };
                 let back = rig.committed(D3D12_HEAP_TYPE_READBACK, 4, D3D12_RESOURCE_STATE_COPY_DEST).unwrap();
                 let next_alias = mem::MapViewOfFile(handle, mem::FILE_MAP_WRITE, 0, (4 * K64) as u32, LEN);
                 assert!(!next_alias.Value.is_null());
@@ -1069,6 +1173,9 @@ mod tests {
                 rig.allocator.Reset().unwrap();
                 rig.list.Reset(&rig.allocator, None).unwrap();
                 rig.list.CopyBufferRegion(&back, 0, &resource, K64 as u64, 4);
+                let to_uav = crate::host::transition(&resource, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                rig.list.ResourceBarrier(&[to_uav]);
+                dispatch(&rig.list, old_slot);
                 rig.list.Close().unwrap();
                 rig.queue.Wait(&gate, 1).unwrap();
                 rig.queue.ExecuteCommandLists(&[Some(rig.list.cast().unwrap())]);
@@ -1076,6 +1183,9 @@ mod tests {
                 rig.queue.Signal(&rig.fence, rig.done).unwrap();
                 let unmapped = mem::UnmapViewOfFile(title);
                 let next_title = mem::MapViewOfFileEx(handle, mem::FILE_MAP_WRITE, 0, (4 * K64) as u32, LEN, title.Value);
+                let new_slot = table.dynamic(1).unwrap();
+                assert_ne!(old_slot, new_slot, "an in-flight slot cannot be recycled");
+                table.raw_uav_at(new_slot, &next_resource, K64 as u64, 16);
                 gate.Signal(1).unwrap();
                 rig.fence.SetEventOnCompletion(rig.done, rig.event).unwrap();
                 assert_eq!(WaitForSingleObject(rig.event, 10_000).0, 0, "copy must retire");
@@ -1088,7 +1198,18 @@ mod tests {
                 back.Unmap(0, None);
                 assert_eq!(old_bytes, changed, "submitted work must still see the old mapping");
                 assert!(same(next_title.Value.cast::<u8>().add(K64), &next_bytes));
-                assert_eq!(rig.fetch(&next_resource, K64 as u64, 4).unwrap(), next_bytes, "new work must see the replacement pages");
+                assert!(same(alias.Value.cast::<u8>().add(K64+4), &(u32::from_le_bytes(changed)^0x5a72c1e3).to_le_bytes()));
+                rig.run(|list| dispatch(list, new_slot)).unwrap();
+                assert!(same(next_title.Value.cast::<u8>().add(K64+4), &(u32::from_le_bytes(next_bytes)^0x5a72c1e3).to_le_bytes()));
+                // Reuse the original numerical slot only after its fence, on the same heap.
+                table.raw_uav_at(old_slot, &next_resource, K64 as u64, 16);
+                let third = 0x71230afbu32;
+                next_title.Value.cast::<u8>().add(K64).cast::<u32>().write(third);
+                rig.run(|list| dispatch(list, old_slot)).unwrap();
+                assert!(same(next_title.Value.cast::<u8>().add(K64+4), &(third^0x5a72c1e3).to_le_bytes()));
+                table.release(old_slot, 1);
+                table.release(new_slot, 1);
+                eprintln!("shader-visible runtime heap: the in-flight slot read the original pages, the replacement and the recycled slot read the new pages");
                 drop(next_resource);
                 drop(next_heap);
                 assert_ne!(mem::UnmapViewOfFile(next_alias), 0);
@@ -1097,6 +1218,90 @@ mod tests {
             }
             assert_ne!(mem::UnmapViewOfFile(alias), 0);
             CloseHandle(handle);
+        }
+    }
+
+    #[test]
+    #[ignore = "uses the physical adapter; set VICTORY_ALIAS_CBV_MB=1 and VICTORY_SHARE_CBV=1"]
+    fn submitted_constant_descriptors_follow_the_mapping() {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        assert!(constant_budget() >= K64 as u64);
+        let host = crate::host::host().expect("runtime adapter");
+        let rig = Rig::new(&host.device).unwrap();
+        let (root, pso) = rig.compute_program(
+            "cbuffer C : register(b0){uint value;} RWByteAddressBuffer outbuf : register(u0);
+             [RootSignature(\"DescriptorTable(CBV(b0)),UAV(u0)\")] [numthreads(1,1,1)]
+             void main(){outbuf.Store(0,value);}"
+        ).unwrap();
+        let table = crate::descriptor::host::HostHeap::new(false, 4).unwrap();
+        let slot = table.dynamic(1).unwrap();
+        let (target, result) = host.shared_buffer(256).unwrap();
+        eprintln!("test heap, compute shader and readback are ready");
+        // SAFETY: all resources are owned by this test. Host::execute waits
+        // for completion before the result, scratch or mapping is inspected.
+        unsafe {
+            let section = mem::CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), mem::PAGE_READWRITE | mem::SEC_RESERVE, 0, (2 * K64) as u32, std::ptr::null());
+            assert!(!section.is_null());
+            title_memory_section(section as usize, (2 * K64) as u64, false);
+            let first = mem::MapViewOfFile(section, mem::FILE_MAP_WRITE, 0, 0, K64);
+            let base = first.Value as usize;
+            assert_ne!(base, 0);
+            assert_eq!(mem::VirtualAlloc(first.Value, K64, mem::MEM_COMMIT, mem::PAGE_READWRITE), first.Value);
+            title_memory_view(base, K64, section as usize, 0);
+            crate::shadow::register(base, base as u64, K64 as u64, true);
+            let src = (base + 256) as *mut u32;
+            let list = host.new_list().unwrap();
+            eprintln!("created an upload source over the first section page");
+            let (scratch, cpu) = list.scratch(256).unwrap();
+            let sentinel = 0xabcdef01;
+            cpu.cast::<u32>().write(sentinel);
+            table.constant_at(slot, scratch, 256);
+            list.defer_constant(cpu, src as u64, 256, scratch, &table.heap, table.cpu(slot));
+            list.list.SetDescriptorHeaps(&[Some(table.heap.clone())]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            list.list.SetComputeRootDescriptorTable(0, table.gpu_handle(slot));
+            list.list.SetComputeRootUnorderedAccessView(1, target.GetGPUVirtualAddress());
+            list.list.Dispatch(1, 1, 1);
+            list.close();
+            src.write(0x51327);
+            eprintln!("submitting the initial CBV");
+            host.execute(&[&list]);
+            eprintln!("initial submission completed");
+            assert_eq!(result.cast::<u32>().read(), 0x51327);
+            assert_eq!(cpu.cast::<u32>().read(), sentinel, "the first alias did not fill scratch");
+            assert_ne!(mem::UnmapViewOfFile(first), 0);
+            views_gone(base, K64);
+            let second = mem::MapViewOfFileEx(section, mem::FILE_MAP_WRITE, 0, K64 as u32, K64, base as *mut c_void);
+            assert_eq!(second.Value as usize, base);
+            assert_eq!(mem::VirtualAlloc(second.Value, K64, mem::MEM_COMMIT, mem::PAGE_READWRITE), second.Value);
+            title_memory_view(base, K64, section as usize, K64 as u64);
+            src.write(0x91857);
+            host.execute(&[&list]);
+            eprintln!("replayed the same closed list after remapping the source");
+            assert_eq!(result.cast::<u32>().read(), 0x91857);
+            assert_eq!(cpu.cast::<u32>().read(), sentinel, "replay selected the new alias");
+            views_gone(base, K64);
+            src.write(0x33841);
+            host.execute(&[&list]);
+            eprintln!("replayed with the normal copy after losing the mapping");
+            assert_eq!(result.cast::<u32>().read(), 0x33841);
+            assert_eq!(cpu.cast::<u32>().read(), 0x33841, "unregistered pages used scratch");
+            eprintln!("fallback bytes verified before reset");
+            list.reset();
+            eprintln!("list reset");
+            let old = list.constant_snapshot(src as u64, 256).unwrap();
+            eprintln!("initial shared snapshot made");
+            assert_eq!(list.constant_snapshot(src as u64, 256), Some(old));
+            list.defer(|| {});
+            assert_ne!(list.constant_snapshot(src as u64, 256), Some(old), "a title write needs a fresh copy");
+            list.close();
+            table.release(slot, 1);
+            eprintln!("snapshots verified, slots released");
+            crate::shadow::unregister(base, base as u64);
+            assert_eq!(PINNED.load(Ordering::Relaxed), 0);
+            assert_ne!(mem::UnmapViewOfFile(second), 0);
+            CloseHandle(section);
         }
     }
 

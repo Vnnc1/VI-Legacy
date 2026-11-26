@@ -458,9 +458,7 @@ fn root_view(list: &HostList, address: u64, srv: bool) -> Option<u64> {
         shadow.refresh(list, address, len);
         return Some(gpu);
     }
-    let (gpu, to) = list.scratch(len)?;
-    list.defer_fill(to, address as *const u8, len as usize);
-    Some(gpu)
+    list.constant_snapshot(address, len)
 }
 
 macro_rules! once {
@@ -999,7 +997,10 @@ impl State {
         self.mesh_scissor(list, true);
         crate::mesh_emul::finish_graphics(list, scratch, &indexed_sig);
         #[cfg(feature = "diagnostics")]
-        crate::mesh_emul::capture_output(list, scratch, &p.name, indirect_args);
+        self.capture_decoration(list);
+        #[cfg(feature = "diagnostics")]
+        crate::mesh_emul::capture_output(list, scratch, &p.name, indirect_args,
+            crate::capture::decoration_enabled() && p.stages.iter().any(|s| s.shader.hash == BAKE_PIXEL_SHADERS[0]));
         self.mesh_scissor(list, false);
         // Compute root signature / PSO and IA topology were overwritten above.
         self.host_roots[1] = 0;
@@ -1700,7 +1701,7 @@ impl State {
             }
             shadow.refresh(list, *from, to - from);
         }
-        self.heap_textures(list, heap, host);
+        self.heap_textures(list, heap, host, &[]);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -1798,11 +1799,126 @@ impl State {
             );
         }
         let began = std::time::Instant::now();
+        static PRIORITY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        static BLEND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let preferred = if bake
+            && *PRIORITY.get_or_init(|| std::env::var_os("VICTORY_BAKE_PRIORITY").is_some_and(|v| v == "1"))
+        {
+            if p.stages.iter().any(|s| s.shader.hash == BAKE_PIXEL_SHADERS[0]) {
+                self.decoration_texture_slots(false)
+            } else if *BLEND.get_or_init(|| std::env::var_os("VICTORY_BLEND_PRIORITY").is_some_and(|v| v == "1"))
+                && p.stages.iter().any(|s| s.shader.hash == BAKE_PIXEL_SHADERS[3])
+            {
+                self.decoration_texture_slots(true)
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
         PASS_BUDGET.set(Some(budget));
-        self.heap_textures(list, heap, host);
+        self.heap_textures(list, heap, host, &preferred);
         PASS_BUDGET.set(None);
         if bake {
             BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// PS_BakeDecorations_0000 reads s1 table DWORD 24, byte 0x20 of that
+    /// CBV. PS_DecorationBlend_1010 uses DWORD 8 and three base textures
+    /// at CBV+0x20/0x40/0x60. Both index a resource heap with 32-byte entries.
+    /// Its layer loop starts at CBV+0x78, ends before +0x7c, and takes the
+    /// color texture at byte zero of each 304-byte SRV record. Only hint
+    /// the first eight layers. The shader still reads all its real inputs.
+    fn decoration_texture_slots(&self, blend: bool) -> Vec<u32> {
+        let mut slots = Vec::new();
+        let Some(Root::Table(table)) = self.roots_ref(false).get(1) else { return slots };
+        let dword = if blend { 8 } else { 24 };
+        let Some(View::Constant(address, size)) = table.checked_add(dword * 4).and_then(crate::descriptor::view) else { return slots };
+        let mut constants = [0u8; 128];
+        if size < constants.len() as u32 || !crate::host::read_into(address as *const u8, &mut constants) { return slots; }
+        let word = |i: usize| u32::from_le_bytes([constants[i], constants[i + 1], constants[i + 2], constants[i + 3]]);
+        let bases: &[usize] = if blend { &[0x20, 0x40, 0x60] } else { &[0x20] };
+        for &offset in bases {
+            let slot = word(offset);
+            if !slots.contains(&slot) { slots.push(slot); }
+        }
+        let Some((base, len)) = crate::descriptor::view(*table).as_ref().and_then(crate::descriptor::host::buffer_range) else { return slots };
+        for layer in (word(0x78)..word(0x7c)).take(8) {
+            let offset = u64::from(layer) * 304;
+            let Some(at) = base.checked_add(offset).filter(|_| offset + 4 <= len) else { break };
+            let mut value = [0; 4];
+            if crate::host::read_into(at as *const u8, &mut value) {
+                let slot = u32::from_le_bytes(value);
+                if !slots.contains(&slot) { slots.push(slot); }
+            }
+        }
+        slots
+    }
+
+    /// Sample the actual render target immediately after a decoration draw.
+    #[cfg(feature = "diagnostics")]
+    fn capture_decoration(&self, list: &HostList) {
+        if !crate::capture::decoration_enabled() {
+            return;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else { return };
+        let Some(family) = p.stages.iter().find_map(|s| BAKE_PIXEL_SHADERS.iter().position(|&hash| hash == s.shader.hash)) else { return };
+        let Some(record) = self.target_handles.first().and_then(|&handle| crate::descriptor::rtv_record(handle)) else { return };
+        if self.color0 == 0 || record.resource as usize != self.color0 { return; }
+        static DRAWS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+        let n = DRAWS[family].fetch_add(1, Ordering::Relaxed) + 1;
+        if n > 16 || !n.is_power_of_two() {
+            return;
+        }
+        tracing::info!(draw = n, shader = BAKE_PIXEL_SHADERS[family], state = %p.state,
+            stencil_ref = ?self.stencil, "fixed function state of the sampled decoration draw");
+        if matches!(family, 0 | 3) && let Some(heap) = self.heaps.iter().copied().filter(|h| *h != 0)
+                .map(|h| crate::descriptor::heap(h as This)).find(|h| !h.samplers())
+        {
+            for (order, slot) in self.decoration_texture_slots(family == 3).into_iter().enumerate() {
+                let view = heap.handle(slot).and_then(crate::descriptor::view);
+                let desc = match view.as_ref() {
+                    Some(v) if crate::descriptor::host::is_texture_view(v) => describe(Some(v)),
+                    Some(_) => "non-texture".into(),
+                    None => "no view".into(),
+                };
+                let host_resource = heap.host().and_then(|h| h.bound_shape(slot));
+                tracing::info!(shader = BAKE_PIXEL_SHADERS[family], draw = n, order, slot, %desc, ?host_resource, "sampled texture of the decoration shader at recording");
+            }
+        }
+        // These are the title-side inputs at submission. Their raw words
+        // can be matched to the actual shader's resource index arithmetic.
+        if n <= 4 && let Some(stage) = p.stages.iter().find(|s| s.shader.hash == BAKE_PIXEL_SHADERS[family]) {
+            let frame = crate::queue::presented() + 1;
+            for u in &stage.translated().used {
+                if u.root != RootType::Table { continue; }
+                let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(u.slot)) else { continue };
+                let Some(view) = crate::descriptor::view(table + 4 * u64::from(u.table_offset_dwords)) else { continue };
+                let (address, len) = match &view {
+                    View::Constant(address, size) => (*address, u64::from(*size)),
+                    _ => match crate::descriptor::host::buffer_range(&view) {
+                        Some(range) => range,
+                        None => continue,
+                    },
+                };
+                let name = format!("material-{}-{n}-frame-{frame}-s{}-dw{}-title-submit", stage.shader.hash, u.slot, u.table_offset_dwords);
+                crate::capture::decoration_input(list, name, address, len);
+            }
+        }
+        let Some(v) = self.viewports.first() else { return };
+        let mut area = [v.TopLeftX.max(0.) as u32, v.TopLeftY.max(0.) as u32,
+            (v.TopLeftX + v.Width).max(0.) as u32, (v.TopLeftY + v.Height).max(0.) as u32];
+        if let Some(scissor) = self.scissors.first() {
+            area[0] = area[0].max(scissor.left.max(0) as u32);
+            area[1] = area[1].max(scissor.top.max(0) as u32);
+            area[2] = area[2].min(scissor.right.max(0) as u32);
+            area[3] = area[3].min(scissor.bottom.max(0) as u32);
+        }
+        for (index, &handle) in self.target_handles.iter().take(5).enumerate() {
+            if let Some(target) = crate::descriptor::rtv_record(handle) {
+                crate::capture::decoration(list, target, BAKE_PIXEL_SHADERS[family], n, index, area);
+            }
         }
     }
 
@@ -1826,6 +1942,7 @@ impl State {
         list: &HostList,
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
+        preferred: &[u32],
     ) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
@@ -1860,7 +1977,7 @@ impl State {
         // Slots whose texture's memory the runtime mapped, unmapped or
         // wrote since the last pass are due again.
         host.texture_slots_remapped(frame);
-        let (due, census) = host.texture_slots_due(frame, 4096);
+        let (due, census) = host.texture_slots_due(frame, 4096, preferred);
         HEAP_TEXTURES_WAITING.store(census[0], Ordering::Relaxed);
         for (count, now) in HEAP_TEXTURES_QUEUE.iter().zip(census) {
             count.store(now, Ordering::Relaxed);
@@ -1962,9 +2079,11 @@ impl State {
                 }
             }
             let mut partly = None;
+            let mut placed_bytes = None;
             if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                let len = crate::resource::placed_bytes(&resource).unwrap_or(1);
+                let len = crate::resource::placed_stream_bytes(&resource).unwrap_or(1);
+                placed_bytes = Some(len);
                 let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
@@ -2014,20 +2133,21 @@ impl State {
             }
             let _short = short.then(crate::resource::ShortOfRoom::begin);
             // Under a budget (early or bake pass): recheck time before the
-            // heavy work of making and staging a texture, and cap each
-            // texture at 64 MiB so one giant upload cannot alone blow the
-            // watchdog. One giant texture is still allowed when nothing
-            // else has been done yet, to avoid starvation of textures that
-            // are always large.
+            // heavy work. For a placed view whose retained mip span we
+            // know, a smaller texture can still fit later in this pass.
             const PER_TEXTURE_BUDGET: u64 = 64 << 20;
             if PASS_BUDGET.get().is_some() {
                 if began.elapsed() > span {
                     break;
                 }
+                let estimate = if crate::texture::mip_prefix() { placed_bytes.unwrap_or(PER_TEXTURE_BUDGET) } else { PER_TEXTURE_BUDGET };
                 if done_bytes > 0
-                    && SPENT.load(Ordering::Relaxed).saturating_add(PER_TEXTURE_BUDGET)
+                    && SPENT.load(Ordering::Relaxed).saturating_add(estimate)
                         > bytes_at_most
                 {
+                    if placed_bytes.is_some() && crate::texture::mip_prefix() {
+                        continue;
+                    }
                     break;
                 }
             }
@@ -2065,10 +2185,23 @@ impl State {
                 return;
             }
             let (bytes, whole) = crate::texture::staged(resource).unwrap_or((0, true));
+            if PASS_BUDGET.get().is_some_and(|(_, bytes)| bytes == 2 << 30) && crate::texture::mip_prefix() && bytes > 0 {
+                static OBSERVED: AtomicU64 = AtomicU64::new(0);
+                let count = OBSERVED.fetch_add(1, Ordering::Relaxed) + 1;
+                let priority = preferred.contains(&index);
+                if (priority || count <= 8 || count.is_power_of_two()) && let Some(texture) = crate::resource::host_resource(resource) {
+                    // SAFETY: a live texture, used by readable() above.
+                    let d = unsafe { texture.GetDesc() };
+                    tracing::info!(frame, slot = index, count, preferred = priority, whole, bytes, width = d.Width, height = d.Height, format = d.Format.0, dropped = crate::resource::dropped(resource), "native texture prepared on the descriptor heap before a decoration draw");
+                }
+            }
             // Not all of it there: looked at again next frame, and from
             // then on as a slot with nothing new (a placed texture: until
             // more of it is mapped; a texture object at an address the
             // title mapped: again in 120 frames, as before).
+            // The host resource may have chosen a complete, coarser
+            // chain at creation. Its staging span is authoritative.
+            let partly = partly.filter(|_| !(crate::texture::mip_prefix() && bytes > 0 && whole));
             let again = match partly {
                 Some(mapped) => Some((frame + 1, mapped)),
                 None => (!whole).then_some((frame + 120, 0)),
@@ -2344,6 +2477,15 @@ impl State {
         if let Some(p) = pipeline
             && let Some(emul) = &p.emulated_mesh
         {
+            // Indirect emulated draws already call early_textures. Direct
+            // DispatchMesh bypasses bind(), including its material uploads.
+            static BAKE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *BAKE.get_or_init(|| std::env::var_os("VICTORY_DIRECT_MESH_BAKE").is_some_and(|v| v == "1"))
+                && let Some(stage) = p.stages.iter().find(|s| BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()))
+            {
+                once!(shader = %stage.shader.hash, "preparing indexed textures for a direct emulated material draw");
+                self.early_textures(list, p, false);
+            }
             let ran = self.run_emulated_mesh(list, p, emul, #[cfg(feature = "diagnostics")] None, |l| {
                 // SAFETY: the original group counts are valid for a compute dispatch.
                 unsafe { l.Dispatch(x, y, z) }
@@ -2567,11 +2709,18 @@ impl State {
                 let used = entries.iter().find(|u| u.table_offset_dwords / 8 == k);
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
-                        let Some((gpu, to)) = list.scratch(u64::from(size)) else {
+                        let gpu = if crate::inplace::constant_budget() == 0 {
+                            list.constant_snapshot(address, u64::from(size))
+                        } else {
+                            list.scratch(u64::from(size)).map(|(gpu, to)| {
+                                list.defer_constant(to, address, size, gpu, &host.heap, host.cpu(index));
+                                gpu
+                            })
+                        };
+                        let Some(gpu) = gpu else {
                             host.make_null(index);
                             continue;
                         };
-                        list.defer_fill(to, address as *const u8, size as usize);
                         host.constant_at(index, gpu, size);
                         #[cfg(feature = "diagnostics")]
                         if crate::capture::draw_ps().is_some()
@@ -2723,6 +2872,8 @@ impl State {
                     .DrawInstanced(count, instances, from, first_instance)
             };
             #[cfg(feature = "diagnostics")]
+            self.capture_decoration(list);
+            #[cfg(feature = "diagnostics")]
             if let (Some((frame, _, _)), [target]) = (captured, self.targets.as_slice()) {
                 crate::capture::draw_target(list, frame, *target as This);
             }
@@ -2827,6 +2978,8 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            #[cfg(feature = "diagnostics")]
+            self.capture_decoration(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -3090,6 +3243,8 @@ impl State {
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {
+            #[cfg(feature = "diagnostics")]
+            self.capture_decoration(list);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         true

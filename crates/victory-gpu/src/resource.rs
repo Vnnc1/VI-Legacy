@@ -1375,6 +1375,45 @@ fn levels_to_drop(wanted: u32, width: u64, height: u64, mips: u32) -> u32 {
     n
 }
 
+/// In the low-resolution profile a newly created shader-only BC texture
+/// can start at a smaller native mip if it is the first complete chain.
+/// Decide once per host resource so every descriptor of it stays coherent.
+#[cfg(windows)]
+fn resident_levels(r: &Resource, first: u32) -> u32 {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if first == 0 || !crate::texture::mip_prefix()
+        || !*ON.get_or_init(|| std::env::var_os("VICTORY_RESIDENT_MIP").is_some_and(|v| v == "1"))
+        || !matches!(r.desc.format, 70..=84 | 94..=99)
+    {
+        return first;
+    }
+    let d = &r.desc;
+    let most = levels_to_drop(first + 2, d.width, u64::from(d.height), u32::from(d.mip_levels));
+    if most <= first || d.width.min(u64::from(d.height)) >> (first + 1) < 128 {
+        return first;
+    }
+    let Some(_reading) = crate::watch::title_memory_reading_now() else { return first };
+    let Some(texture) = texture_layout(d) else { return first };
+    let [plane] = texture.planes.as_slice() else { return first };
+    let mip = first_complete_mip(first, most, d.width.min(u64::from(d.height)), |mip| {
+        crate::texture::committed(r.data(), plane.layout.bytes_from(mip) as usize)
+    });
+    if mip != first {
+        static CHOSEN: AtomicU64 = AtomicU64::new(0);
+        let count = CHOSEN.fetch_add(1, Relaxed) + 1;
+        if count <= 4 || count.is_power_of_two() {
+            tracing::info!(count, requested = first, resident = mip, format = d.format, width = d.width, height = d.height, "using a complete native mip chain for a partially streamed BC texture");
+        }
+    }
+    mip
+}
+
+#[cfg(any(windows, test))]
+fn first_complete_mip(first: u32, most: u32, side: u64, complete: impl Fn(u32) -> bool) -> u32 {
+    (first..=most).take_while(|m| side >> m >= 128).find(|&m| complete(m)).unwrap_or(first)
+}
+
 #[cfg(windows)]
 pub(crate) fn dropped(this: This) -> u32 {
     if this.is_null() {
@@ -1439,7 +1478,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             .clear
             .as_ref()
             .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
-        let dropped = drop_levels(&r.desc);
+        let dropped = resident_levels(r, drop_levels(&r.desc));
         let Some(texture) = host_texture_dropped(&r.desc, r.host.state, clear, dropped) else {
             r.host.refused.store(true, Relaxed);
             return None;
@@ -2077,7 +2116,7 @@ fn hand_out_resource(
     #[cfg(windows)]
     if desc.dimension == BUFFER {
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
-        crate::shadow::register(at, resource.data() as u64, desc.width);
+        crate::shadow::register(at, resource.data() as u64, desc.width, heap.kind == 2 && desc.flags & 4 == 0);
     }
     object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
@@ -2331,6 +2370,21 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
         return None;
     }
     footprint(&d).map(|f| f.size)
+}
+
+/// Streaming admission for the mips that will actually be sampled. Keep
+/// the full logical size in the resource/alias registry for invalidation.
+#[cfg(windows)]
+pub(crate) fn placed_stream_bytes(desc: &[u32; 14]) -> Option<u64> {
+    if crate::texture::mip_prefix() {
+        // SAFETY: the same resource description layout as in placed_bytes.
+        let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+        let first = drop_levels(&d);
+        if first > 0 && let Some(texture) = texture_layout(&d) && texture.planes.len() == 1 {
+            return Some(texture.planes[0].layout.bytes_from(first));
+        }
+    }
+    placed_bytes(desc)
 }
 
 /// The resource for a texture placed at `address` with the resource
@@ -2609,6 +2663,14 @@ pub(crate) fn test_buffer(width: u64) -> This {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_streamed_texture_keeps_the_sharpest_complete_native_chain() {
+        assert_eq!(super::first_complete_mip(1, 3, 1024, |_| true), 1);
+        assert_eq!(super::first_complete_mip(1, 3, 1024, |m| m >= 2), 2);
+        assert_eq!(super::first_complete_mip(1, 3, 512, |m| m >= 3), 1);
+        assert_eq!(super::first_complete_mip(1, 3, 1024, |_| false), 1);
+    }
+
     use super::*;
     use crate::object::slot;
 

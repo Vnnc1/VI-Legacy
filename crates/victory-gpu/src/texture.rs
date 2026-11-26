@@ -46,6 +46,8 @@ pub(crate) struct Staging {
     /// The title's largest mips the host texture leaves out
     /// (`crate::resource::dropped`): host mip `m` is the title's `m + dropped`.
     dropped: u32,
+    /// Contiguous console bytes needed by all the mips the PC texture keeps.
+    source_bytes: usize,
     /// The staging buffer's bytes (counted in `STAGED` while it lives).
     bytes: u64,
     memory: *const u8,
@@ -659,10 +661,19 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
     list.defer_texture(staging);
 }
 
+pub(crate) fn mip_prefix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MIP_PREFIX").is_some_and(|v| v == "1"))
+}
+
+fn retained_bytes(layout: &victory_formats::texture::Layout, first: u32) -> u64 {
+    if mip_prefix() { layout.bytes_from(first) } else { layout.size }
+}
+
 impl Staging {
     /// The title memory the texture is read from: address and bytes.
     pub(crate) fn memory(&self) -> (usize, usize) {
-        (self.memory as usize, self.layout.size as usize)
+        (self.memory as usize, self.source_bytes)
     }
 
     /// Detiles the texture memory into the staging buffer if it changed
@@ -685,7 +696,7 @@ impl Staging {
     }
 
     fn refresh_timed(&self) -> usize {
-        let size = self.layout.size as usize;
+        let size = self.source_bytes;
         let start = self.memory as usize;
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
@@ -937,7 +948,7 @@ pub(crate) fn staged(resource: This) -> Option<(u64, bool)> {
         let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
         map.as_ref()?.get(&(resource as usize))?.clone()
     };
-    let size = s.layout.size as usize;
+    let size = s.source_bytes;
     Some((size as u64, committed(s.memory, size)))
 }
 
@@ -1148,6 +1159,17 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
     STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
+    let source_bytes = retained_bytes(&layout, dropped) as usize;
+    if source_bytes < layout.size as usize {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        static EXCLUDED: AtomicU64 = AtomicU64::new(0);
+        let bytes = EXCLUDED.fetch_add(layout.size - source_bytes as u64, Relaxed) + layout.size - source_bytes as u64;
+        let textures = COUNT.fetch_add(1, Relaxed) + 1;
+        if textures.is_power_of_two() {
+            tracing::info!(textures, omitted_source_bytes = bytes, dropped, source_bytes, format = d.Format.0, width = d.Width, height = d.Height, "staging native textures from retained mip pages");
+        }
+    }
     let s = Arc::new(Staging {
         buffer,
         #[cfg(feature = "diagnostics")]
@@ -1156,6 +1178,7 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
         footprints,
         rows,
         layout,
+        source_bytes,
         mips: u32::from(d.MipLevels),
         dropped,
         bytes: total,

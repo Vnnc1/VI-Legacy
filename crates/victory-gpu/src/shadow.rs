@@ -2721,6 +2721,7 @@ impl Shadow {
 struct Entry {
     end: u64,
     shadow: Option<Arc<Shadow>>,
+    upload: bool,
 }
 
 /// Title buffers by (start address, resource), with their copy once made.
@@ -2731,14 +2732,32 @@ fn buffers() -> std::sync::MutexGuard<'static, BTreeMap<(u64, usize), Entry>> {
 }
 
 /// A title buffer exists at `start` (`len` bytes).
-pub(crate) fn register(resource: usize, start: u64, len: u64) {
+pub(crate) fn register(resource: usize, start: u64, len: u64, upload: bool) {
     buffers().insert(
         (start, resource),
         Entry {
             end: start + len,
             shadow: None,
+            upload,
         },
     );
+}
+
+/// Only use a direct constant view for a declared CPU-upload buffer.
+/// Unknown console allocations and writable default heaps retain the copy path.
+pub(crate) fn upload_constant_bytes(address: u64) -> Option<usize> {
+    let entries = buffers();
+    let (key, entry) = entries.range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end > address)?;
+    if !entry.upload {
+        return None;
+    }
+    let end = entry.end.min(address.saturating_add(64 << 10));
+    // A second resource can alias this range with a writable view. Only
+    // the uncommon positive candidate needs the full overlap check.
+    if entries.range(..(end, 0)).any(|(other, e)| other != key && !e.upload && e.end > address) {
+        return None;
+    }
+    Some((end - address) as usize)
 }
 
 /// The title released it; lists that still hold its copy keep it alive.

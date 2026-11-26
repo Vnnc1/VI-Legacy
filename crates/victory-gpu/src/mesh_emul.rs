@@ -184,22 +184,24 @@ pub(crate) fn capture_output(
     s: &MeshScratch,
     pipeline: &str,
     indirect_args: Option<(&ID3D12Resource, u64)>,
+    decoration: bool,
 ) {
     use std::sync::atomic::{AtomicUsize, Ordering};
     static COUNT: AtomicUsize = AtomicUsize::new(0);
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    if !*ENABLED.get_or_init(|| std::env::var_os("VICTORY_MESH_OUTPUT_PROBE").is_some_and(|v| v == "1")) {
-        return;
-    }
     let frame = crate::queue::presented() + 1;
-    if !crate::capture::target_frame(frame) {
-        return;
-    }
-    let n = COUNT.fetch_add(1, Ordering::Relaxed);
-    if n >= 32 {
-        return;
-    }
-    let prefix = format!("mesh-{frame}-{n:02}");
+    let (prefix, n) = if decoration {
+        static MATERIAL: AtomicUsize = AtomicUsize::new(0);
+        let n = MATERIAL.fetch_add(1, Ordering::Relaxed);
+        if n >= 4 { return; }
+        (format!("material-mesh-{frame}-{n:02}"), n)
+    } else {
+        if !*ENABLED.get_or_init(|| std::env::var_os("VICTORY_MESH_OUTPUT_PROBE").is_some_and(|v| v == "1"))
+            || !crate::capture::target_frame(frame) { return; }
+        let n = COUNT.fetch_add(1, Ordering::Relaxed);
+        if n >= 32 { return; }
+        (format!("mesh-{frame}-{n:02}"), n)
+    };
     tracing::info!(frame, sample = n, pipeline, "capturing emulated mesh output");
     if let Some((args, offset)) = indirect_args {
         let indirect = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;

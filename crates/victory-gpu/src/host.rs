@@ -5,8 +5,8 @@
 //! (unless `VICTORY_LATE_WAIT=1`, see [`late`]);
 //! overlap them with per-submission fences once more than clears run.
 
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
@@ -1632,6 +1632,7 @@ enum Step {
     Copy(usize, usize, usize),
     /// A copy of title memory into the list's own upload memory.
     Fill(usize, usize, usize),
+    ConstantFill(usize, usize, usize, Box<ConstantBinding>),
     /// Brings a range (address, bytes) of a buffer's host copy up to date:
     /// once per submission, whichever lists ask, until a `Copy` or `Run`
     /// intervenes.
@@ -1647,11 +1648,25 @@ enum Step {
     Texture(std::sync::Arc<crate::texture::Staging>),
 }
 
+/// A dynamic CBV belongs to this list until its submissions retire. Keep the
+/// scratch fallback and the selected physical pages for the same lifetime.
+struct ConstantBinding {
+    _heap: ID3D12DescriptorHeap,
+    slot: D3D12_CPU_DESCRIPTOR_HANDLE,
+    fallback: u64,
+    alias: Mutex<Option<Arc<crate::inplace::ConstantAlias>>>,
+}
+
 /// What a list does on the CPU when it is submitted: copies between host
 /// memory regions (title buffers, upload buffers and buffer copies), and
 /// the upload buffers its GPU commands read, kept until the list is reset.
 #[derive(Default)]
 struct Deferred {
+    // A shader can only read a CBV. Equal reads before any possible
+    // title write can therefore use the very same immutable upload slice.
+    constant_snapshots: std::collections::HashMap<(u64, u64), u64>,
+    constant_descriptors: bool,
+    constant_submission: u64,
     spatial_scene: Option<std::sync::Arc<crate::resource::HostTexture>>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
@@ -2144,7 +2159,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                         return Some(WHY_READ);
                     }
                 }
-                &Step::Fill(_, src, len) => {
+                &Step::Fill(_, src, len) | &Step::ConstantFill(_, src, len, _) => {
                     if touches(written, src, src + len) {
                         if count {
                             LATE_STATS[16].fetch_add(1, Ordering::Relaxed);
@@ -4042,6 +4057,21 @@ impl Host {
         // lists that may read them run.
         crate::descriptor::make_waiting();
         let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
+        // These slots belong to the recorded list. On replay, the previous
+        // execution must have finished before its descriptor can be rewritten.
+        let physical = crate::inplace::constant_budget() != 0 && runs.iter().any(|l| l.deferred().constant_descriptors);
+        let direct_constants = if physical {
+            if behind && runs.iter().any(|l| l.deferred().constant_submission > FINISHED.load(Ordering::Acquire)) {
+                self.settle(&mut submitted, WHY_SYNC);
+            }
+            // A CPU step later in this submission can overwrite a constant
+            // before the GPU reads it. Such batches need their snapshots.
+            runs.iter().all(|l| {
+                !l.deferred().copies.iter().any(|s| matches!(s, Step::Copy(..) | Step::Run(_) | Step::GpuWrite(..)))
+            })
+        } else {
+            false
+        };
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -4091,7 +4121,7 @@ impl Host {
             settled += settling.elapsed();
         }
         for list in runs {
-            list.run_deferred(&mut batch);
+            list.run_deferred(&mut batch, direct_constants, this_submission);
             firsts.push(lists.len());
             if let Some(prelude) = list.prelude() {
                 lists.push(Some(prelude));
@@ -5008,6 +5038,7 @@ impl HostList {
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
     pub(crate) fn defer_copy(&self, dst: *mut u8, src: *const u8, len: usize) {
         let mut deferred = self.deferred();
+        deferred.constant_snapshots.clear();
         COPIES_JOINED[0].fetch_add(1, Ordering::Relaxed);
         // A copy that goes on where the one recorded just before it ended,
         // source and destination both: with `join_copies` the two are one
@@ -5033,6 +5064,59 @@ impl HostList {
         self.deferred()
             .copies
             .push(Step::Fill(dst as usize, src as usize, len));
+    }
+
+    /// The normal submission-time copy, shared only inside this recording
+    /// epoch. Replaying the list executes its fill again with fresh bytes.
+    pub(crate) fn constant_snapshot(&self, src: u64, len: u64) -> Option<u64> {
+        static ENABLED: OnceLock<bool> = OnceLock::new();
+        let share = *ENABLED.get_or_init(|| std::env::var_os("VICTORY_SHARE_CBV").is_some_and(|s| s == "1"));
+        if share && let Some(&gpu) = self.deferred().constant_snapshots.get(&(src, len)) {
+            static HITS: AtomicU64 = AtomicU64::new(0);
+            static BYTES: AtomicU64 = AtomicU64::new(0);
+            let bytes = BYTES.fetch_add(len, Ordering::Relaxed) + len;
+            let hits = HITS.fetch_add(1, Ordering::Relaxed) + 1;
+            if hits.is_power_of_two() {
+                tracing::info!(hits, bytes, "duplicate constant buffer fills elided during list recording");
+            }
+            return Some(gpu);
+        }
+        let (gpu, dst) = self.scratch(len)?;
+        let mut deferred = self.deferred();
+        deferred.copies.push(Step::Fill(dst as usize, src as usize, len as usize));
+        if share {
+            deferred.constant_snapshots.insert((src, len), gpu);
+        }
+        Some(gpu)
+    }
+
+    pub(crate) fn defer_constant(&self, dst: *mut u8, src: u64, size: u32, gpu: u64, heap: &ID3D12DescriptorHeap, slot: D3D12_CPU_DESCRIPTOR_HANDLE) {
+        let len = size as usize;
+        // Per-draw diagnostics explicitly read back the recorded scratch
+        // resource, so keep it as the binding throughout that capture.
+        #[cfg(feature = "diagnostics")]
+        if crate::capture::draw_ps().is_some() {
+            return self.defer_fill(dst, src as *const u8, len);
+        }
+        if crate::inplace::constant_budget() == 0 {
+            return self.defer_fill(dst, src as *const u8, len);
+        }
+        static ASKS: AtomicU64 = AtomicU64::new(0);
+        static ELIGIBLE: AtomicU64 = AtomicU64::new(0);
+        let asks = ASKS.fetch_add(1, Ordering::Relaxed) + 1;
+        if asks.is_power_of_two() {
+            tracing::info!(asks, eligible = ELIGIBLE.load(Ordering::Relaxed), "dynamic constant upload eligibility");
+        }
+        if !src.is_multiple_of(256) || !(1..=65536).contains(&len)
+            || !crate::shadow::upload_constant_bytes(src).is_some_and(|n| n >= len.next_multiple_of(256))
+        {
+            return self.defer_fill(dst, src as *const u8, len);
+        }
+        ELIGIBLE.fetch_add(1, Ordering::Relaxed);
+        let binding = ConstantBinding { _heap: heap.clone(), slot, fallback: gpu, alias: Mutex::new(None) };
+        let mut deferred = self.deferred();
+        deferred.constant_descriptors = true;
+        deferred.copies.push(Step::ConstantFill(dst as usize, src as usize, len, Box::new(binding)));
     }
 
     /// Brings `[address, address + len)` of a buffer's host copy up to date
@@ -5061,9 +5145,9 @@ impl HostList {
         address: usize,
         len: usize,
     ) {
-        self.deferred()
-            .copies
-            .push(Step::GpuWrite(shadow.clone(), address, len));
+        let mut deferred = self.deferred();
+        deferred.constant_snapshots.clear();
+        deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
     }
 
     /// A read back: once the list has run, `rows` rows of `row` bytes go
@@ -5237,8 +5321,10 @@ impl HostList {
     /// Runs `work` when the list is submitted, in order with its copies.
     /// `work` may write title memory (refreshes after it copy again).
     pub(crate) fn defer(&self, work: impl Fn() + Send + 'static) {
-        self.deferred().copies.push(Step::Run(Box::new(work)));
-        self.deferred().refreshed.clear();
+        let mut deferred = self.deferred();
+        deferred.constant_snapshots.clear();
+        deferred.copies.push(Step::Run(Box::new(work)));
+        deferred.refreshed.clear();
     }
 
     /// As [`HostList::defer`], for work that writes only host memory.
@@ -5255,10 +5341,14 @@ impl HostList {
     /// Runs the list's submission-time steps; refreshes go into `batch`
     /// (the title's big buffers, a 174 MB one among them, are read by most
     /// lists of a submission, through many ranges).
-    fn run_deferred(&self, batch: &mut Batch) {
+    fn run_deferred(&self, batch: &mut Batch, direct_constants: bool, submission: u64) {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
-        for step in &self.deferred().copies {
+        let mut deferred = self.deferred();
+        if deferred.constant_descriptors {
+            deferred.constant_submission = submission;
+        }
+        for step in &deferred.copies {
             let started = std::time::Instant::now();
             let copied = match step {
                 &Step::Copy(dst, src, len) => {
@@ -5273,7 +5363,31 @@ impl HostList {
                     crate::watch::wrote(dst, len);
                     len
                 }
-                &Step::Fill(dst, src, len) => {
+                &Step::Fill(dst, src, len) | &Step::ConstantFill(dst, src, len, _) => {
+                    if let Step::ConstantFill(_, _, _, binding) = step && let Some(host) = host() {
+                        let size = len.next_multiple_of(256);
+                        let selected = if direct_constants && crate::shadow::upload_constant_bytes(src as u64).is_some_and(|extent| extent >= size) {
+                            crate::inplace::constant_alias(&host.device, src, size)
+                        } else {
+                            None
+                        };
+                        let gpu = selected.as_ref().map_or(binding.fallback, |a| a.1);
+                        let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: gpu, SizeInBytes: size as u32 };
+                        // SAFETY: the owning list has reserved this dynamic slot; its
+                        // commands have not been submitted and the old generation is held.
+                        unsafe { host.device.CreateConstantBufferView(Some(&desc), binding.slot) };
+                        let mut held = binding.alias.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(old) = held.take() { retire(old); }
+                        if let Some((alias, _)) = selected {
+                            *held = Some(alias);
+                            static BINDS: AtomicU64 = AtomicU64::new(0);
+                            static SAVED: AtomicU64 = AtomicU64::new(0);
+                            let bytes = SAVED.fetch_add(len as u64, Ordering::Relaxed) + len as u64;
+                            let binds = BINDS.fetch_add(1, Ordering::Relaxed) + 1;
+                            if binds.is_power_of_two() { tracing::info!(binds, bytes, "upload constant buffer copies avoided by physical descriptors"); }
+                            continue;
+                        }
+                    }
                     #[cfg(feature = "diagnostics")]
                     {
                         add(C::Copies, 1);
@@ -5337,7 +5451,6 @@ impl HostList {
         }
     }
 }
-
 /// Whether a submission's refreshes of host copies run on several threads,
 /// a copy to a thread (`VICTORY_WIDE_REFRESH=1`; off by default).
 ///

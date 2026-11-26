@@ -406,6 +406,20 @@ fn write_input(name: &str, bytes: &[u8]) {
     }
 }
 
+/// The material constants or structured-buffer source at submission time.
+/// Sample only the start of the title's bound range, in command-list order.
+pub(crate) fn decoration_input(list: &crate::host::HostList, name: String, address: u64, len: u64) {
+    let len = len.min(4096) as usize;
+    if len != 0 {
+        list.defer_host(move || {
+            let mut data = vec![0; len];
+            if crate::host::read_into(address as *const u8, &mut data) {
+                write_input(&name, &data);
+            }
+        });
+    }
+}
+
 /// Snapshot the first 256 bytes of the requested range of a bound GPU buffer.
 pub(crate) fn draw_buffer(list: &crate::host::HostList, name: String, source: &ID3D12Resource, offset: u64, len: u64) {
     let len = len.min(256);
@@ -453,6 +467,87 @@ pub(crate) fn draw_target(list: &crate::host::HostList, frame: u64, target: crat
             save_as(&format!("frame-{frame}-draw-rt"), f.Width, f.Height, pitch, bgra, rows);
         });
     });
+}
+
+/// Whether the bounded material probes have an output folder.
+pub(crate) fn decoration_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_PROBE").is_some_and(|v| v == "1") && folder().is_some())
+}
+
+/// One patch of an actual color target after the decoration shader.
+/// Bound the readback to 256 by 256 and honor the RTV mip.
+pub(crate) fn decoration(
+    list: &crate::host::HostList,
+    record: crate::descriptor::RtvRecord,
+    shader: &'static str,
+    draw: u64,
+    target_index: usize,
+    area: [u32; 4],
+) {
+    let target = record.resource;
+    let Some(texture) = crate::resource::host_made(target) else { return };
+    let Some(host) = crate::host::host() else { return };
+    // SAFETY: the draw has a live first color target.
+    let d = unsafe { texture.GetDesc() };
+    if folder().is_none() || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || d.SampleDesc.Count != 1 || d.DepthOrArraySize != 1
+    {
+        return;
+    }
+    let mip = match record.desc() {
+        None => 0,
+        // SAFETY: the dimension selects the Texture2D member.
+        Some(view) if view.ViewDimension == D3D12_RTV_DIMENSION_TEXTURE2D => unsafe { view.Anonymous.Texture2D.MipSlice },
+        _ => return,
+    };
+    if mip >= u32::from(d.MipLevels) { return; }
+    let [left, top, right, bottom] = area;
+    let width = right.min((d.Width >> mip).max(1) as u32).saturating_sub(left).min(256);
+    let height = bottom.min((d.Height >> mip).max(1)).saturating_sub(top).min(256);
+    let pixel = match d.Format.0 {
+        9 | 10 => 8,
+        27..=32 | 87 | 90 | 91 => 4,
+        _ => return,
+    };
+    if width == 0 || height == 0 { return; }
+    let pitch = (width * pixel).next_multiple_of(256);
+    let total = (height * pitch) as usize;
+    let Some(buffer) = host.read_back_buffer(total as u64) else { return };
+    let region = D3D12_BOX { left, top, front: 0, right: left + width, bottom: top + height, back: 1 };
+    let footprint = D3D12_SUBRESOURCE_FOOTPRINT { Format: d.Format, Width: width, Height: height, Depth: 1, RowPitch: pitch };
+    crate::list::ensure_state(list, target, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+    // SAFETY: the resources are kept by this list, both regions are
+    // bounds-checked and the placed footprint uses an aligned row pitch.
+    unsafe {
+        let from = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(texture),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: mip },
+        };
+        let to = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&buffer),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: 0, Footprint: footprint },
+            },
+        };
+        list.list.CopyTextureRegion(&to, 0, 0, 0, &from, Some(&region));
+    }
+    crate::list::ensure_state(list, target, D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32);
+    let frame = crate::queue::presented() + 1;
+    let format = d.Format.0 as u32;
+    list.capture_after(buffer, move |buffer| mapped(buffer, total, |rows| {
+        if let Some(rgba) = to_rgba(format, width as usize, height as usize, pitch as usize, rows) {
+            let nonblack = rgba.chunks_exact(4).filter(|p| p[..3] != [0; 3]).count();
+            let alpha_set: usize = rows.chunks_exact(pitch as usize).map(|row| {
+                row[..(width * pixel) as usize].chunks_exact(pixel as usize)
+                    .filter(|p| if pixel == 8 { p[6] != 0 || p[7] & 0x7f != 0 } else { p[3] != 0 }).count()
+            }).sum();
+            tracing::info!(frame, shader, draw, target_index, mip, left, top, width, height, format, nonblack, alpha_set, "decoration target pixels after the material draw");
+            save_as(&format!("material-{shader}-{draw}-frame-{frame}-rt{target_index}"), width, height, width as usize * 4, false, &rgba);
+        }
+    }));
 }
 
 /// With `VICTORY_DUMP_TARGETS` set: title textures the frames listed in

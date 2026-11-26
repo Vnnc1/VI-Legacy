@@ -837,7 +837,14 @@ fn unlike(dst: This, src: This) -> bool {
             tracing::warn!(?dst, ?src, "copy between a stand-in target and title-format texels skipped")
         });
     }
-    unlike
+    let short = crate::resource::dropped(dst) > 0 || crate::resource::dropped(src) > 0;
+    if short {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(?dst, ?src, "copy with a texture whose host copy leaves out its largest mips skipped")
+        });
+    }
+    unlike || short
 }
 
 extern "system" fn copy_resource(this: This, dst: This, src: This) {
@@ -1062,6 +1069,9 @@ fn read_back(
     }
     if dst.kind != FOOTPRINT || src.kind == FOOTPRINT {
         return Err("not a texture subresource into a placed footprint");
+    }
+    if crate::resource::dropped(src.resource) > 0 {
+        return Err("a texture whose host copy leaves out its largest mips");
     }
     if (x, y, z) != (0, 0, 0) {
         return Err("a destination corner other than the footprint's");
@@ -1584,15 +1594,18 @@ mod state {
         super::count_dispatch();
         with_state(this, |list, s| s.dispatch(list, x, y, z));
     }
-    /// `DispatchMesh(x, y, z)` (the PC method of List6); the title's mesh
-    /// programs take `x` groups only.
+    /// `DispatchMesh(x, y, z)` (the PC method of List6).
+    /// shortcut: `x` groups only. The translated mesh programs read their
+    /// group from `groupId.x` alone (`Input::MeshGroup` in the shader
+    /// lowering), so a `y` or `z` above 1 on the host would run every group
+    /// again `y * z` times; such dispatches are logged once instead.
     pub(super) extern "system" fn dispatch_mesh(this: This, x: u32, y: u32, z: u32) {
         super::count_draw();
-        if y * z != 1 {
+        if (y, z) != (1, 1) {
             static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups"));
+            ONCE.call_once(|| tracing::warn!(x, y, z, "a mesh dispatch with y or z groups: x groups only"));
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, |list, s| s.dispatch_mesh(list, x, 1, 1));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -1610,7 +1623,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!("indirect mesh dispatches dropped"));
             return;
         }
-        with_state(this, |list, s| s.dispatch_mesh(list, x));
+        with_state(this, |list, s| s.dispatch_mesh(list, x, 1, 1));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,

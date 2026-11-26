@@ -177,11 +177,41 @@ pub fn group_sync() -> u8 {
 ///   32 a first-lane read of two host waves without the round that asks
 ///   which half has a lane (where every lane has one).
 ///
+/// How many times translations so far approximated computed barycentrics
+/// for an SM 6.5 host without `SV_Barycentrics` (each is a pixel shader that
+/// does not interpolate as the console's; `VICTORY_SM65_BARYCENTRICS=1`
+/// keeps them exact).
+pub fn sm65_barycentric_approximations() -> u64 {
+    lower::SM65_BARYCENTRICS_APPROXIMATED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
 /// does).
 pub fn shader_opt() -> u32 {
+    #[cfg(test)]
+    if let Some(passes) = TEST_SHADER_OPT.with(std::cell::Cell::get) {
+        return passes & bitcode::opt::ALL;
+    }
     static PASSES: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
     *PASSES.get_or_init(|| parse_shader_opt(std::env::var("VICTORY_SHADER_OPT").ok().as_deref()))
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_SHADER_OPT: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_shader_opt<R>(passes: u32, f: impl FnOnce() -> R) -> R {
+    struct Reset(Option<u32>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_SHADER_OPT.with(|c| c.set(self.0));
+        }
+    }
+    let prev = TEST_SHADER_OPT.with(|c| c.replace(Some(passes)));
+    let _guard = Reset(prev);
+    f()
 }
 
 /// `VICTORY_SHADER_OPT`'s value; every pass when it is unset or
@@ -575,6 +605,15 @@ fn emit_program(
     };
     let pixel = native.stage == HwStage::Ps;
     let mut inputs = sig(FourCC::ISG1)?;
+    if pixel
+        && host_shader_model() < 0x66
+        && std::env::var_os("VICTORY_SM65_BARYCENTRICS").is_none_or(|v| v != "1")
+    {
+        // Pre-SM 6.6 / Polaris D3D12 devices (`BarycentricsSupported = FALSE`)
+        // reject `CreateGraphicsPipelineState` with `E_INVALIDARG` whenever a
+        // pixel shader's input signature declares `SV_Barycentrics` (kind 28).
+        inputs.retain(|e| e.kind != 28);
+    }
     let mut outputs = sig(FourCC::OSG1)?;
     // Interpolation as DXC declares it by default; pixel inputs that are
     // read get the mode their barycentrics say.
@@ -1541,6 +1580,10 @@ mod barycentric_tests {
     /// Translates a pixel program with the input VGPRs `input_addr`
     /// enables and one float4 TEXCOORD0 attribute (attr 0, row 0).
     fn pixel(words: &[u32], input_addr: u32) -> Result<HostShader, ShaderError> {
+        pixel_with_sm(words, input_addr, 0x66)
+    }
+
+    fn pixel_with_sm(words: &[u32], input_addr: u32, sm: u32) -> Result<HostShader, ShaderError> {
         let native = NativeProgram {
             stage: HwStage::Ps,
             wave64: false,
@@ -1574,7 +1617,27 @@ mod barycentric_tests {
         let res = resource::track(&p, &native.layout, native.stage, None)?;
         let io = io::raise(&p, &native)?;
         let st = structure::structure(&p)?;
-        emit(&c, &native, &p, &st, &io, &res)
+        shader::with_test_shader_model(sm, || emit(&c, &native, &p, &st, &io, &res))
+    }
+
+    #[test]
+    fn sm65_fallback_emits_no_barycentrics_and_validates() {
+        let [e0, e1] = exp_mrt0(2);
+        let words = [
+            0x1006_00F0, // v_mul_f32 v3, 0.5, v0
+            0xC808_0003, // v_interp_p1_f32 v2, v3, attr0.x
+            0xC809_0001, // v_interp_p2_f32 v2, v1, attr0.x
+            0xC812_0000, // v_interp_mov_f32 v4, p10, attr0.x
+            v_add_f32(2, 2, 4),
+            e0,
+            e1,
+            S_ENDPGM,
+        ];
+        let shader = pixel_with_sm(&words, PERSP_CENTER, 0x65).unwrap();
+        let (features, inputs) = parts(&shader);
+        assert_eq!(features & 0x2_0000, 0, "SM 6.5 fallback must not set Barycentrics feature");
+        assert!(inputs.iter().all(|e| e.kind != 28), "SM 6.5 fallback must not emit SV_Barycentrics: {inputs:?}");
+        validate(&shader);
     }
 
     /// The translation's `SFI0` features and `ISG1` rows.

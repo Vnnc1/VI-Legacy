@@ -771,6 +771,14 @@ impl Shader {
                     self.flags &= !flag;
                 }
             }
+            let input_masks = self.m.input_usage(self.inputs.len());
+            for (el, mask) in self.inputs.iter_mut().zip(input_masks) {
+                el.usage &= mask;
+            }
+            let any_bary_input = self.inputs.iter().any(|e| e.kind == 28 && e.usage != 0);
+            if !used.barycentrics && !any_bary_input {
+                self.flags &= !flags::BARYCENTRICS;
+            }
         }
         let mut resources = None;
         let mut bindings = Vec::new();

@@ -43,7 +43,7 @@ pub(crate) fn counts() -> (u64, u64) {
 /// `diag` builds) share pre-compiled shaders on disk without orphaning cache
 /// entries on unrelated runtime edits. Bump this constant whenever shader
 /// translation semantics change.
-const TRANSLATOR_SCHEMA: &[u8] = b"victory-shader-schema-v3";
+const TRANSLATOR_SCHEMA: &[u8] = b"victory-shader-schema-v5";
 
 ///Shadercache statistics `(hits, misses)` since process start.
 pub fn cache_counts() -> (u64, u64) {
@@ -84,6 +84,8 @@ fn build() -> &'static [u8; 32] {
             "VICTORY_WAVE_DEEP_SKIPS",
             "VICTORY_WAVE_OWN_BITS",
             "VICTORY_F16_NEAREST",
+            "VICTORY_HALF_SUM_NEAR",
+            "VICTORY_SM65_BARYCENTRICS",
             "VICTORY_CACHE_SALT",
         ] {
             bytes.extend_from_slice(name.as_bytes());
@@ -152,7 +154,20 @@ pub fn store_host_shader(container: &[u8], shader: &HostShader) -> Result<bool, 
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+    let translate = |c: &[u8]| {
+        let shader = victory_shader::emit::translate(c).map_err(|e| e.to_string());
+        if victory_shader::emit::sm65_barycentric_approximations() > 0 {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!(
+                    "SM 6.5 without SV_Barycentrics: computed barycentrics approximated, those \
+                     pixel shaders do not interpolate as the console's \
+                     (VICTORY_SM65_BARYCENTRICS=1 keeps them exact)"
+                );
+            });
+        }
+        shader
+    };
     match CACHE.get() {
         Some(cache) => cached(cache, build(), container, translate),
         None => translate(container),

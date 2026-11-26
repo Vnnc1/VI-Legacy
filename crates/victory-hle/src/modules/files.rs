@@ -173,7 +173,57 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
         }
     }));
     out.push(0);
+    if stub_missing_rpf() {
+        maybe_stub_missing_archive(&mut out, prefix, root);
+    }
     Some(out)
+}
+
+fn stub_missing_rpf() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STUB_MISSING_RPF").is_some_and(|v| v == "1"))
+}
+
+/// When `VICTORY_STUB_MISSING_RPF=1`, redirects a missing `.rpf` or `.ttpf`
+/// package archive on `G:` to `appdata0.rpf` (if present in `root`) so partial
+/// multi-phase downloads can progress past early archive open checks.
+fn maybe_stub_missing_archive(out: &mut Vec<u16>, prefix: &[u16], root: &[u16]) {
+    use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
+    let body = &out[..out.len().saturating_sub(1)];
+    let lower_tail: Vec<u8> = body[body.len().saturating_sub(5)..]
+        .iter()
+        .map(|&c| u8::try_from(c).map_or(0, |b| b.to_ascii_lowercase()))
+        .collect();
+    let is_archive = lower_tail.ends_with(b".rpf") || lower_tail.ends_with(b".ttpf");
+    if !is_archive {
+        return;
+    }
+    // SAFETY: `out` is NUL-terminated.
+    if unsafe { GetFileAttributesW(out.as_ptr()) } != INVALID_FILE_ATTRIBUTES {
+        return;
+    }
+    let mut fallback = prefix.to_vec();
+    fallback.extend_from_slice(root);
+    if !fallback.last().is_some_and(|c| SEPARATORS.contains(c)) {
+        fallback.push(b'\\'.into());
+    }
+    fallback.extend("appdata0.rpf".encode_utf16());
+    fallback.push(0);
+    // SAFETY: `fallback` is NUL-terminated.
+    if unsafe { GetFileAttributesW(fallback.as_ptr()) } == INVALID_FILE_ATTRIBUTES {
+        return;
+    }
+    static LOGGED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let missing = String::from_utf16_lossy(body);
+    let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+    if !logged.contains(&missing) {
+        logged.push(missing.clone());
+        tracing::warn!(
+            missing = %missing,
+            "VICTORY_STUB_MISSING_RPF=1: redirecting missing archive to appdata0.rpf"
+        );
+    }
+    *out = fallback;
 }
 
 /// A title's wide path: the host path when it is on a virtual drive, else

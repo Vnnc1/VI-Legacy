@@ -61,6 +61,13 @@ pub(crate) struct Shader {
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
     container: Vec<u8>,
+    /// Its result gets the least indirect light ([`crate::ambient`]).
+    #[cfg(windows)]
+    pub(crate) resolves_light: bool,
+    /// It serves the title's rays and is left out while they do not run
+    /// ([`crate::ambient::activates_rays`]).
+    #[cfg(windows)]
+    pub(crate) activates_rays: bool,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
 }
@@ -111,6 +118,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 stage,
                 hash: full.to_hex()[..16].to_owned(),
                 container: bytes.to_vec(),
+                #[cfg(windows)]
+                resolves_light: crate::ambient::resolves_light(bytes),
+                #[cfg(windows)]
+                activates_rays: crate::ambient::activates_rays(bytes),
                 #[cfg(windows)]
                 translated: OnceLock::new(),
             })
@@ -269,6 +280,18 @@ pub(crate) fn is_builder(this: This) -> bool {
     !this.is_null() && pipeline(this).builder
 }
 
+/// Whether `this` serves the title's rays while they do not run (no
+/// structures built), so it is left out ([`crate::ambient::activates_rays`];
+/// `VICTORY_AMBIENT_WITH_RAYS=1` runs it anyway, to compare).
+#[cfg(windows)]
+pub(crate) fn idle_without_rays(this: This) -> bool {
+    static RUN: OnceLock<bool> = OnceLock::new();
+    !this.is_null()
+        && pipeline(this).shaders.iter().any(|s| s.activates_rays)
+        && !structures_built()
+        && !*RUN.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_WITH_RAYS").is_some_and(|v| v == "1"))
+}
+
 /// A stage of the builder was dropped after all: none runs from here on.
 #[cfg(windows)]
 pub(crate) fn builder_off(why: &'static str) {
@@ -277,6 +300,13 @@ pub(crate) fn builder_off(why: &'static str) {
         b.off = true;
         tracing::warn!(why, "the ray-tracing structure builder is turned off for the rest of the run: its stages run all or none");
     }
+}
+
+/// Whether the ray-tracing structure builder has built its structures.
+#[cfg(windows)]
+pub(crate) fn structures_built() -> bool {
+    let b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
+    b.whole && !b.off
 }
 
 /// At a dispatch of a builder pipeline: whether the builder runs (see

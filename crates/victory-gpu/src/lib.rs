@@ -23,6 +23,8 @@ mod copystat;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
+mod ambient;
+#[cfg(windows)]
 mod draw;
 pub mod dxgi;
 pub mod fence;
@@ -38,6 +40,8 @@ pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
 mod primitive;
+#[cfg(all(test, windows))]
+mod card_commit_probe;
 pub mod query;
 pub mod queue;
 pub mod resource;

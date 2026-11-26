@@ -380,6 +380,8 @@ pub(crate) static HEAP_TEXTURES_WAITING: AtomicU64 = AtomicU64::new(0);
 /// Passes that made no texture because the card had no room
 /// (`crate::resource::room`), for the memory line.
 pub(crate) static HEAP_TEXTURES_FULL: AtomicU64 = AtomicU64::new(0);
+pub(crate) static HEAP_TEXTURES_REFUSED: AtomicU64 = AtomicU64::new(0);
+pub(crate) static HEAP_TEXTURES_SHORT: AtomicU64 = AtomicU64::new(0);
 
 /// Frames after a whole upload of a texture picked by index at which its
 /// memory is looked at again, each counted from the look before.
@@ -934,19 +936,40 @@ impl State {
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         // Heaps first: a root signature with directly indexed heaps must be
-        // set after them.
-        if self.host_heaps != self.heaps {
-            let heaps: Vec<Option<ID3D12DescriptorHeap>> = self
-                .heaps
-                .iter()
-                .filter(|&&h| h != 0)
-                .filter_map(|&h| crate::descriptor::heap(h as This).host())
-                .map(|h| Some(h.heap.clone()))
-                .collect();
+        // set after them. When the title left the sampler heap unset, bind
+        // our fallback sampler heap so SM 6.5/6.6 sampler indexing works.
+        const SAMPLERS_OURS: usize = usize::MAX;
+        let wanted = [
+            self.heaps[0],
+            if self.heaps[1] != 0 {
+                self.heaps[1]
+            } else if crate::descriptor::fallback_samplers().is_some() {
+                SAMPLERS_OURS
+            } else {
+                0
+            },
+        ];
+        if self.host_heaps != wanted {
+            let mut heaps: Vec<Option<ID3D12DescriptorHeap>> = Vec::with_capacity(2);
+            if wanted[0] != 0
+                && let Some(h) = crate::descriptor::heap(wanted[0] as This).host()
+            {
+                heaps.push(Some(h.heap.clone()));
+            }
+            let sampler_heap = if wanted[1] == SAMPLERS_OURS {
+                crate::descriptor::fallback_samplers()
+            } else if wanted[1] != 0 {
+                crate::descriptor::heap(wanted[1] as This).host()
+            } else {
+                None
+            };
+            if let Some(h) = sampler_heap {
+                heaps.push(Some(h.heap.clone()));
+            }
             heaps.iter().flatten().for_each(|h| list.keep(h));
             // SAFETY: an open list and shader-visible heaps.
             unsafe { l.SetDescriptorHeaps(&heaps) };
-            self.host_heaps = self.heaps;
+            self.host_heaps = wanted;
             self.host_roots = [0; 2];
         }
         // The depth target a draw only tests, for the views of it that the
@@ -1046,9 +1069,14 @@ impl State {
             ] {
                 if let Some(param) = opt_param {
                     let h = self.heaps[heap_slot];
-                    let Some(host_heap) =
-                        (h != 0).then(|| crate::descriptor::heap(h as This).host()).flatten()
-                    else {
+                    let host_heap = if h != 0 {
+                        crate::descriptor::heap(h as This).host()
+                    } else if heap_slot == 1 {
+                        crate::descriptor::fallback_samplers()
+                    } else {
+                        None
+                    };
+                    let Some(host_heap) = host_heap else {
                         once!(label, "an SM 6.5 shader reads a heap that is not bound");
                         return false;
                     };
@@ -1832,15 +1860,23 @@ impl State {
                 host.texture_slot_done(index, write, None);
                 continue;
             }
-            // From here on a host texture is made: not without room. The
-            // slot stays due.
+            // From here on a host texture is made: not without room. When
+            // whole copies have no room left, make lower-mip copies up to
+            // `room_for_short` so surfaces do not stay black on 4 GB cards.
+            let mut short = false;
             if !room {
-                refused += 1;
-                if refused > 256 {
-                    break;
+                short = crate::resource::room_for_short();
+                if !short {
+                    HEAP_TEXTURES_REFUSED.fetch_add(1, Ordering::Relaxed);
+                    refused += 1;
+                    if refused > 256 {
+                        break;
+                    }
+                    continue;
                 }
-                continue;
+                HEAP_TEXTURES_SHORT.fetch_add(1, Ordering::Relaxed);
             }
+            let _short = short.then(crate::resource::ShortOfRoom::begin);
             // Under a budget (early or bake pass): recheck time before the
             // heavy work of making and staging a texture, and cap each
             // texture at 64 MiB so one giant upload cannot alone blow the
@@ -1985,6 +2021,11 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
+        // A program that serves rays which do not run is left out.
+        if crate::pipeline::idle_without_rays(self.pipeline as This) {
+            once!("the program that activates the screen probes' rays is left out: no rays run");
+            return;
+        }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -2026,6 +2067,41 @@ impl State {
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if self.ambient(list, p) {
+            self.host_pipeline = 0;
+            self.host_roots = [0; 2];
+            self.host_heaps = [0; 2];
+        }
+    }
+
+    /// After a dispatch of `p`: the least indirect light, if it is the
+    /// program that resolves it ([`crate::ambient`]).
+    fn ambient(&self, list: &HostList, p: &HostPipeline) -> bool {
+        let Some(stage) = p.stages.first().filter(|s| s.shader.resolves_light) else {
+            return false;
+        };
+        let view = |kind: ResourceType, (slot, offset): (u8, u32)| {
+            let u = stage.translated().used.iter().find(|u| {
+                u.kind == kind
+                    && u.root == RootType::Table
+                    && (u.slot, u.table_offset_dwords) == (slot, offset)
+            })?;
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
+                return None;
+            };
+            crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
+        };
+        let Some(crate::descriptor::View::Unordered(light, ..)) =
+            view(ResourceType::Uav, crate::ambient::LIGHT)
+        else {
+            once!("no ambient light: the program's light is not where it was");
+            return false;
+        };
+        let depth = match view(ResourceType::Srv, crate::ambient::DEPTH) {
+            Some(crate::descriptor::View::Shader(depth, _)) => Some(depth as This),
+            _ => None,
+        };
+        crate::ambient::raise(list, light as This, depth)
     }
 
     /// What a draw or dispatch runs, for the device-removed report
@@ -2108,22 +2184,21 @@ impl State {
         }
     }
 
-    /// Runs a mesh dispatch of `x` groups on the host (the title's mesh
-    /// programs are one-dimensional).
-    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32) {
+    /// Runs a mesh dispatch of `(x, y, z)` groups on the host.
+    pub(crate) fn dispatch_mesh(&mut self, list: &HostList, x: u32, y: u32, z: u32) {
         self.window = None;
         #[cfg(feature = "diagnostics")]
-        self.trace("mesh", x, 0);
+        self.trace("mesh", x, y);
         let ran = mesh_test() != 1
             && mesh_kept(self.pipeline)
             && self.prepare_for(list, false, true)
             && match list.list.cast::<ID3D12GraphicsCommandList6>() {
                 Ok(l6) => {
                     #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}"), false));
+                    list.note_op(|| self.op_text(format!("mesh {x}x{y}x{z}"), false));
                     self.mesh_scissor(list, true);
                     // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
+                    unsafe { l6.DispatchMesh(x, y, z) };
                     self.mesh_scissor(list, false);
                     DRAWN.fetch_add(1, Ordering::Relaxed);
                     true

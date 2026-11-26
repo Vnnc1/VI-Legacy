@@ -286,6 +286,14 @@ pub fn run(
         "             {} emitted of {} mesh programs; {} validated, {} pipelines",
         t.ms_emitted, t.ms_programs, t.ms_validated, t.ms_pipelines
     );
+    let approximated = victory_shader::emit::sm65_barycentric_approximations();
+    if approximated > 0 {
+        println!(
+            "             {approximated} barycentric approximations for SM 6.5 in the programs \
+             translated by this run (not the console's interpolation; \
+             VICTORY_SM65_BARYCENTRICS=1 keeps them exact)"
+        );
+    }
     #[cfg(windows)]
     if warm_cache {
         let (hits, misses) = victory_hle::modules::d3d12x::shader_cache_counts();
@@ -790,7 +798,7 @@ fn tally_structured(program: &ir::Program, s: &structure::Structured, t: &mut Ta
         for &g in guards.iter().flatten() {
             t.guarded += 1;
             let support = s.bools.support(g);
-            t.opaque += usize::from(support.iter().any(|a| matches!(a, Atom::Opaque(_))));
+            t.opaque += usize::from(support.iter().any(|a| matches!(a, Atom::Opaque(..))));
         }
     }
     for exit in &s.exits {

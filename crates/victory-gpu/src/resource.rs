@@ -1125,6 +1125,8 @@ pub(crate) struct HostTexture {
     /// Whether its contents come from title memory ([`fills`]): counted in
     /// [`KINDS`] while it lives.
     filled: bool,
+    /// How many of the title's largest mips this host copy leaves out.
+    pub(crate) dropped: u32,
 }
 
 /// What a title texture has on the host: its host copy and, for a depth
@@ -1264,6 +1266,136 @@ fn fills(desc: &ResourceDesc) -> bool {
     desc.dimension != BUFFER && desc.flags & TARGET_DEPTH_UNORDERED == 0
 }
 
+/// Host copies made without their largest mips ([`drop_levels`]) since the
+/// start, and their bytes.
+#[cfg(windows)]
+pub(crate) static SHORT_MADE: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(windows)]
+thread_local! {
+    static SHORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(windows)]
+pub(crate) struct ShortOfRoom(());
+
+#[cfg(windows)]
+impl ShortOfRoom {
+    pub(crate) fn begin() -> ShortOfRoom {
+        SHORT.set(true);
+        ShortOfRoom(())
+    }
+}
+
+#[cfg(windows)]
+impl Drop for ShortOfRoom {
+    fn drop(&mut self) {
+        SHORT.set(false);
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn room_for_short() -> bool {
+    static PERCENT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let percent = *PERCENT.get_or_init(|| {
+        if std::env::var_os("VICTORY_TEXTURE_SHORT").is_some_and(|v| v == "0")
+            || std::env::var_os("VICTORY_TEXTURE_BUDGET_MB").is_some()
+        {
+            return 0;
+        }
+        std::env::var("VICTORY_TEXTURE_SHORT_PERCENT")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(97u64.max(room_percent()), |p| p.clamp(room_percent(), 98))
+    });
+    if percent == 0 {
+        return false;
+    }
+    if commit_short(50) {
+        COMMIT_SHORT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return false;
+    }
+    match crate::host::host().and_then(|h| h.video_memory()) {
+        Some([budget, used, ..]) => used < budget / 100 * percent,
+        None => false,
+    }
+}
+
+#[cfg(windows)]
+fn short_side() -> u64 {
+    static SIDE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *SIDE.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_SHORT_SIDE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(256, |side| side.clamp(16, 4096))
+    })
+}
+
+#[cfg(windows)]
+fn drop_levels(desc: &ResourceDesc) -> u32 {
+    const TEXTURE_2D: u32 = 3;
+    static ALWAYS: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    let always = *ALWAYS.get_or_init(|| {
+        std::env::var("VICTORY_TEXTURE_DROP_MIPS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+            .min(4)
+    });
+    let (width, height) = (desc.width, u64::from(desc.height));
+    if !fills(desc)
+        || desc.dimension != TEXTURE_2D
+        || desc.depth_or_array_size != 1
+        || desc.sample_count > 1
+        || desc.mip_levels < 2
+    {
+        return 0;
+    }
+    let mut n = if always > 0 && width.min(height) >= 512 { always } else { 0 };
+    if SHORT.get() {
+        let side = short_side();
+        while width.max(height) >> n > side {
+            n += 1;
+        }
+    }
+    levels_to_drop(n, width, height, u32::from(desc.mip_levels))
+}
+
+fn levels_to_drop(wanted: u32, width: u64, height: u64, mips: u32) -> u32 {
+    let mut n = wanted.min(mips.saturating_sub(1));
+    while n > 0 && !(width.is_multiple_of(4 << n) && height.is_multiple_of(4 << n)) {
+        n -= 1;
+    }
+    n
+}
+
+#[cfg(windows)]
+pub(crate) fn dropped(this: This) -> u32 {
+    if this.is_null() {
+        return 0;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return 0;
+    }
+    let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+    made.as_ref().map_or(0, |(host, _)| host.dropped)
+}
+
+pub(crate) fn shift_levels(dropped: u32, first: &mut u32, levels: &mut u32, clamp: &mut f32) {
+    if dropped == 0 {
+        return;
+    }
+    if *levels != u32::MAX {
+        let end = first.saturating_add(*levels);
+        *levels = end.saturating_sub(dropped.max(*first)).max(1);
+    }
+    *first = first.saturating_sub(dropped);
+    *clamp = (*clamp - dropped as f32).max(0.0);
+}
+
 /// Whether the title fills texture `this` itself ([`fills`]).
 #[cfg(windows)]
 pub(crate) fn title_fills(this: This) -> bool {
@@ -1303,7 +1435,8 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             .clear
             .as_ref()
             .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
-        let Some(texture) = host_texture(&r.desc, r.host.state, clear) else {
+        let dropped = drop_levels(&r.desc);
+        let Some(texture) = host_texture_dropped(&r.desc, r.host.state, clear, dropped) else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
@@ -1322,6 +1455,11 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         let state = crate::host::legal_state(&texture, crate::host::texture_state(r.host.state));
         let mut host = HostTexture::new(texture, state);
         host.filled = fills(&r.desc);
+        host.dropped = dropped;
+        if dropped > 0 {
+            SHORT_MADE[0].fetch_add(1, Relaxed);
+            SHORT_MADE[1].fetch_add(host.bytes, Relaxed);
+        }
         if host.filled {
             KINDS[0].fetch_add(1, Relaxed);
             KINDS[1].fetch_add(host.bytes, Relaxed);
@@ -1372,16 +1510,76 @@ pub(crate) fn room() -> bool {
         mb.trim().parse::<u64>().ok().map(|mb| mb << 20)
     });
     let filled = KINDS[1].load(Relaxed);
+    let video = crate::host::host().and_then(|h| h.video_memory());
+    let floor = video.map_or(FLOOR, |[budget, ..]| (budget / 4).min(FLOOR));
+    if filled >= floor && commit_short(100) {
+        COMMIT_SHORT[0].fetch_add(1, Relaxed);
+        return false;
+    }
     if let Some(limit) = limit {
         return filled < limit;
     }
-    if filled < FLOOR {
+    if filled < floor {
         return true;
     }
-    match crate::host::host().and_then(|h| h.video_memory()) {
+    match video {
         Some([budget, used, ..]) => used < budget / 100 * room_percent(),
         None => filled < WITHOUT_BUDGET,
     }
+}
+
+#[cfg(windows)]
+fn commit_reserve() -> u64 {
+    static RESERVE: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *RESERVE.get_or_init(|| {
+        let reserve = std::env::var("VICTORY_COMMIT_RESERVE_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map_or(0, |mb| mb.min(32_768) << 20);
+        if reserve > 0 {
+            tracing::info!(
+                reserve_mb = reserve >> 20,
+                "VICTORY_COMMIT_RESERVE_MB: no more host copies of textures picked by index while the PC has less than this left to commit"
+            );
+        }
+        reserve
+    })
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn short_of_commit(left: u64, reserve: u64, percent: u64) -> bool {
+    reserve > 0 && left < reserve / 100 * percent
+}
+
+pub(crate) static COMMIT_SHORT: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+#[cfg(windows)]
+fn commit_short(percent: u64) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    let reserve = commit_reserve();
+    if reserve == 0 {
+        return false;
+    }
+    static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    static LEFT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let tenth = crate::host::now_ms() / 100 + 1;
+    let left = if LAST.load(Relaxed) == tenth {
+        LEFT.load(Relaxed)
+    } else {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: plain data the call fills in.
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: a sized structure; on failure nothing is said short.
+        if unsafe { GlobalMemoryStatusEx(&mut m) } == 0 {
+            return false;
+        }
+        LEFT.store(m.ullAvailPageFile, Relaxed);
+        LAST.store(tenth, Relaxed);
+        m.ullAvailPageFile
+    };
+    short_of_commit(left, reserve, percent)
 }
 
 /// The share of the card's budget, in percent, up to which host copies of
@@ -1433,7 +1631,11 @@ pub(crate) fn let_go_idle() {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
-    let idle_ms = crate::host::vram_idle_ms(crate::host::host().and_then(|h| h.video_memory()));
+    let mut idle_ms = crate::host::vram_idle_ms(crate::host::host().and_then(|h| h.video_memory()));
+    if commit_short(100) {
+        COMMIT_SHORT[2].fetch_add(1, Relaxed);
+        idle_ms = idle_ms.min(1_000);
+    }
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -1568,6 +1770,7 @@ impl HostTexture {
             state: std::sync::atomic::AtomicU32::new(state),
             bytes,
             filled: false,
+            dropped: 0,
         }
     }
 }
@@ -1635,10 +1838,11 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags.
 #[cfg(windows)]
-fn host_texture(
+fn host_texture_dropped(
     desc: &ResourceDesc,
     state: u32,
     clear: *const c_void,
+    dropped: u32,
 ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
     use windows::Win32::Graphics::Direct3D12::*;
     const PC_FLAGS: u32 = 0xf; // render target, depth, UAV, no shader access
@@ -1647,6 +1851,9 @@ fn host_texture(
     }
     let host = crate::host::host()?;
     let mut d = *desc;
+    d.width >>= dropped;
+    d.height >>= dropped;
+    d.mip_levels -= dropped as u16;
     d.layout = 0;
     d.alignment = 0;
     d.flags &= PC_FLAGS;

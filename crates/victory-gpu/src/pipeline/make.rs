@@ -292,36 +292,67 @@ fn next() -> Arc<Pending> {
     }
 }
 
+/// The thread ids of the pipeline workers at work.
+static WORKER_IDS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+/// Whether thread `id` is one of the pipeline workers.
+pub(super) fn is_worker(id: u32) -> bool {
+    WORKER_IDS.lock().unwrap_or_else(|e| e.into_inner()).contains(&id)
+}
+
+/// Worker `id` was lost to the driver's compiler (parked or suspended in
+/// it, `super::library`): its pipeline is not coming, and another worker
+/// takes its place.
+pub(super) fn worker_lost(id: u32) {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(100);
+    let was = {
+        let mut ids = WORKER_IDS.lock().unwrap_or_else(|e| e.into_inner());
+        let was = ids.contains(&id);
+        ids.retain(|&w| w != id);
+        was
+    };
+    if was {
+        WAITING.fetch_sub(1, Ordering::Relaxed);
+        spawn_worker(NEXT.fetch_add(1, Ordering::Relaxed));
+    }
+}
+
+/// Starts pipeline worker `i`; false if it could not.
+fn spawn_worker(i: usize) -> bool {
+    let spawned = std::thread::Builder::new()
+        .name(format!("victory-pipelines-{i}"))
+        .spawn(|| {
+            // Below the title's own threads (loading, recording).
+            // SAFETY: plain calls on our own thread.
+            let id = unsafe {
+                use windows::Win32::System::Threading::*;
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                GetCurrentThreadId()
+            };
+            WORKER_IDS.lock().unwrap_or_else(|e| e.into_inner()).push(id);
+            loop {
+                next().make();
+                if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
+                    drained();
+                } else {
+                    super::library::save(false);
+                }
+            }
+        });
+    if let Err(e) = &spawned {
+        tracing::warn!(error = %e, "no pipeline worker");
+    }
+    spawned.is_ok()
+}
+
 /// Starts the workers (half the logical processors, 2 to 8) on first use.
 fn workers() -> bool {
     static RUNNING: OnceLock<bool> = OnceLock::new();
     *RUNNING.get_or_init(|| {
-        let mut running = false;
         let workers = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).clamp(2, 8));
+        let mut running = false;
         for i in 0..workers {
-            let spawned = std::thread::Builder::new()
-                .name(format!("victory-pipelines-{i}"))
-                .spawn(|| {
-                    // Below the title's own threads (loading, recording).
-                    // SAFETY: a plain call on our own thread.
-                    unsafe {
-                        use windows::Win32::System::Threading::*;
-                        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                    }
-                    loop {
-                        next().make();
-                        if WAITING.fetch_sub(1, Ordering::Relaxed) == 1 {
-                            drained();
-                        } else {
-                            super::library::save(false);
-                        }
-                    }
-                });
-            if let Err(e) = spawned {
-                tracing::warn!(error = %e, "no pipeline worker");
-            } else {
-                running = true;
-            }
+            running |= spawn_worker(i);
         }
         running
     })

@@ -268,10 +268,10 @@ struct Views {
     /// By address: bytes, the section's handle, the offset in it.
     views: BTreeMap<usize, (usize, usize, u64)>,
     /// Sections by handle: bytes, and whether made committed.
-    sections: Vec<(usize, u64, bool)>,
+    sections: BTreeMap<usize, (u64, bool)>,
 }
 
-static VIEWS: Mutex<Views> = Mutex::new(Views { views: BTreeMap::new(), sections: Vec::new() });
+static VIEWS: Mutex<Views> = Mutex::new(Views { views: BTreeMap::new(), sections: BTreeMap::new() });
 
 fn views() -> std::sync::MutexGuard<'static, Views> {
     VIEWS.lock().unwrap_or_else(|e| e.into_inner())
@@ -280,9 +280,7 @@ fn views() -> std::sync::MutexGuard<'static, Views> {
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
-    let mut v = views();
-    v.sections.retain(|s| s.0 != section);
-    v.sections.push((section, bytes, committed));
+    views().sections.insert(section, (bytes, committed));
 }
 
 /// The runtime mapped `[at, at + len)` as a view of `section` from
@@ -895,11 +893,15 @@ fn census_of(spans: &[(u64, u64, bool)]) -> Vec<String> {
         bytes >> 20,
         big >> 20
     ));
-    for &(_, bytes, committed) in &v.sections {
+    let mut kinds: BTreeMap<(u64, bool), u64> = BTreeMap::new();
+    for &(bytes, committed) in v.sections.values() {
+        *kinds.entry((bytes, committed)).or_default() += 1;
+    }
+    for ((bytes, committed), n) in kinds {
         lines.push(format!(
-            "census, a section of {} MB, {}",
+            "census, sections of {} MB: {n}, {}",
             bytes >> 20,
-            if committed { "committed: it can be opened as one heap" } else { "reserved: refused as a heap until it is made with SEC_COMMIT" }
+            if committed { "committed: can be opened as heaps" } else { "reserved: refused as heaps until made with SEC_COMMIT" }
         ));
     }
     lines

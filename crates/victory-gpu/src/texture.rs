@@ -421,6 +421,107 @@ pub(crate) fn let_go() -> [u64; 2] {
     [LET_GO[0].load(Relaxed), LET_GO[1].load(Relaxed)]
 }
 
+fn configured_staging_cap_mb() -> Option<u64> {
+    static CAP: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_STAGING_CAP_MB")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+    })
+}
+
+/// Effective byte ceiling for cached system-RAM texture staging buffers,
+/// scaled to host RAM size and clamped down when free physical RAM runs low.
+fn staging_cap_bytes(total_phys: Option<u64>, avail_phys: Option<u64>) -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    let base = match configured_staging_cap_mb() {
+        Some(0) => return u64::MAX,
+        Some(mb) => mb.saturating_mul(MIB),
+        None => {
+            if total_phys.is_some_and(|t| t <= 20 * GIB) {
+                512 * MIB
+            } else {
+                2048 * MIB
+            }
+        }
+    };
+    let Some(avail) = avail_phys else {
+        return base;
+    };
+    if avail < (3 * GIB) / 2 {
+        base.min(128 * MIB)
+    } else if avail < (5 * GIB) / 2 {
+        base.min(256 * MIB)
+    } else if avail < 4 * GIB {
+        base.min(384 * MIB)
+    } else {
+        base
+    }
+}
+
+fn trim_staging_to_cap(map: &mut std::collections::HashMap<usize, Arc<Staging>>, cap: u64) -> (u64, u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let current = STAGED[1].load(Relaxed);
+    if current <= cap || map.is_empty() {
+        return (0, 0);
+    }
+    let target = cap.saturating_mul(3) / 4;
+    let mut candidates: Vec<(u64, usize, u64)> = map
+        .iter()
+        .filter(|(_, s)| Arc::strong_count(s) == 1)
+        .map(|(&k, s)| (s.used.load(Relaxed), k, s.bytes))
+        .collect();
+    // Sort by `(frame << 32) | tenths_of_sec` ascending -> oldest-used (LRU) first.
+    candidates.sort_unstable_by_key(|&(used, _, _)| used);
+    let mut remaining = current;
+    let (mut went, mut bytes) = (0u64, 0u64);
+    for (_, key, sz) in candidates {
+        if remaining <= target {
+            break;
+        }
+        if map.remove(&key).is_some() {
+            LET_GO[0].fetch_add(1, Relaxed);
+            LET_GO[1].fetch_add(sz, Relaxed);
+            went += 1;
+            bytes += sz;
+            remaining = remaining.saturating_sub(sz);
+        }
+    }
+    (went, bytes)
+}
+
+/// Fast sub-second check called before submissions so bursts of streamed
+/// textures cannot exhaust physical RAM between 1-second sweeps.
+pub(crate) fn enforce_staging_cap() {
+    use std::sync::atomic::Ordering::Relaxed;
+    const MIB: u64 = 1024 * 1024;
+    if STAGED[1].load(Relaxed) <= 128 * MIB {
+        return;
+    }
+    let cap = staging_cap_bytes(
+        crate::host::total_physical_ram(),
+        crate::host::available_physical_ram(),
+    );
+    if STAGED[1].load(Relaxed) <= cap {
+        return;
+    }
+    let mut guard = STAGING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(map) = guard.as_mut() else {
+        return;
+    };
+    let (went, bytes) = trim_staging_to_cap(map, cap);
+    if went > 0 {
+        crate::host::trail(|| {
+            format!(
+                "sweep: {went} LRU staging buffers evicted under RAM cap ({} KiB, cap {} MiB)",
+                bytes >> 10,
+                cap >> 20
+            )
+        });
+    }
+}
+
 /// Lets go of the staging buffers no list recorded a use of for `IDLE_MS`
 /// and `IDLE_FRAMES` frames and no list holds: a staging buffer is system memory the size of its
 /// texture, kept so that an unchanged texture is not uploaded again, and
@@ -430,22 +531,23 @@ pub(crate) fn let_go() -> [u64; 2] {
 /// Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
-    const IDLE_FRAMES: u64 = 4;
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let Some(map) = map.as_mut() else {
         return;
     };
     if map.is_empty() {
         return;
-    }
-    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    };
+    let avail = crate::host::available_physical_ram();
+    let idle_ms = crate::host::ram_idle_ms(avail);
+    let idle_frames = if avail.is_some_and(|a| a < 2560 * 1024 * 1024) { 1 } else { 4 };
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
     // running.
     let (mut went, mut bytes) = (0u64, 0u64);
     map.retain(|_, s| {
         let keep = Arc::strong_count(s) > 1
-            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
+            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, idle_frames);
         if !keep {
             LET_GO[0].fetch_add(1, Relaxed);
             LET_GO[1].fetch_add(s.bytes, Relaxed);
@@ -454,9 +556,28 @@ pub(crate) fn let_go_idle() {
         }
         keep
     });
+    let cap = staging_cap_bytes(crate::host::total_physical_ram(), avail);
+    let (lru_went, lru_bytes) = trim_staging_to_cap(map, cap);
+    went += lru_went;
+    bytes += lru_bytes;
     if went > 0 {
-        crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
+        crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB, lru={lru_went}), held by no list", bytes >> 10));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn staging_cap_scales_down_for_16gb_host_and_low_free_ram() {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    if configured_staging_cap_mb().is_some() {
+        return;
+    }
+    assert_eq!(staging_cap_bytes(Some(16 * GIB), Some(8 * GIB)), 512 * MIB);
+    assert_eq!(staging_cap_bytes(Some(32 * GIB), Some(16 * GIB)), 2048 * MIB);
+    assert_eq!(staging_cap_bytes(Some(16 * GIB), Some(3 * GIB)), 384 * MIB);
+    assert_eq!(staging_cap_bytes(Some(16 * GIB), Some(2 * GIB)), 256 * MIB);
+    assert_eq!(staging_cap_bytes(Some(16 * GIB), Some(GIB)), 128 * MIB);
 }
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on

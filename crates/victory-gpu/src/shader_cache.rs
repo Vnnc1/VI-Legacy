@@ -99,6 +99,9 @@ fn build() -> &'static [u8; 32] {
             bytes.push(0);
         }
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+        if victory_shader::emit::host_shader_model() < 0x66 {
+            bytes.extend_from_slice(b":sm65-bary-v2");
+        }
         *blake3::hash(&bytes).as_bytes()
     })
 }

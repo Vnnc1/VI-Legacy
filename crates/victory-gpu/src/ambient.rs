@@ -47,6 +47,12 @@ pub(crate) fn resolves_light(container: &[u8]) -> bool {
 /// length, 64-bit FNV-1a and first 3 bytes, as for [`NAME`].
 const ACTIVATES_RAYS: (usize, u64, &[u8; 3]) = (28, 0x4a10_5f92_c2a3_8ecc, b"CS_");
 
+/// Prefix of the compute program that writes the frame's reflections last.
+const ENDS_REFLECTIONS: (usize, u64, &[u8; 3]) = (16, 0xc920_6bf2_d985_b75f, b"CS_");
+
+/// Prefix of the pixel program that draws the paraboloid sky dome.
+const DRAWS_SKY: (usize, u64, &[u8; 3]) = (28, 0x33f3_9076_e1ab_8efa, b"ps_");
+
 /// Whether `container` is the program that activates the screen probes'
 /// rays, which only makes sense while the title's rays run.
 /// shortcut: left out while they do not (`crate::draw`). Run without rays
@@ -59,6 +65,18 @@ pub(crate) fn activates_rays(container: &[u8]) -> bool {
     container.windows(len).any(|w| w.starts_with(start) && fnv(w) == hash)
 }
 
+/// Whether `container` writes the frame's reflections for the last time.
+pub(crate) fn ends_reflections(container: &[u8]) -> bool {
+    let (len, hash, start) = ENDS_REFLECTIONS;
+    container.windows(len).any(|w| w.starts_with(start) && fnv(w) == hash)
+}
+
+/// Whether `container` draws the sky paraboloid reflection dome.
+pub(crate) fn draws_sky(container: &[u8]) -> bool {
+    let (len, hash, start) = DRAWS_SKY;
+    container.windows(len).any(|w| w.starts_with(start) && fnv(w) == hash)
+}
+
 fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
@@ -66,6 +84,73 @@ fn fnv(bytes: &[u8]) -> u64 {
 /// Where it writes the indirect diffuse light (R9G9B9E5 as 32-bit
 /// integers): the table's user-data slot and the dword in it.
 pub(crate) const LIGHT: (u8, u32) = (1, 176);
+
+/// Where the history program writes reflections (R9G9B9E5 as 32-bit integers).
+pub(crate) const REFLECTIONS: (u8, u32) = (1, 40);
+
+/// Maximum reflection luminance relative to the surrounding ambient light
+/// (`VICTORY_AMBIENT_REFLECT=<part>`, 0.5 by default; 0 leaves reflections untouched).
+/// Without ray-traced occlusion, indoor glossy surfaces otherwise reflect the full sky dome.
+static KEEP: Mutex<Option<f32>> = Mutex::new(None);
+static LEAST: Mutex<f32> = Mutex::new(0.0);
+
+fn keep() -> f32 {
+    if let Some(live) = *KEEP.lock().unwrap_or_else(|e| e.into_inner()) {
+        return live;
+    }
+    static SET: OnceLock<f32> = OnceLock::new();
+    *SET.get_or_init(|| {
+        std::env::var("VICTORY_AMBIENT_REFLECT")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|k: &f32| k.is_finite() && *k >= 0.0)
+            .unwrap_or(0.5)
+    })
+}
+
+/// Last 16-bit float 2D sky dome texture rendered by [`draws_sky`].
+static SKY_IMAGE: Mutex<Option<std::sync::Arc<crate::resource::HostTexture>>> = Mutex::new(None);
+
+pub(crate) fn sky_drawn(image: This) {
+    let Some(copy) = crate::resource::host_copy(image) else {
+        return;
+    };
+    // SAFETY: a live resource.
+    let d = unsafe { copy.texture.GetDesc() };
+    if d.Format != DXGI_FORMAT_R16G16B16A16_FLOAT || d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D {
+        return;
+    }
+    let mut held = SKY_IMAGE.lock().unwrap_or_else(|e| e.into_inner());
+    if !held.as_ref().is_some_and(|h| std::sync::Arc::ptr_eq(h, &copy)) {
+        *held = Some(copy);
+    }
+}
+
+static FOLLOW: Mutex<Option<Option<[f32; 3]>>> = Mutex::new(None);
+
+/// Sky-adapted indirect light parameters `[gain, least, power]` (`VICTORY_AMBIENT_SKY`;
+/// on by default, `off` keeps the constant level).
+fn follow() -> Option<[f32; 3]> {
+    if let Some(live) = *FOLLOW.lock().unwrap_or_else(|e| e.into_inner()) {
+        return live;
+    }
+    static SET: OnceLock<Option<[f32; 3]>> = OnceLock::new();
+    *SET.get_or_init(|| {
+        let set = std::env::var("VICTORY_AMBIENT_SKY").unwrap_or_default();
+        if set.trim().eq_ignore_ascii_case("off") {
+            return None;
+        }
+        let mut follow = [0.36, 0.05, 0.4];
+        for (to, v) in follow.iter_mut().zip(set.split(',')) {
+            if let Ok(v) = v.trim().parse::<f32>()
+                && v.is_finite()
+            {
+                *to = v;
+            }
+        }
+        Some(follow)
+    })
+}
 
 /// 0.6 looked balanced where this was made. `VICTORY_AMBIENT=off` leaves
 /// what the title's program wrote; 0 is no indirect diffuse light at all.
@@ -170,10 +255,33 @@ fn live_level() -> Option<f32> {
                     .filter_map(|v| v.parse().ok())
                     .filter(|v: &f32| v.is_finite())
                     .collect();
-                if let [level, r, g, b, ref rest @ ..] = read[..] {
+                if let [gain, least, ref rest @ ..] = read[..]
+                    && matches!(rest.len(), 0 | 1 | 4 | 5)
+                {
+                    let (power, rest) = match rest.len() % 2 {
+                        1 => (rest[0], &rest[1..]),
+                        _ => (0.4, rest),
+                    };
                     if let [s, radius, n, t] = rest[..] {
                         *LIVE_SHADE.lock().unwrap_or_else(|e| e.into_inner()) =
                             Some([s, radius, n, t]);
+                    }
+                    let new = Some(Some([gain, least, power]));
+                    let mut follow = FOLLOW.lock().unwrap_or_else(|e| e.into_inner());
+                    if *follow != new {
+                        tracing::info!(gain, least, power, "ambient light follows the sky, set from the file");
+                        *follow = new;
+                    }
+                } else if let [level, r, g, b, ref rest @ ..] = read[..] {
+                    *FOLLOW.lock().unwrap_or_else(|e| e.into_inner()) = Some(None);
+                    if let [s, radius, n, t, ref last @ ..] = rest[..] {
+                        *LIVE_SHADE.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some([s, radius, n, t]);
+                        if let [k, ref floor @ ..] = last[..] {
+                            *KEEP.lock().unwrap_or_else(|e| e.into_inner()) = Some(k.max(0.0));
+                            *LEAST.lock().unwrap_or_else(|e| e.into_inner()) =
+                                floor.first().map_or(0.0, |f| f.max(0.0));
+                        }
                     }
                     let new = Some((level.max(0.0), [r, g, b]));
                     let mut live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
@@ -190,11 +298,11 @@ fn live_level() -> Option<f32> {
 }
 
 /// The format the shading reads `depth`'s host copy through, if it is a
-/// 32-bit float depth of the light's size.
-fn depth_view(depth: &ID3D12Resource, width: u64, height: u32) -> Option<DXGI_FORMAT> {
+/// 32-bit float depth texture (supports matching or scaled scene resolutions).
+fn depth_view(depth: &ID3D12Resource) -> Option<DXGI_FORMAT> {
     // SAFETY: a live resource.
     let d = unsafe { depth.GetDesc() };
-    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || (d.Width, d.Height) != (width, height) {
+    if d.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || d.Width == 0 || d.Height == 0 {
         return None;
     }
     match d.Format {
@@ -205,26 +313,59 @@ fn depth_view(depth: &ID3D12Resource, width: u64, height: u32) -> Option<DXGI_FO
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=8, b0), DescriptorTable(UAV(u0), SRV(t0))"
+#define RS "RootConstants(num32BitConstants=13, b0), DescriptorTable(UAV(u0), SRV(t0), SRV(t1))"
 cbuffer Floor : register(b0) {
     float level; float3 tint;
     float strength; float radius; float near; float tan_y;
+    float gain; float least;
+    float held; float floor_part; float power;
 };
 RWTexture2D<uint> light : register(u0);
 Texture2D<float> depth : register(t0);
-// The point seen at a texel, in metres from the eye (x right, y up, z away).
-float3 seen(int2 p, float2 size) {
-    float d = depth.Load(int3(clamp(p, int2(0, 0), int2(size) - 1), 0));
+Texture2DArray<float4> sky : register(t1);
+
+float3 from_around() {
+    if (gain <= 0.0) return tint * level;
+    uint sw, sh, slices;
+    sky.GetDimensions(sw, sh, slices);
+    if (sw == 0 || sh == 0) return tint * level;
+    float3 sum = 0.0;
+    const int N = 8;
+    for (int y = 0; y < N; y++) {
+        for (int x = 0; x < N; x++) {
+            float3 there = sky.Load(int4((x * 2 + 1) * sw / (N * 2), (y * 2 + 1) * sh / (N * 2), 0, 0)).rgb;
+            if (all(there >= 0.0) && all(there < 65504.0)) {
+                sum += clamp(there, 0.0, 8.0);
+            }
+        }
+    }
+    float3 mean = sum / (N * N);
+    float m = dot(mean, float3(0.2126, 0.7152, 0.0722));
+    const float3 NIGHT = float3(0.6, 0.75, 1.0);
+    float3 hue = lerp(NIGHT, lerp(float3(1.0, 1.0, 1.0), mean / max(m, 1e-6), 0.5), saturate(m / 0.05));
+    return hue * (gain * pow(max(m, 0.0), power) + least);
+}
+
+// The point seen at a texel, in metres from the eye (x right, y up, z away),
+// mapping light texel `p` onto `depth` even when internal resolutions differ.
+float3 seen(int2 p, float2 size, float2 dsize) {
+    float2 uv = (clamp(float2(p), 0.0, size - 1.0) + 0.5) / size;
+    int2 dp = clamp(int2(uv * dsize), int2(0, 0), int2(dsize) - 1);
+    float d = depth.Load(int3(dp, 0));
     float z = near / max(d, 1e-7);
-    float2 ndc = (float2(p) + 0.5) / size * 2.0 - 1.0;
+    float2 ndc = uv * 2.0 - 1.0;
     return float3(ndc.x * tan_y * size.x / size.y * z, -ndc.y * tan_y * z, z);
 }
 // How much of the light from around reaches the texel: 1 in the open.
 float open_to_light(int2 p, float2 size) {
-    float3 c = seen(p, size);
+    uint dw, dh;
+    depth.GetDimensions(dw, dh);
+    if (dw == 0 || dh == 0) return 1.0;
+    float2 dsize = float2(dw, dh);
+    float3 c = seen(p, size, dsize);
     if (c.z > 400.0) return 1.0;
-    float3 l = seen(p + int2(-1, 0), size), r = seen(p + int2(1, 0), size);
-    float3 u = seen(p + int2(0, -1), size), d = seen(p + int2(0, 1), size);
+    float3 l = seen(p + int2(-1, 0), size, dsize), r = seen(p + int2(1, 0), size, dsize);
+    float3 u = seen(p + int2(0, -1), size, dsize), d = seen(p + int2(0, 1), size, dsize);
     float3 dx = abs(l.z - c.z) < abs(r.z - c.z) ? c - l : r - c;
     float3 dy = abs(u.z - c.z) < abs(d.z - c.z) ? c - u : d - c;
     float3 n = normalize(cross(dy, dx));
@@ -238,7 +379,7 @@ float open_to_light(int2 p, float2 size) {
     for (int i = 0; i < N; i++) {
         float a = i * 2.399963 + noise * 6.2831853;
         float2 o = float2(cos(a), sin(a)) * (sqrt((i + 0.5) / N) * px);
-        float3 v = seen(p + int2(round(o)), size) - c;
+        float3 v = seen(p + int2(round(o)), size, dsize) - c;
         float vv = dot(v, v);
         float over = dot(v, n) - 0.004 * c.z - 0.005;
         sum += max(over, 0.0) / sqrt(vv + 1e-6) * saturate(1.0 - vv / (radius * radius));
@@ -263,16 +404,24 @@ void main(uint3 at : SV_DispatchThreadID) {
     uint w, h;
     light.GetDimensions(w, h);
     if (at.x >= w || at.y >= h) return;
-    // What the resolve left is not kept: without rays its inputs are never
-    // written and it holds whatever their memory did (bright magenta on
-    // translucent surfaces, blocks of colours indoors: run v6, 2026-11-25).
+    float3 amb = from_around();
+    if (held > 0.0) {
+        const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+        float3 seen_there = unpack(light[at.xy]);
+        float most = dot(amb, LUMA) * held;
+        float has = dot(seen_there, LUMA);
+        float3 floor_light = amb * floor_part;
+        if (has > most) light[at.xy] = pack(seen_there * (most / max(has, 1e-6)));
+        else if (has < dot(floor_light, LUMA)) light[at.xy] = pack(floor_light);
+        return;
+    }
     float open = strength > 0.0 ? open_to_light(int2(at.xy), float2(w, h)) : 1.0;
-    light[at.xy] = pack(tint * level * open);
+    light[at.xy] = pack(amb * open);
 }
 "#;
 
-/// Pairs of views (the light, then the depth), used in turn: more than the
-/// passes of every list in flight.
+/// Triplets of views (the light, the depth, and the sky dome), used in turn:
+/// more than the passes of every list in flight.
 const SLOTS: u32 = 1024;
 
 struct Pass {
@@ -332,7 +481,7 @@ fn make(device: &ID3D12Device) -> windows::core::Result<Pass> {
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let views = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: kind,
-            NumDescriptors: SLOTS * 2,
+            NumDescriptors: SLOTS * 3,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             NodeMask: 0,
         })?;
@@ -360,12 +509,26 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
 /// scene's depth from, in the state it read it in) shows creases. Whether
 /// it recorded anything (the list's bindings are then ours).
 pub(crate) fn raise(list: &HostList, light: This, depth: Option<This>) -> bool {
+    record(list, light, depth, 0.0)
+}
+
+/// Holds the reflections in `image` to a part of the ambient light, in
+/// `list`, after the program that wrote them last. Whether it recorded
+/// anything (the list's bindings are then ours).
+pub(crate) fn hold(list: &HostList, image: This) -> bool {
+    let held = keep();
+    if held <= 0.0 || !record(list, image, None, held) {
+        return false;
+    }
+    static HELD: std::sync::Once = std::sync::Once::new();
+    HELD.call_once(|| tracing::info!(held, "reflections held to the ambient light"));
+    true
+}
+
+fn record(list: &HostList, light: This, depth: Option<This>, held: f32) -> bool {
     let (Some(level), Some(host)) = (level(), host()) else {
         return false;
     };
-    // While the ray-tracing structure builder runs whole the resolve's
-    // light is the traced one: left as it is, unless
-    // `VICTORY_AMBIENT_WITH_RAYS=1` (to compare).
     static WITH_RAYS: OnceLock<bool> = OnceLock::new();
     if crate::pipeline::structures_built()
         && !*WITH_RAYS.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_WITH_RAYS").is_some_and(|v| v == "1"))
@@ -410,15 +573,49 @@ pub(crate) fn raise(list: &HostList, light: This, depth: Option<This>) -> bool {
             "ambient light"
         );
     });
-    // The depth the resolve just read: of the light's size and a 32-bit
-    // float depth, or the shading is left out.
+    let sky_image = SKY_IMAGE.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let sky = follow().and_then(|f| {
+        let t = &sky_image.as_ref()?.texture;
+        // SAFETY: a live resource.
+        let sd = unsafe { t.GetDesc() };
+        static SEEN: std::sync::Once = std::sync::Once::new();
+        SEEN.call_once(|| {
+            tracing::info!(
+                format = sd.Format.0,
+                width = sd.Width,
+                height = sd.Height,
+                slices = sd.DepthOrArraySize,
+                "sky dome image linked to ambient light"
+            );
+        });
+        Some((t, f, sd.Format))
+    });
+    static FOLLOWS: std::sync::Once = std::sync::Once::new();
+    if let Some((t, f, _)) = sky {
+        FOLLOWS.call_once(|| tracing::info!(gain = f[0], least = f[1], power = f[2], "ambient light follows the sky"));
+        list.keep(t);
+        if let Some(copy) = &sky_image {
+            let read = (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0
+                | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0) as u32;
+            list.settle_copy(copy, read);
+        }
+    }
     let depth = depth.and_then(crate::resource::host_resource);
-    let seen = depth.and_then(|t| depth_view(t, d.Width, d.Height));
+    let seen = depth.and_then(depth_view);
     static SHADED: std::sync::Once = std::sync::Once::new();
-    if strength > 0.0 {
+    if held <= 0.0 && strength > 0.0 {
         SHADED.call_once(|| match (depth, seen) {
-            (_, Some(format)) => {
-                tracing::info!(format = format.0, "ambient light: shaded from the scene's depth");
+            (Some(t), Some(format)) => {
+                // SAFETY: a live resource.
+                let td = unsafe { t.GetDesc() };
+                tracing::info!(
+                    format = format.0,
+                    depth_width = td.Width,
+                    depth_height = td.Height,
+                    light_width = d.Width,
+                    light_height = d.Height,
+                    "ambient light: shaded from the scene's depth"
+                );
             }
             (Some(t), None) => {
                 // SAFETY: a live resource.
@@ -436,7 +633,7 @@ pub(crate) fn raise(list: &HostList, light: This, depth: Option<This>) -> bool {
         });
     }
     let depth = depth.filter(|_| seen.is_some());
-    let slot = (pass.next.fetch_add(1, Ordering::Relaxed) % SLOTS) * 2;
+    let slot = (pass.next.fetch_add(1, Ordering::Relaxed) % SLOTS) * 3;
     list.keep(light);
     if let Some(depth) = depth {
         list.keep(depth);
@@ -459,7 +656,6 @@ pub(crate) fn raise(list: &HostList, light: This, depth: Option<This>) -> bool {
         };
         host.device
             .CreateUnorderedAccessView(light, None::<&ID3D12Resource>, Some(&view), at);
-        // Without a depth, a null view: the table is read whole.
         let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
             Format: seen.unwrap_or(DXGI_FORMAT_R32_FLOAT),
             ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
@@ -475,13 +671,31 @@ pub(crate) fn raise(list: &HostList, light: This, depth: Option<This>) -> bool {
             ptr: at.ptr + pass.step as usize,
         };
         host.device.CreateShaderResourceView(depth, Some(&read), beside);
+        let around = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: sky.map_or(DXGI_FORMAT_R16G16B16A16_FLOAT, |s| s.2),
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    ..Default::default()
+                },
+            },
+        };
+        let third = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: at.ptr + 2 * pass.step as usize,
+        };
+        host.device.CreateShaderResourceView(sky.map(|s| s.0), Some(&around), third);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
         l.SetPipelineState(&pass.pso);
         let level = live_level().unwrap_or(level);
-        let strength = if depth.is_some() { strength } else { 0.0 };
-        let constants = [level, r, g, b, strength, radius, near, tan_y];
-        l.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+        let strength = if depth.is_some() && held <= 0.0 { strength } else { 0.0 };
+        let [gain, least, power] = sky.map_or([0.0, 0.0, 1.0], |s| s.1);
+        let floor = *LEAST.lock().unwrap_or_else(|e| e.into_inner());
+        let constants = [level, r, g, b, strength, radius, near, tan_y, gain, least, held, floor, power];
+        l.SetComputeRoot32BitConstants(0, 13, constants.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(
             1,
             D3D12_GPU_DESCRIPTOR_HANDLE {
@@ -512,6 +726,8 @@ mod tests {
         assert!(!super::resolves_light(&[0u8; 64]));
         assert!(!super::activates_rays(b"CS_ a container with another program in it"));
         assert!(!super::activates_rays(&[0u8; 64]));
+        assert!(!super::ends_reflections(b"CS_ a container with another program in it"));
+        assert!(!super::draws_sky(b"ps_ a container with another program in it"));
         assert_eq!(super::fnv(b""), 0xcbf2_9ce4_8422_2325);
     }
 

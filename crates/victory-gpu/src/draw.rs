@@ -959,6 +959,9 @@ impl State {
     fn ensure_targets(&self, list: &HostList, pipeline: &HostPipeline) {
         const RENDER_TARGET: u32 = 0x4;
         if self.color0 != 0 {
+            if pipeline.stages.iter().any(|s| s.shader.draws_sky) {
+                crate::ambient::sky_drawn(self.color0 as This);
+            }
             let ps_hash = pipeline
                 .stages
                 .iter()
@@ -1707,17 +1710,27 @@ impl State {
             ranges.insert(index, (shadow, address, address + len));
         }
         let views = ranges.len() as u32;
-        // Per host copy, the span its picked views cover.
-        let mut spans: std::collections::HashMap<usize, (std::sync::Arc<crate::shadow::Shadow>, u64, u64)> =
-            std::collections::HashMap::new();
+        // Per host copy, the sub-ranges its picked views cover (merged within a
+        // write-watch page so multi-megabyte unrequested holes are not copied).
+        let mut spans: std::collections::HashMap<
+            usize,
+            (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>),
+        > = std::collections::HashMap::new();
         for (shadow, from, to) in ranges.values() {
             let key = std::sync::Arc::as_ptr(shadow) as usize;
-            let span = spans.entry(key).or_insert_with(|| (shadow.clone(), *from, *to));
-            span.1 = span.1.min(*from);
-            span.2 = span.2.max(*to);
+            let entry = spans
+                .entry(key)
+                .or_insert_with(|| (shadow.clone(), Vec::new()));
+            entry.1.push((*from as usize, *to as usize));
         }
         drop(kept);
-        let bytes: u64 = spans.values().map(|s| s.2 - s.1).sum();
+        for (_, parts) in spans.values_mut() {
+            crate::host::merge_copy_ranges(parts);
+        }
+        let bytes: u64 = spans
+            .values()
+            .flat_map(|(_, parts)| parts.iter().map(|&(a, b)| (b - a) as u64))
+            .sum();
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
         // one by one cost 14 GB a frame in run 11, before they were
@@ -1728,7 +1741,7 @@ impl State {
         static WHOLE: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> = std::sync::Mutex::new(None);
         let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
         let whole = whole.get_or_insert_with(Default::default);
-        for (shadow, from, to) in spans.values() {
+        for (shadow, parts) in spans.values() {
             if shadow.unwatched() {
                 // By the copy's number: a copy made where one let go was
                 // (`shadow::let_go_idle`) has never been refreshed.
@@ -1748,7 +1761,9 @@ impl State {
                     }
                 }
             }
-            shadow.refresh(list, *from, to - from);
+            for &(from, to) in parts {
+                shadow.refresh(list, from as u64, (to - from) as u64);
+            }
         }
         self.heap_textures(list, heap, host, &[]);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
@@ -1850,21 +1865,28 @@ impl State {
         let began = std::time::Instant::now();
         static PRIORITY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         static BLEND: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let preferred = if bake
-            && *PRIORITY.get_or_init(|| std::env::var_os("VICTORY_BAKE_PRIORITY").is_some_and(|v| v == "1"))
-        {
-            if p.stages.iter().any(|s| s.shader.hash == BAKE_PIXEL_SHADERS[0]) {
-                self.decoration_texture_slots(false)
-            } else if *BLEND.get_or_init(|| std::env::var_os("VICTORY_BLEND_PRIORITY").is_some_and(|v| v == "1"))
-                && p.stages.iter().any(|s| s.shader.hash == BAKE_PIXEL_SHADERS[3])
-            {
-                self.decoration_texture_slots(true)
+        let priority_on = *PRIORITY.get_or_init(|| {
+            std::env::var_os("VICTORY_BAKE_PRIORITY").is_none_or(|v| v != "0")
+        });
+        let blend_on = *BLEND.get_or_init(|| {
+            std::env::var_os("VICTORY_BLEND_PRIORITY").is_none_or(|v| v != "0")
+        });
+        let preferred = if bake && priority_on {
+            if p.stages.iter().any(|s| s.shader.hash == BAKE_PIXEL_SHADERS[3]) {
+                if blend_on {
+                    self.decoration_texture_slots(heap, host, true)
+                } else {
+                    Vec::new()
+                }
             } else {
-                Vec::new()
+                self.decoration_texture_slots(heap, host, false)
             }
         } else {
             Vec::new()
         };
+        if !preferred.is_empty() {
+            self.ensure_bake_slots(list, heap, host, &preferred, frame);
+        }
         PASS_BUDGET.set(Some(budget));
         self.heap_textures(list, heap, host, &preferred);
         PASS_BUDGET.set(None);
@@ -1873,33 +1895,153 @@ impl State {
         }
     }
 
-    /// PS_BakeDecorations_0000 reads s1 table DWORD 24, byte 0x20 of that
-    /// CBV. PS_DecorationBlend_1010 uses DWORD 8 and three base textures
-    /// at CBV+0x20/0x40/0x60. Both index a resource heap with 32-byte entries.
-    /// Its layer loop starts at CBV+0x78, ends before +0x7c, and takes the
-    /// color texture at byte zero of each 304-byte SRV record. Only hint
-    /// the first eight layers. The shader still reads all its real inputs.
-    fn decoration_texture_slots(&self, blend: bool) -> Vec<u32> {
-        let mut slots = Vec::new();
-        let Some(Root::Table(table)) = self.roots_ref(false).get(1) else { return slots };
-        let dword = if blend { 8 } else { 24 };
-        let Some(View::Constant(address, size)) = table.checked_add(dword * 4).and_then(crate::descriptor::view) else { return slots };
-        let mut constants = [0u8; 128];
-        if size < constants.len() as u32 || !crate::host::read_into(address as *const u8, &mut constants) { return slots; }
-        let word = |i: usize| u32::from_le_bytes([constants[i], constants[i + 1], constants[i + 2], constants[i + 3]]);
-        let bases: &[usize] = if blend { &[0x20, 0x40, 0x60] } else { &[0x20] };
-        for &offset in bases {
-            let slot = word(offset);
-            if !slots.contains(&slot) { slots.push(slot); }
+    /// Directly materializes and stages every mapped texture slot referenced by a
+    /// character decoration bake/blend draw, even if `TextureQueue` pushed its
+    /// `due` frame forward (backoff / grace) or previously evicted it.
+    fn ensure_bake_slots(
+        &self,
+        list: &HostList,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        preferred: &[u32],
+        frame: u64,
+    ) {
+        for &index in preferred {
+            if index == 0 || index >= host.count() {
+                continue;
+            }
+            let Some(handle) = heap.handle(index) else {
+                continue;
+            };
+            let Some(raw_view) = crate::descriptor::view(handle) else {
+                continue;
+            };
+            if !crate::descriptor::host::is_texture_view(&raw_view) {
+                continue;
+            }
+            let mut partly = None;
+            if let View::Placed(false, resource, desc) = &raw_view {
+                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                let len = crate::resource::placed_view_bytes(resource, desc[4], address)
+                    .or_else(|| crate::resource::placed_stream_bytes(resource))
+                    .unwrap_or(1);
+                let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
+                if mapped == 0 {
+                    // Defer a submission-time descriptor mirror retry in case the streaming
+                    // worker maps the page before ExecuteCommandLists runs.
+                    let heap_ptr = std::ptr::from_ref(heap) as usize;
+                    list.defer_host(move || {
+                        // SAFETY: `heap` lives in the global descriptor heap table.
+                        let heap = unsafe { &*(heap_ptr as *const crate::descriptor::Heap) };
+                        if let Some(host) = heap.host()
+                            && crate::texture::mapped_bytes(address as *const u8, len as usize) > 0
+                        {
+                            let _ = host.mirror(index, handle, true);
+                        }
+                    });
+                    continue;
+                }
+                if mapped < len {
+                    partly = Some((frame + 1, mapped));
+                }
+            }
+            let Some(view) = host.mirror(index, handle, true) else {
+                continue;
+            };
+            let placed = crate::descriptor::host::placed_texture(&view);
+            let resource = match placed.as_ref().or(Some(&view)) {
+                Some(&View::Shader(resource, _)) => resource as This,
+                _ => continue,
+            };
+            if crate::resource::host_resource(resource).is_some_and(crate::texture::title_written) {
+                readable(list, ResourceType::Srv, &view);
+                let (_, whole) = crate::texture::staged(resource).unwrap_or((0, true));
+                let again = partly.or_else(|| (!whole).then_some((frame + 4, 0)));
+                if let Some((due_frame, mapped)) = again {
+                    let (due_list, _) = host.texture_slots_due(u64::MAX, 4096, &[index]);
+                    if let Some(&(_, write)) = due_list.iter().find(|&&(s, _)| s == index) {
+                        host.texture_slot_done(index, write, Some((due_frame, mapped)));
+                    }
+                }
+            }
         }
-        let Some((base, len)) = crate::descriptor::view(*table).as_ref().and_then(crate::descriptor::host::buffer_range) else { return slots };
-        for layer in (word(0x78)..word(0x7c)).take(8) {
-            let offset = u64::from(layer) * 304;
-            let Some(at) = base.checked_add(offset).filter(|_| offset + 4 <= len) else { break };
-            let mut value = [0; 4];
-            if crate::host::read_into(at as *const u8, &mut value) {
-                let slot = u32::from_le_bytes(value);
-                if !slots.contains(&slot) { slots.push(slot); }
+    }
+
+    /// Extracts all valid texture heap slots referenced by `PS_BakeDecorations_*`
+    /// and `PS_DecorationBlend_*`. Checks the primary CBV (DWORD 24 for bake,
+    /// DWORD 8 for blend, falling back to the alternate offset for other variants),
+    /// base slots (`+0x20`, `+0x40`, `+0x60`), and up to 64 layer records of 304
+    /// bytes (collecting valid texture descriptors in the layer's texture fields).
+    fn decoration_texture_slots(
+        &self,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        blend: bool,
+    ) -> Vec<u32> {
+        let mut slots = Vec::new();
+        let mut push_valid = |slot: u32| {
+            if slot == 0 || slot >= host.count() || slots.contains(&slot) {
+                return;
+            }
+            if heap
+                .handle(slot)
+                .and_then(crate::descriptor::view)
+                .is_some_and(|v| crate::descriptor::host::is_texture_view(&v))
+            {
+                slots.push(slot);
+            }
+        };
+        let Some(Root::Table(table)) = self.roots_ref(false).get(1) else {
+            return slots;
+        };
+        let dwords = if blend { [8u64, 24] } else { [24u64, 8] };
+        let Some((address, size, chosen_dw)) = dwords.into_iter().find_map(|dw| {
+            match table.checked_add(dw * 4).and_then(crate::descriptor::view) {
+                Some(View::Constant(addr, sz)) if sz >= 128 => Some((addr, sz, dw)),
+                _ => None,
+            }
+        }) else {
+            return slots;
+        };
+        let mut constants = [0u8; 128];
+        if size < constants.len() as u32 || !crate::host::read_into(address as *const u8, &mut constants) {
+            return slots;
+        }
+        let word = |i: usize| u32::from_le_bytes([constants[i], constants[i + 1], constants[i + 2], constants[i + 3]]);
+        let bases: &[usize] = if chosen_dw == 8 { &[0x20, 0x40, 0x60] } else { &[0x20, 0x24, 0x40] };
+        for &offset in bases {
+            if offset + 4 <= constants.len() {
+                push_valid(word(offset));
+            }
+        }
+        let Some((base, len)) = crate::descriptor::view(*table)
+            .as_ref()
+            .and_then(crate::descriptor::host::buffer_range)
+        else {
+            return slots;
+        };
+        let start_layer = word(0x78);
+        let end_layer = word(0x7c);
+        if end_layer > start_layer {
+            for layer in (start_layer..end_layer).take(64) {
+                let offset = u64::from(layer) * 304;
+                let Some(at) = base.checked_add(offset).filter(|_| offset + 32 <= len) else {
+                    break;
+                };
+                let mut record_head = [0u8; 32];
+                if crate::host::read_into(at as *const u8, &mut record_head) {
+                    // Each 304-byte decoration layer record starts with its SRV heap indices
+                    // (albedo at +0, plus optional normal/material/mask textures).
+                    for field in [0usize, 4, 8, 12, 16, 20, 24] {
+                        let slot = u32::from_le_bytes([
+                            record_head[field],
+                            record_head[field + 1],
+                            record_head[field + 2],
+                            record_head[field + 3],
+                        ]);
+                        push_valid(slot);
+                    }
+                }
             }
         }
         slots
@@ -1924,8 +2066,9 @@ impl State {
             stencil_ref = ?self.stencil, "fixed function state of the sampled decoration draw");
         if matches!(family, 0 | 3) && let Some(heap) = self.heaps.iter().copied().filter(|h| *h != 0)
                 .map(|h| crate::descriptor::heap(h as This)).find(|h| !h.samplers())
+            && let Some(host) = heap.host()
         {
-            for (order, slot) in self.decoration_texture_slots(family == 3).into_iter().enumerate() {
+            for (order, slot) in self.decoration_texture_slots(heap, host, family == 3).into_iter().enumerate() {
                 let view = heap.handle(slot).and_then(crate::descriptor::view);
                 let desc = match view.as_ref() {
                     Some(v) if crate::descriptor::host::is_texture_view(v) => describe(Some(v)),
@@ -2393,9 +2536,13 @@ impl State {
     }
 
     /// After a dispatch of `p`: the least indirect light, if it is the
-    /// program that resolves it ([`crate::ambient`]).
+    /// program that resolves it, or reflection clamping after history update ([`crate::ambient`]).
     fn ambient(&self, list: &HostList, p: &HostPipeline) -> bool {
-        let Some(stage) = p.stages.first().filter(|s| s.shader.resolves_light) else {
+        let Some(stage) = p
+            .stages
+            .first()
+            .filter(|s| s.shader.resolves_light || s.shader.ends_reflections)
+        else {
             return false;
         };
         let view = |kind: ResourceType, (slot, offset): (u8, u32)| {
@@ -2409,6 +2556,14 @@ impl State {
             };
             crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
         };
+        if !stage.shader.resolves_light {
+            return match view(ResourceType::Uav, crate::ambient::REFLECTIONS) {
+                Some(crate::descriptor::View::Unordered(r, ..)) if r != 0 => {
+                    crate::ambient::hold(list, r as This)
+                }
+                _ => false,
+            };
+        }
         let Some(crate::descriptor::View::Unordered(light, ..)) =
             view(ResourceType::Uav, crate::ambient::LIGHT)
         else {

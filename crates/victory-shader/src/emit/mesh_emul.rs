@@ -130,7 +130,7 @@ pub fn emulate_mesh(container: &[u8], ps_dxil: Option<&[u8]>) -> Result<Emulated
         None => None,
     };
 
-    let written_verts = ms.max_vertices.min(ms.threads);
+    let written_verts = ms.max_vertices.min(ms.threads).min(256);
     let vertex = build_passthrough_vs(&l.used_outputs, &l.used_prims, ps_inputs.as_deref(), written_verts)?;
 
     Ok(EmulatedMesh { compute, vertex })
@@ -366,15 +366,15 @@ fn build_passthrough_vs(
     let vid = vs.op(b, "loadInput.i32", Attr::ReadNone, vs.t.i32, 4, &load_args);
 
     let (vtx_base, prim_base) = if has_prims {
-        let m7f = vs.m.i32(0x7F);
+        let mff = vs.m.i32(0xFF);
+        let k8 = vs.m.i32(8);
+        let k16 = vs.m.i32(16);
         let k7 = vs.m.i32(7);
-        let k14 = vs.m.i32(14);
-        let k6 = vs.m.i32(6);
-        let v_idx = vs.m.bin(b, Bin::And, vid, m7f);
-        let p_tmp = vs.m.bin(b, Bin::LShr, vid, k7);
-        let p_idx = vs.m.bin(b, Bin::And, p_tmp, m7f);
-        let unit = vs.m.bin(b, Bin::LShr, vid, k14);
-        let group_base = vs.m.bin(b, Bin::Shl, unit, k6);
+        let v_idx = vs.m.bin(b, Bin::And, vid, mff);
+        let p_tmp = vs.m.bin(b, Bin::LShr, vid, k8);
+        let p_idx = vs.m.bin(b, Bin::And, p_tmp, mff);
+        let unit = vs.m.bin(b, Bin::LShr, vid, k16);
+        let group_base = vs.m.bin(b, Bin::Shl, unit, k7);
         let v_stride_c = vs.m.i32(vtx_stride);
         let v_rel = vs.m.bin(b, Bin::Mul, v_idx, v_stride_c);
         let vtx_base = vs.m.bin(b, Bin::Add, group_base, v_rel);

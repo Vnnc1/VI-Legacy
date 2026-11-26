@@ -27,7 +27,7 @@ impl Converter for Pair<'_> {
 
     // Bump when the emulated scratch layout, linkage, or lowering changes.
     fn version(&self) -> u32 {
-        1
+        2
     }
 
     fn convert(&self, _: &[u8]) -> anyhow::Result<Vec<u8>> {

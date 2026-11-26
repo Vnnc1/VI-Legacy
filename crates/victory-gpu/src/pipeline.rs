@@ -64,6 +64,12 @@ pub(crate) struct Shader {
     /// Its result gets the least indirect light ([`crate::ambient`]).
     #[cfg(windows)]
     pub(crate) resolves_light: bool,
+    /// It draws the sky dome used to adapt indirect light ([`crate::ambient::draws_sky`]).
+    #[cfg(windows)]
+    pub(crate) draws_sky: bool,
+    /// It writes the frame's reflections for the last time ([`crate::ambient::ends_reflections`]).
+    #[cfg(windows)]
+    pub(crate) ends_reflections: bool,
     /// It serves the title's rays and is left out while they do not run
     /// ([`crate::ambient::activates_rays`]).
     #[cfg(windows)]
@@ -120,6 +126,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 container: bytes.to_vec(),
                 #[cfg(windows)]
                 resolves_light: crate::ambient::resolves_light(bytes),
+                #[cfg(windows)]
+                draws_sky: crate::ambient::draws_sky(bytes),
+                #[cfg(windows)]
+                ends_reflections: crate::ambient::ends_reflections(bytes),
                 #[cfg(windows)]
                 activates_rays: crate::ambient::activates_rays(bytes),
                 #[cfg(windows)]

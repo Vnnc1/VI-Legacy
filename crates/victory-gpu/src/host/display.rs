@@ -103,6 +103,26 @@ fn use_reinhard() -> bool {
     })
 }
 
+fn sharpen_strength() -> f32 {
+    static STRENGTH: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
+    *STRENGTH.get_or_init(|| match std::env::var("VICTORY_SHARPEN") {
+        Ok(s) => {
+            let trimmed = s.trim();
+            if trimmed.eq_ignore_ascii_case("off") {
+                0.0
+            } else {
+                trimmed
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite())
+                    .unwrap_or(0.6)
+                    .clamp(0.0, 1.0)
+            }
+        }
+        Err(_) => 0.6,
+    })
+}
+
 #[derive(Clone)]
 pub(crate) struct SceneCandidate {
     pub(crate) image: Arc<crate::resource::HostTexture>,
@@ -262,7 +282,7 @@ Texture2D<float4> ui : register(t1);
 Buffer<uint> exposure : register(t2);
 RWTexture2D<float4> screen : register(u0);
 SamplerState linearClamp : register(s0);
-cbuffer Layout : register(b0) { float4 src0, dst0, src1, dst1; uint flags; }
+cbuffer Layout : register(b0) { float4 src0, dst0, src1, dst1; uint flags; float sharpness; }
 float4 plane(Texture2D<float4> image, float2 uv, float4 src, float4 dst) {
     if (any(uv < dst.xy) || any(uv >= dst.zw)) return 0;
     return image.SampleLevel(linearClamp, lerp(src.xy, src.zw, (uv-dst.xy)/(dst.zw-dst.xy)), 0);
@@ -271,24 +291,54 @@ float3 aces_filmic(float3 x) {
     const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
     return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
 }
-[RootSignature("DescriptorTable(SRV(t0,numDescriptors=3),UAV(u0)),RootConstants(num32BitConstants=17,b0),StaticSampler(s0,filter=FILTER_MIN_MAG_MIP_LINEAR,addressU=TEXTURE_ADDRESS_CLAMP,addressV=TEXTURE_ADDRESS_CLAMP,addressW=TEXTURE_ADDRESS_CLAMP)")]
+float3 map_srgb(float3 raw, float scale, uint flags) {
+    if ((flags & 1u) == 0u) return saturate(raw);
+    float3 clean = (all(raw >= 0.0) && all(raw < 65504.0)) ? raw : 0.0;
+    float3 radiance = clean * scale;
+    float3 mapped = ((flags & 2u) != 0u) ? (radiance / (1.0 + radiance)) : aces_filmic(radiance);
+    float3 hi = max(1.055 * pow(mapped, 1.0/2.4) - 0.055, 0.0);
+    return lerp(12.92 * mapped, hi, step(0.0031308, mapped));
+}
+[RootSignature("DescriptorTable(SRV(t0,numDescriptors=3),UAV(u0)),RootConstants(num32BitConstants=18,b0),StaticSampler(s0,filter=FILTER_MIN_MAG_MIP_LINEAR,addressU=TEXTURE_ADDRESS_CLAMP,addressV=TEXTURE_ADDRESS_CLAMP,addressW=TEXTURE_ADDRESS_CLAMP)")]
 [numthreads(8,8,1)]
 void main(uint3 id : SV_DispatchThreadID) {
     uint w,h; screen.GetDimensions(w,h);
     if (id.x>=w || id.y>=h) return;
     float2 uv = (float2(id.xy)+0.5)/float2(w,h);
-    float4 base = plane(scene, uv, src0, dst0);
+    float scale = 1.0;
     if ((flags & 1u) != 0u) {
-        float scale = asfloat(exposure[0]);
+        scale = asfloat(exposure[0]);
         if (!(scale > 0.0 && scale < 65504.0)) scale = 1.0;
-        float3 clean = (all(base.rgb >= 0.0) && all(base.rgb < 65504.0)) ? base.rgb : 0.0;
-        float3 radiance = clean * scale;
-        float3 mapped = ((flags & 2u) != 0u) ? (radiance / (1.0 + radiance)) : aces_filmic(radiance);
-        base.rgb = max(1.055 * pow(mapped, 1.0/2.4) - 0.055, 0);
-        base.rgb = lerp(12.92 * mapped, base.rgb, step(0.0031308, mapped));
+    }
+    float3 baseRgb = 0.0;
+    if (all(uv >= dst0.xy) && all(uv < dst0.zw)) {
+        uint sw, sh; scene.GetDimensions(sw, sh);
+        float2 invSrc = 1.0 / max(float2(sw, sh), 1.0);
+        float2 srcUv = lerp(src0.xy, src0.zw, (uv - dst0.xy) / (dst0.zw - dst0.xy));
+        float3 e = map_srgb(scene.SampleLevel(linearClamp, srcUv, 0).rgb, scale, flags);
+        float2 srcSpanPx = abs(src0.zw - src0.xy) * float2(sw, sh);
+        float2 dstSpanPx = abs(dst0.zw - dst0.xy) * float2(w, h);
+        if (sharpness > 0.001 && any(dstSpanPx > srcSpanPx * 1.05)) {
+            float2 lo = min(src0.xy, src0.zw) + 0.5 * invSrc;
+            float2 hi = max(src0.xy, src0.zw) - 0.5 * invSrc;
+            float3 b = map_srgb(scene.SampleLevel(linearClamp, clamp(srcUv + float2(0.0, -invSrc.y), lo, hi), 0).rgb, scale, flags);
+            float3 hTap = map_srgb(scene.SampleLevel(linearClamp, clamp(srcUv + float2(0.0, invSrc.y), lo, hi), 0).rgb, scale, flags);
+            float3 d = map_srgb(scene.SampleLevel(linearClamp, clamp(srcUv + float2(-invSrc.x, 0.0), lo, hi), 0).rgb, scale, flags);
+            float3 f = map_srgb(scene.SampleLevel(linearClamp, clamp(srcUv + float2(invSrc.x, 0.0), lo, hi), 0).rgb, scale, flags);
+            float3 mnRGB = min(e, min(min(b, hTap), min(d, f)));
+            float3 mxRGB = max(e, max(max(b, hTap), max(d, f)));
+            float mnL = dot(mnRGB, float3(0.2126, 0.7152, 0.0722));
+            float mxL = dot(mxRGB, float3(0.2126, 0.7152, 0.0722));
+            float amp = sqrt(saturate(min(mnL, 1.0 - mxL) / max(mxL, 1e-5)));
+            float peak = -rcp(lerp(8.0, 5.0, saturate(sharpness)));
+            float wTap = amp * peak;
+            baseRgb = saturate((e + (b + d + f + hTap) * wTap) * rcp(1.0 + 4.0 * wTap));
+        } else {
+            baseRgb = e;
+        }
     }
     float4 over = plane(ui, uv, src1, dst1);
-    screen[id.xy] = float4(over.rgb + base.rgb * (1-over.a), 1);
+    screen[id.xy] = float4(over.rgb + baseRgb * (1-over.a), 1);
 }
 "#;
 
@@ -402,6 +452,16 @@ impl Compositor {
     }
 
     fn compose(&self, host: &Host, planes: [&Surface; 2], linear_scene: bool) {
+        self.compose_with_sharpness(host, planes, linear_scene, sharpen_strength());
+    }
+
+    fn compose_with_sharpness(
+        &self,
+        host: &Host,
+        planes: [&Surface; 2],
+        linear_scene: bool,
+        sharpness: f32,
+    ) {
         // SAFETY: execute waits for the previous use of the descriptors and command list.
         unsafe {
             self.list.reset();
@@ -516,6 +576,7 @@ impl Compositor {
             list.SetComputeRootDescriptorTable(0, gpu_at(2));
             list.SetComputeRoot32BitConstants(1, 16, constants.as_ptr().cast(), 0);
             list.SetComputeRoot32BitConstant(1, flags, 16);
+            list.SetComputeRoot32BitConstant(1, sharpness.to_bits(), 17);
             list.Dispatch((self.size.0 as u32).div_ceil(8), self.size.1.div_ceil(8), 1);
             restore.push(transition(&self.exposure, srv, common));
             restore.push(transition(&self.output, uav, common));
@@ -820,5 +881,158 @@ mod auto_exposure_tests {
         let _ = eval_radiance(8.0);
         let day = eval_radiance(8.0);
         assert!(day >= 120 && day < 245, "expected bright scene to roll off without clipping, got {day}");
+
+        // 3) 2x upscale (16x16 -> 32x32, matching 540p -> 1080p): CAS increases midtone edge
+        //    transition slope without ringing past [0, 255].
+        let upscaler = Compositor::new(host, (32, 32)).expect("32x32 compositor");
+        let rb32: ID3D12Resource = {
+            let mut rb: Option<ID3D12Resource> = None;
+            unsafe {
+                host.device
+                    .CreateCommittedResource(
+                        &D3D12_HEAP_PROPERTIES {
+                            Type: D3D12_HEAP_TYPE_READBACK,
+                            CreationNodeMask: 1,
+                            VisibleNodeMask: 1,
+                            ..Default::default()
+                        },
+                        D3D12_HEAP_FLAG_NONE,
+                        &D3D12_RESOURCE_DESC {
+                            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                            Width: 32 * 256,
+                            Height: 1,
+                            DepthOrArraySize: 1,
+                            MipLevels: 1,
+                            Format: DXGI_FORMAT_UNKNOWN,
+                            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                            ..Default::default()
+                        },
+                        D3D12_RESOURCE_STATE_COPY_DEST,
+                        None,
+                        &mut rb,
+                    )
+                    .unwrap();
+            }
+            rb.unwrap()
+        };
+        unsafe {
+            let one = f32_to_f16(1.0);
+            for y in 0..16usize {
+                let row = upload_ptr.add(y * 256).cast::<u16>();
+                for x in 0..16usize {
+                    let r = match x {
+                        0..=6 => 0.08,
+                        7 => 0.11,
+                        8 => 0.15,
+                        _ => 0.18,
+                    };
+                    let half = f32_to_f16(r);
+                    *row.add(x * 4) = half;
+                    *row.add(x * 4 + 1) = half;
+                    *row.add(x * 4 + 2) = half;
+                    *row.add(x * 4 + 3) = one;
+                }
+            }
+            let list = host.new_list().unwrap();
+            let prev = D3D12_RESOURCE_STATES(hdr.state.load(Ordering::Relaxed) as i32);
+            if prev != D3D12_RESOURCE_STATE_COPY_DEST {
+                list.list.ResourceBarrier(&[transition(&hdr.texture, prev, D3D12_RESOURCE_STATE_COPY_DEST)]);
+            }
+            let dst = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&hdr.texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let src = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&upload),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                    PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                        Offset: 0,
+                        Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                            Format: DXGI_FORMAT_R16G16B16A16_FLOAT,
+                            Width: 16,
+                            Height: 16,
+                            Depth: 1,
+                            RowPitch: 256,
+                        },
+                    },
+                },
+            };
+            list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+            list.list.ResourceBarrier(&[transition(
+                &hdr.texture,
+                D3D12_RESOURCE_STATE_COPY_DEST,
+                D3D12_RESOURCE_STATE_COMMON,
+            )]);
+            list.close();
+            host.execute(&[&list]);
+            hdr.state.store(D3D12_RESOURCE_STATE_COMMON.0 as u32, Ordering::Relaxed);
+        }
+        let sample_row = |sharp: f32| -> [u8; 32] {
+            let s0 = Surface { image: hdr.clone(), source: None, placement: [0., 0., 1., 1.] };
+            let s1 = Surface { image: ui.clone(), source: None, placement: [0., 0., 1., 1.] };
+            upscaler.compose_with_sharpness(host, [&s0, &s1], true, sharp);
+            unsafe {
+                let list = host.new_list().unwrap();
+                list.list.ResourceBarrier(&[transition(
+                    &upscaler.output,
+                    D3D12_RESOURCE_STATE_COMMON,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                )]);
+                let src = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&upscaler.output),
+                    Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+                };
+                let dst = D3D12_TEXTURE_COPY_LOCATION {
+                    pResource: std::mem::transmute_copy(&rb32),
+                    Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                    Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                        PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                            Offset: 0,
+                            Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                                Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                                Width: 32,
+                                Height: 32,
+                                Depth: 1,
+                                RowPitch: 256,
+                            },
+                        },
+                    },
+                };
+                list.list.CopyTextureRegion(&dst, 0, 0, 0, &src, None);
+                list.list.ResourceBarrier(&[transition(
+                    &upscaler.output,
+                    D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    D3D12_RESOURCE_STATE_COMMON,
+                )]);
+                list.close();
+                host.execute(&[&list]);
+                let mut ptr = std::ptr::null_mut();
+                rb32.Map(0, None, Some(&mut ptr)).unwrap();
+                let mut out = [0u8; 32];
+                let row = ptr.cast::<u8>().add(16 * 256);
+                for (x, dst_px) in out.iter_mut().enumerate() {
+                    *dst_px = *row.add(x * 4);
+                }
+                rb32.Unmap(0, None);
+                out
+            }
+        };
+        let _ = sample_row(0.0); // settle exposure on the step image
+        let unsharp = sample_row(0.0);
+        let sharp = sample_row(0.6);
+        let unsharp_edge = i32::from(unsharp[17]) - i32::from(unsharp[14]);
+        let sharp_edge = i32::from(sharp[17]) - i32::from(sharp[14]);
+        assert!(
+            sharp_edge > unsharp_edge,
+            "expected CAS upscale to increase edge contrast across transition: unsharp={unsharp_edge} ({:?}) vs sharp={sharp_edge} ({:?})",
+            &unsharp[12..20],
+            &sharp[12..20]
+        );
+        assert_eq!(sharp[2], unsharp[2], "flat region must stay unchanged under CAS");
+        assert_eq!(sharp[29], unsharp[29], "flat region must stay unchanged under CAS");
     }
 }

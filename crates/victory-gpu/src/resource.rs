@@ -2387,6 +2387,51 @@ pub(crate) fn placed_stream_bytes(desc: &[u32; 14]) -> Option<u64> {
     placed_bytes(desc)
 }
 
+/// Memory span actually occupied by a placed texture view starting at `first_mip`
+/// and `address`, preventing packed sub-64 KiB mip-tail allocations (e.g. 8 KiB apart
+/// at `0x...80000` and `0x...82000`) from falsely invalidating neighbors as overlapping
+/// full-chain textures in `Spans`.
+#[cfg(windows)]
+pub(crate) fn placed_view_bytes(desc: &[u32; 14], first_mip: u32, address: u64) -> Option<u64> {
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    if d.dimension == BUFFER {
+        return None;
+    }
+    let full = footprint(&d).map(|f| f.size)?;
+    if first_mip > 0
+        && let Some(texture) = texture_layout(&d)
+        && texture.planes.len() == 1
+    {
+        return Some(texture.planes[0].layout.bytes_from(first_mip).min(full).max(1));
+    }
+    // Standard Xbox 64 KiB tiled resources sit on 64 KiB boundaries. When a placed
+    // view sits on a sub-64 KiB offset (such as an 8 KiB packed mip-tail pool with
+    // layout 0x105), bound its invalidation span by its address alignment unless
+    // mip 0 could fit without crossing into the next packed slot.
+    let align_tz = address.trailing_zeros();
+    if align_tz < 16 {
+        let subpage = 1u64 << align_tz;
+        return Some(full.min(subpage).max(1));
+    }
+    if (d.layout & 0xff) == 5 && d.mip_levels > 1 && full > 0x2000 {
+        if let Some(texture) = texture_layout(&d)
+            && texture.planes.len() == 1
+        {
+            let tail_mip = u32::from(d.mip_levels).saturating_sub(7);
+            if tail_mip > 0 {
+                let tail = texture.planes[0].layout.bytes_from(tail_mip);
+                if tail <= 0x4000 {
+                    // If the next 8 KiB slot is uncommitted or independently mapped, keep
+                    // invalidation conservative on 0x105 small-tile pools.
+                    return Some(tail.max(0x2000).min(full));
+                }
+            }
+        }
+    }
+    Some(full)
+}
+
 /// The resource for a texture placed at `address` with the resource
 /// description `desc` (as words), made on first use.
 #[cfg(windows)]

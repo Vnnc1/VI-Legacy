@@ -120,6 +120,20 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// Total physical RAM installed on the host in bytes, cached once.
+pub(crate) fn total_physical_ram() -> Option<u64> {
+    static TOTAL: OnceLock<Option<u64>> = OnceLock::new();
+    *TOTAL.get_or_init(|| {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: plain data the call fills in.
+        let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: a sized structure.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
+        ok.then_some(m.ullTotalPhys)
+    })
+}
+
 /// Effective idle timeout (in milliseconds) for VRAM-backed host textures,
 /// scaled down under VRAM pressure. Never returns less than 1,000 ms so
 /// handles not yet recorded into a list or slot remain protected.
@@ -191,6 +205,8 @@ fn sweep() {
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
     }
+    // Sub-second guard against staging spikes exhausting 16 GiB RAM during texture bursts.
+    crate::texture::enforce_staging_cap();
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -4758,6 +4774,10 @@ impl HostList {
     /// as [`HostList::transition`] does a title resource's host copy, and
     /// records the barrier: for textures that are not a title resource's
     /// host copy (colour twins) and for the copies between the two.
+    pub(crate) fn settle_copy(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
+        self.settle(copy, wanted);
+    }
+
     fn settle(&self, copy: &std::sync::Arc<crate::resource::HostTexture>, wanted: u32) {
         let wanted = legal_state(&copy.texture, wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
@@ -5635,7 +5655,7 @@ impl Batch {
             Some(&at) => {
                 let r = &mut self.refreshes[at];
                 static SPLIT: OnceLock<bool> = OnceLock::new();
-                if *SPLIT.get_or_init(|| std::env::var_os("VICTORY_COPY_GAPS").is_some_and(|v| v == "1")) {
+                if *SPLIT.get_or_init(|| std::env::var_os("VICTORY_COPY_GAPS").is_none_or(|v| v != "0")) {
                     if let Some(parts) = self.separated.get_mut(&key) {
                         parts.push((address, end));
                     } else if address.saturating_sub(r.2) > crate::watch::PAGE
@@ -5725,12 +5745,15 @@ impl Batch {
         let ahead = self.refreshes.len() > 1;
         if ahead {
             let started = std::time::Instant::now();
-            let ranges: Vec<(usize, usize)> = self
-                .refreshes
-                .iter()
-                .filter(|r| !r.0.unwatched())
-                .map(|r| (r.1, r.2))
-                .collect();
+            let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(self.refreshes.len());
+            for r in self.refreshes.iter().filter(|r| !r.0.unwatched()) {
+                let key = std::sync::Arc::as_ptr(&r.0) as usize;
+                if let Some(parts) = self.separated.get(&key) {
+                    ranges.extend_from_slice(parts);
+                } else {
+                    ranges.push((r.1, r.2));
+                }
+            }
             crate::watch::ask_ahead(&ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
@@ -5765,7 +5788,7 @@ impl Batch {
 
 /// Preserve every requested byte while avoiding extra kernel calls for
 /// gaps of at most the dirty tracking granularity.
-fn merge_copy_ranges(parts: &mut Vec<(usize, usize)>) {
+pub(crate) fn merge_copy_ranges(parts: &mut Vec<(usize, usize)>) {
     parts.sort_unstable();
     let mut used = 0;
     for i in 0..parts.len() {

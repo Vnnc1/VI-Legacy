@@ -1447,7 +1447,7 @@ impl<'a> Lower<'a> {
         if let StageIo::Ms(ms) = &x.native.io {
             s.prims = x.prims.clone();
             s.threads = Some([ms.threads, 1, 1]);
-            s.lds_dwords = ms.lds_bytes.div_ceil(4) + u32::from(emulate_mesh);
+            s.lds_dwords = ms.lds_bytes.div_ceil(4) + if emulate_mesh { 2 } else { 0 };
             s.mesh = Some(super::shader::Mesh {
                 max_vertices: ms.max_vertices,
                 max_primitives: ms.max_primitives,
@@ -2620,9 +2620,14 @@ impl<'a> Lower<'a> {
             return Val::Missing("pull-model barycentrics");
         }
         if self.sm65_no_barycentrics() {
-            // shortcut: the triangle's centre (i = j = 1/3) at every pixel.
-            self.approximate_barycentrics("raw barycentrics as the triangle's centre");
-            return Val::I32(self.s.m.i32((1.0f32 / 3.0).to_bits()));
+            // RDNA2 shaders evaluate smooth inputs via `P0 + i * P10 + j * P20`.
+            // With `P0` lowered to smooth perspective-center `Eval::Mode(2)` on
+            // attributes that also read `P10`/`P20` (`ddx_fine`/`ddy_fine`), setting
+            // the pixel-center barycentric offset `(i, j) = (0, 0)` makes
+            // `P0 + 0 * P10 + 0 * P20` evaluate to exact hardware perspective
+            // interpolation at every pixel instead of flat per-triangle patches.
+            self.approximate_barycentrics("raw barycentrics centered on smooth P0");
+            return Val::I32(self.s.m.i32(0));
         }
         // One element per interpolation mode (the console's own, if its
         // signature declares one): DXIL allows two.
@@ -5035,6 +5040,16 @@ impl<'a> Lower<'a> {
                 let void = self.s.t.void;
                 self.s
                     .op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
+                Ok(())
+            }
+            Fields::Sopp { imm }
+                if self.emulate_mesh && name == "s_sendmsg" && imm & 0xF == GS_ALLOC_REQ =>
+            {
+                if let Some(&(_, m0_val)) = inst.reads.iter().find(|&&(r, _)| r == Reg::S(crate::ir::M0))
+                    && let Ok(m0) = self.i32_of(m0_val)
+                {
+                    self.emulated_alloc_req(m0);
+                }
                 Ok(())
             }
             Fields::Sopp { .. } => Ok(()),
@@ -9468,20 +9483,28 @@ impl<'a> Lower<'a> {
                 };
                 (attribute, eval)
             }
-            // P0, the provoking vertex: a flat (nointerpolation) input.
+            // P0, the provoking vertex: a flat (nointerpolation) input, except on
+            // SM 6.5 without `attributeAtVertex` when the shader also reads `P10`/`P20`
+            // on this row to reconstruct `P0 + i * P10 + j * P20`, where smooth
+            // perspective interpolation (`Mode(2)`) paired with `i = j = 0` preserves
+            // exact per-pixel attribute interpolation.
             Interp::Vertex {
                 attribute,
                 vertex: 2,
-            } => (attribute, Eval::Mode(1)),
+            } => {
+                let smooth_p0 = no_bary && self.has_vertex_deltas(attribute.row);
+                (attribute, Eval::Mode(if smooth_p0 { 2 } else { 1 }))
+            }
             // P10 and P20: what the first and second halves weigh, P1 - P0
             // and P2 - P0, which is what the hardware holds for an
-            // attribute the program also interpolates.
-            Interp::Vertex { attribute, vertex } if self.interpolated(attribute.row) => {
+            // attribute the program also interpolates (or reconstructs from P0 + P10 + P20).
+            Interp::Vertex { attribute, vertex }
+                if self.interpolated(attribute.row) || self.has_provoking_vertex(attribute.row) =>
+            {
                 if no_bary {
                     // shortcut: Polaris / SM 6.5 without `attributeAtVertex`:
                     // screen-space fine derivatives (`ddx_fine` / `ddy_fine`)
-                    // stand in for P10 / P20, which they are not (they are
-                    // per pixel, not per vertex).
+                    // stand in for P10 / P20 when sampled for gradients/offsets.
                     self.approximate_barycentrics("P10/P20 as screen derivatives");
                     deriv = Some(if vertex == 0 { 83 } else { 84 });
                     (attribute, Eval::Mode(2))
@@ -9655,6 +9678,18 @@ impl<'a> Lower<'a> {
                 attribute.row == row
             }
             Interp::Vertex { .. } => false,
+        })
+    }
+
+    fn has_vertex_deltas(&self, row: u8) -> bool {
+        self.x.io.interps.iter().any(|(_, i)| {
+            matches!(*i, Interp::Vertex { attribute, vertex } if attribute.row == row && vertex != 2)
+        })
+    }
+
+    fn has_provoking_vertex(&self, row: u8) -> bool {
+        self.x.io.interps.iter().any(|(_, i)| {
+            matches!(*i, Interp::Vertex { attribute, vertex: 2 } if attribute.row == row)
         })
     }
 

@@ -1146,15 +1146,22 @@ impl HostHeap {
             Some(View::Placed(false, resource, desc))
                 if resource[0] != 1 && !self.tabled_lately(index, crate::frame::current()) =>
             {
-                Some((resource, u64::from(desc[10]) | u64::from(desc[11]) << 32))
+                Some((resource, desc[4], u64::from(desc[10]) | u64::from(desc[11]) << 32))
             }
             _ => None,
         };
         let stale = {
             use std::sync::atomic::Ordering::Relaxed;
             let mut placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
-            let span = placed_view
-                .and_then(|(resource, start)| Some((start, start.saturating_add(placed.bytes(resource)?))));
+            let span = placed_view.and_then(|(resource, first_mip, start)| {
+                let len = if first_mip == 0 && start.is_multiple_of(65536) && (resource[11] & 0xff) != 5 {
+                    placed.bytes(resource)?
+                } else {
+                    crate::resource::placed_view_bytes(resource, first_mip, start)
+                        .or_else(|| placed.bytes(resource))?
+                };
+                Some((start, start.saturating_add(len)))
+            });
             match span {
                 Some((start, end)) => {
                     SPANNED[0].fetch_min(start, Relaxed);
@@ -2645,6 +2652,29 @@ mod tests {
         // A wider texture written at the same address: slot 1 is stale.
         assert_eq!(heap.note_buffer(2, Some(&view(at, 128)), false), [1]);
         assert_eq!(slots(u64::MAX), [2]);
+    }
+
+    /// Packed 8 KiB mip-tail views (`layout 0x105`, e.g. character skin layer pools
+    /// at `+0x0000`, `+0x2000`, `+0x6000`) must not evict adjacent slots as overlapping
+    /// full-chain textures.
+    #[test]
+    fn packed_small_tile_mip_tail_views_do_not_evict_neighbors() {
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return;
+        };
+        let base = 0x7ff2_4780_0000u64;
+        let tail_view = |address: u64, first_mip: u32| {
+            let mut desc = [0u32; 16];
+            (desc[0], desc[1], desc[4], desc[5]) = (98, 4, first_mip, 10 - first_mip);
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(false, [3, 0, 0, 0, 512, 0, 512, 0x0a_0001, 98, 1, 0, 0x105, 0, 0], desc)
+        };
+        assert!(heap.note_buffer(1, Some(&tail_view(base, 3)), false).is_empty());
+        assert!(heap.note_buffer(2, Some(&tail_view(base + 0x2000, 3)), false).is_empty());
+        assert!(heap.note_buffer(3, Some(&tail_view(base + 0x6000, 0)), false).is_empty());
+        let mut due: Vec<u32> = heap.texture_slots_due(u64::MAX, 8, &[]).0.into_iter().map(|d| d.0).collect();
+        due.sort_unstable();
+        assert_eq!(due, [1, 2, 3]);
     }
 
     /// A slot a draw read through a table leaves the queue; the title's

@@ -138,6 +138,10 @@ fn verbatim(root: &[u16], tail: &[u16]) -> Vec<u16> {
 /// The host path, NUL-terminated, for `path` (without its NUL) if it is on
 /// a virtual drive.
 pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
+    translate_path(path, stub_missing_rpf())
+}
+
+fn translate_path(path: &[u16], read_archive: bool) -> Option<Vec<u16>> {
     let (prefix, rest) = match path.strip_prefix(&VERBATIM[..]) {
         Some(rest) => (&VERBATIM[..], rest),
         None => (&[][..], path),
@@ -153,27 +157,25 @@ pub(crate) fn translate(path: &[u16]) -> Option<Vec<u16>> {
     let drives = drives();
     let (_, root) = drives.iter().find(|(l, _)| *l == letter)?;
     let tail = &rest[2..];
-    if prefix.is_empty() && root.len() + tail.len() >= LONG {
-        let mut out = verbatim(root, tail);
-        out.push(0);
-        return Some(out);
-    }
-    let mut out = prefix.to_vec();
-    out.extend_from_slice(root);
-    // `X:` and `X:name` are relative to the root.
-    if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
-        out.push(b'\\'.into());
-    }
-    let verbatim = !prefix.is_empty();
-    out.extend(tail.iter().map(|&c| {
-        if verbatim && c == u16::from(b'/') {
-            b'\\'.into()
-        } else {
-            c
+    let mut out = if prefix.is_empty() && root.len() + tail.len() >= LONG {
+        verbatim(root, tail)
+    } else {
+        let mut out = prefix.to_vec();
+        out.extend_from_slice(root);
+        if !tail.first().is_some_and(|c| SEPARATORS.contains(c)) {
+            out.push(b'\\'.into());
         }
-    }));
+        out.extend(tail.iter().map(|&c| {
+            if !prefix.is_empty() && c == u16::from(b'/') {
+                b'\\'.into()
+            } else {
+                c
+            }
+        }));
+        out
+    };
     out.push(0);
-    if stub_missing_rpf() {
+    if read_archive && letter == u16::from(b'G') {
         maybe_stub_missing_archive(&mut out, prefix, root);
     }
     Some(out)
@@ -188,6 +190,9 @@ fn stub_missing_rpf() -> bool {
 /// package archive on `G:` to `appdata0.rpf` (if present in `root`) so partial
 /// multi-phase downloads can progress past early archive open checks.
 fn maybe_stub_missing_archive(out: &mut Vec<u16>, prefix: &[u16], root: &[u16]) {
+    use windows_sys::Win32::Foundation::{
+        ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GetLastError,
+    };
     use windows_sys::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
     let body = &out[..out.len().saturating_sub(1)];
     let lower_tail: Vec<u8> = body[body.len().saturating_sub(5)..]
@@ -199,7 +204,12 @@ fn maybe_stub_missing_archive(out: &mut Vec<u16>, prefix: &[u16], root: &[u16]) 
         return;
     }
     // SAFETY: `out` is NUL-terminated.
-    if unsafe { GetFileAttributesW(out.as_ptr()) } != INVALID_FILE_ATTRIBUTES {
+    if unsafe { GetFileAttributesW(out.as_ptr()) } != INVALID_FILE_ATTRIBUTES
+        || !matches!(
+            unsafe { GetLastError() },
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND
+        )
+    {
         return;
     }
     let mut fallback = prefix.to_vec();
@@ -237,6 +247,10 @@ impl Wide {
 }
 
 fn wide(path: *const u16) -> Wide {
+    wide_for(path, false)
+}
+
+fn wide_for(path: *const u16, read_archive: bool) -> Wide {
     if path.is_null() {
         return Wide(path, None);
     }
@@ -245,7 +259,7 @@ fn wide(path: *const u16) -> Wide {
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
         std::slice::from_raw_parts(path, len)
     };
-    let host = translate(path_slice);
+    let host = translate_path(path_slice, read_archive && stub_missing_rpf());
     trace(path_slice, host.as_deref());
     Wide(path, host)
 }
@@ -262,6 +276,10 @@ fn trace(path: &[u16], host: Option<&[u16]>) {
 /// A narrow path (ANSI code page, as the host decodes it) on a virtual
 /// drive, as a wide host path.
 fn narrow(path: *const c_char) -> Option<Vec<u16>> {
+    narrow_for(path, false)
+}
+
+fn narrow_for(path: *const c_char, read_archive: bool) -> Option<Vec<u16>> {
     if path.is_null() {
         return None;
     }
@@ -283,7 +301,7 @@ fn narrow(path: *const c_char) -> Option<Vec<u16>> {
         MultiByteToWideChar(CP_ACP, 0, bytes.as_ptr(), len, wide.as_mut_ptr(), n);
         wide
     };
-    let host = translate(&wide);
+    let host = translate_path(&wide, read_archive && stub_missing_rpf());
     trace(&wide, host.as_deref());
     host
 }
@@ -303,6 +321,16 @@ type File = *mut c_void;
 
 // kernel32 and its file API sets.
 
+fn archive_read(access: u32, disposition: u32, flags: u32) -> bool {
+    use windows_sys::Win32::Foundation::GENERIC_READ;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_DELETE_ON_CLOSE, FILE_GENERIC_READ, OPEN_EXISTING,
+    };
+    disposition == OPEN_EXISTING
+        && flags & FILE_FLAG_DELETE_ON_CLOSE == 0
+        && access & !(GENERIC_READ | FILE_GENERIC_READ) == 0
+}
+
 pub extern "system" fn CreateFileW(
     path: *const u16,
     access: u32,
@@ -312,7 +340,7 @@ pub extern "system" fn CreateFileW(
     flags: u32,
     template: Handle,
 ) -> Handle {
-    let p = wide(path);
+    let p = wide_for(path, archive_read(access, disposition, flags));
     host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
         p.ptr(),
         access,
@@ -333,7 +361,7 @@ pub extern "system" fn CreateFileA(
     flags: u32,
     template: Handle,
 ) -> Handle {
-    match narrow(path) {
+    match narrow_for(path, archive_read(access, disposition, flags)) {
         Some(p) => {
             host!("kernel32.dll", "CreateFileW": extern "system" fn(*const u16, u32, u32, *const c_void, u32, u32, Handle) -> Handle)(
                 p.as_ptr(),
@@ -367,7 +395,12 @@ pub extern "system" fn CreateFile2(
     disposition: u32,
     params: *const c_void,
 ) -> Handle {
-    let p = wide(path);
+    // Extended parameters can request deletion on close. Let the OS handle
+    // those opens against their actual path.
+    let p = wide_for(
+        path,
+        params.is_null() && archive_read(access, disposition, 0),
+    );
     host!("kernel32.dll", "CreateFile2": extern "system" fn(*const u16, u32, u32, u32, *const c_void) -> Handle)(
         p.ptr(),
         access,
@@ -407,7 +440,7 @@ pub extern "system" fn SetFileAttributesW(path: *const u16, attributes: u32) -> 
 }
 
 pub extern "system" fn GetFileAttributesA(path: *const c_char) -> u32 {
-    match narrow(path) {
+    match narrow_for(path, true) {
         Some(p) => {
             host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(
                 p.as_ptr(),
@@ -434,7 +467,7 @@ pub extern "system" fn GetFileAttributesExW(
     level: i32,
     info: *mut c_void,
 ) -> i32 {
-    let p = wide(path);
+    let p = wide_for(path, true);
     host!("kernel32.dll", "GetFileAttributesExW": extern "system" fn(*const u16, i32, *mut c_void) -> i32)(
         p.ptr(),
         level,
@@ -443,7 +476,7 @@ pub extern "system" fn GetFileAttributesExW(
 }
 
 pub extern "system" fn GetFileAttributesW(path: *const u16) -> u32 {
-    let p = wide(path);
+    let p = wide_for(path, true);
     host!("kernel32.dll", "GetFileAttributesW": extern "system" fn(*const u16) -> u32)(p.ptr())
 }
 
@@ -489,7 +522,7 @@ pub extern "system" fn GetDiskFreeSpaceW(
 }
 
 pub extern "system" fn FindFirstFileW(path: *const u16, data: *mut c_void) -> Handle {
-    let p = wide(path);
+    let p = wide_for(path, true);
     host!("kernel32.dll", "FindFirstFileW": extern "system" fn(*const u16, *mut c_void) -> Handle)(
         p.ptr(),
         data,
@@ -504,7 +537,7 @@ pub extern "system" fn FindFirstFileExW(
     filter: *mut c_void,
     flags: u32,
 ) -> Handle {
-    let p = wide(path);
+    let p = wide_for(path, true);
     host!("kernel32.dll", "FindFirstFileExW": extern "system" fn(*const u16, i32, *mut c_void, i32, *mut c_void, u32) -> Handle)(
         p.ptr(),
         level,
@@ -541,13 +574,31 @@ pub extern "system" fn SetCurrentDirectoryA(path: *const c_char) -> i32 {
 
 // The C runtime (ucrtbase, which the title's CRT imports bind to).
 
+/// Standard input modes only. In particular, '+' enables writes and the
+/// Microsoft 'D' extension requests delete-on-close.
+fn input_mode(mode: *const u16) -> bool {
+    if mode.is_null() || !stub_missing_rpf() {
+        return false;
+    }
+    // SAFETY: the caller supplies a NUL-terminated CRT mode. Short circuit
+    // at the first NUL instead of reading beyond it.
+    unsafe {
+        *mode == u16::from(b'r')
+            && match *mode.add(1) {
+                0 => true,
+                c if c == u16::from(b'b') || c == u16::from(b't') => *mode.add(2) == 0,
+                _ => false,
+            }
+    }
+}
+
 pub extern "C" fn _wfopen(path: *const u16, mode: *const u16) -> File {
-    let p = wide(path);
+    let p = wide_for(path, input_mode(mode));
     host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(p.ptr(), mode)
 }
 
 pub extern "C" fn _wfopen_s(out: *mut File, path: *const u16, mode: *const u16) -> i32 {
-    let p = wide(path);
+    let p = wide_for(path, input_mode(mode));
     host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
         out,
         p.ptr(),
@@ -556,7 +607,7 @@ pub extern "C" fn _wfopen_s(out: *mut File, path: *const u16, mode: *const u16) 
 }
 
 pub extern "C" fn _wfsopen(path: *const u16, mode: *const u16, share: i32) -> File {
-    let p = wide(path);
+    let p = wide_for(path, input_mode(mode));
     host!("ucrtbase.dll", "_wfsopen": extern "C" fn(*const u16, *const u16, i32) -> File)(
         p.ptr(),
         mode,
@@ -654,10 +705,11 @@ pub extern "C" fn fread(buffer: *mut u8, size: usize, count: usize, stream: File
 }
 
 pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
-    match narrow(path) {
+    let wide_mode = widen(mode);
+    match narrow_for(path, input_mode(wide_mode.as_ptr())) {
         Some(p) => host!("ucrtbase.dll", "_wfopen": extern "C" fn(*const u16, *const u16) -> File)(
             p.as_ptr(),
-            widen(mode).as_ptr(),
+            wide_mode.as_ptr(),
         ),
         None => {
             host!("ucrtbase.dll", "fopen": extern "C" fn(*const c_char, *const c_char) -> File)(
@@ -668,12 +720,13 @@ pub extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> File {
 }
 
 pub extern "C" fn fopen_s(out: *mut File, path: *const c_char, mode: *const c_char) -> i32 {
-    match narrow(path) {
+    let wide_mode = widen(mode);
+    match narrow_for(path, input_mode(wide_mode.as_ptr())) {
         Some(p) => {
             host!("ucrtbase.dll", "_wfopen_s": extern "C" fn(*mut File, *const u16, *const u16) -> i32)(
                 out,
                 p.as_ptr(),
-                widen(mode).as_ptr(),
+                wide_mode.as_ptr(),
             )
         }
         None => {
@@ -687,7 +740,7 @@ pub extern "C" fn fopen_s(out: *mut File, path: *const c_char, mode: *const c_ch
 /// `_open(path, flags[, mode])` is variadic; on x64 the optional integer
 /// travels in the same register either way, so it is passed on as is.
 pub extern "C" fn _open(path: *const c_char, flags: i32, mode: i32) -> i32 {
-    match narrow(path) {
+    match narrow_for(path, crt_read_flags(flags)) {
         Some(p) => host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
             p.as_ptr(),
             flags,
@@ -701,7 +754,7 @@ pub extern "C" fn _open(path: *const c_char, flags: i32, mode: i32) -> i32 {
 
 /// See [`_open`]; used by libHttpClient.
 pub extern "C" fn _wopen(path: *const u16, flags: i32, mode: i32) -> i32 {
-    let p = wide(path);
+    let p = wide_for(path, crt_read_flags(flags));
     host!("ucrtbase.dll", "_wopen": extern "C" fn(*const u16, i32, i32) -> i32)(
         p.ptr(),
         flags,
@@ -710,12 +763,12 @@ pub extern "C" fn _wopen(path: *const u16, flags: i32, mode: i32) -> i32 {
 }
 
 pub extern "C" fn _wstat64(path: *const u16, stat: *mut c_void) -> i32 {
-    let p = wide(path);
+    let p = wide_for(path, true);
     host!("ucrtbase.dll", "_wstat64": extern "C" fn(*const u16, *mut c_void) -> i32)(p.ptr(), stat)
 }
 
 pub extern "C" fn _stat64i32(path: *const c_char, stat: *mut c_void) -> i32 {
-    match narrow(path) {
+    match narrow_for(path, true) {
         Some(p) => {
             host!("ucrtbase.dll", "_wstat64i32": extern "C" fn(*const u16, *mut c_void) -> i32)(
                 p.as_ptr(),
@@ -755,9 +808,20 @@ pub extern "C" fn _wutime64(path: *const u16, times: *mut c_void) -> i32 {
 const FIOPEN: &str = "?_Fiopen@std@@YAPEAU_iobuf@@PEBDHH@Z";
 const FIOPEN_WIDE: &str = "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z";
 
+fn crt_read_flags(flags: i32) -> bool {
+    // UCRT _O_RDONLY (0) plus encoding, sequential/random and no-inherit.
+    let read_options = 0x7c000 | 0x20 | 0x10 | 0x80;
+    flags & !read_options == 0
+}
+
+fn stream_input(mode: i32) -> bool {
+    // MSVC ios_base::in, optionally with ate and/or binary.
+    mode & !(0x04 | 0x20) == 0x01
+}
+
 /// `_Fiopen(const wchar_t* path, ios_base::openmode, int protection)`.
 extern "C" fn fiopen_wide(path: *const u16, mode: i32, protection: i32) -> File {
-    let p = wide(path);
+    let p = wide_for(path, stream_input(mode));
     host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File)(
         p.ptr(),
         mode,
@@ -767,7 +831,7 @@ extern "C" fn fiopen_wide(path: *const u16, mode: i32, protection: i32) -> File 
 
 /// `_Fiopen(const char* path, ios_base::openmode, int protection)`.
 extern "C" fn fiopen(path: *const c_char, mode: i32, protection: i32) -> File {
-    match narrow(path) {
+    match narrow_for(path, stream_input(mode)) {
         Some(p) => {
             host!("msvcp140.dll", "?_Fiopen@std@@YAPEAU_iobuf@@PEB_WHH@Z": extern "C" fn(*const u16, i32, i32) -> File)(
                 p.as_ptr(),
@@ -903,6 +967,18 @@ mod tests {
         );
         assert_ne!(mount(dir.path()), Some('G'), "free letters skip fixed ones");
 
+        std::fs::write(package.path().join("appdata0.rpf"), b"placeholder").unwrap();
+        std::fs::write(package.path().join("existing.ttpf"), b"real").unwrap();
+        let lookup = |s: &str, read| {
+            let path = w(s);
+            text(&translate_path(&path[..path.len() - 1], read).unwrap())
+        };
+        assert!(lookup(r"G:\missing.rpf", true).ends_with("appdata0.rpf"));
+        assert!(lookup(r"G:\existing.ttpf", true).ends_with("existing.ttpf"));
+        assert!(lookup(r"G:\missing.rpf", false).ends_with("missing.rpf"));
+        std::fs::write(dir.path().join("appdata0.rpf"), b"other drive").unwrap();
+        assert!(lookup(&format!("{letter}:\\missing.rpf"), true).ends_with("missing.rpf"));
+
         // Long ones take the `\\?\` form, cleaned up as the host would.
         let long = "d".repeat(250);
         assert_eq!(
@@ -913,6 +989,26 @@ mod tests {
             verbatim(&w(r"\\server\share\")[..15], &w("/x/../../y")[..10]),
             w(r"\\?\UNC\server\share\y")[..22].to_vec()
         );
+    }
+
+    #[test]
+    fn archive_stubs_only_serve_read_only_opens() {
+        use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE};
+        use windows_sys::Win32::Storage::FileSystem::{
+            CREATE_ALWAYS, FILE_FLAG_DELETE_ON_CLOSE, OPEN_EXISTING,
+        };
+        assert!(archive_read(GENERIC_READ, OPEN_EXISTING, 0));
+        assert!(!archive_read(GENERIC_WRITE, OPEN_EXISTING, 0));
+        assert!(!archive_read(GENERIC_READ, CREATE_ALWAYS, 0));
+        assert!(!archive_read(
+            GENERIC_READ,
+            OPEN_EXISTING,
+            FILE_FLAG_DELETE_ON_CLOSE
+        ));
+        assert!(crt_read_flags(0x8000));
+        assert!(!crt_read_flags(0x8040)); // delete on close
+        assert!(stream_input(0x21));
+        assert!(!stream_input(0x23));
     }
 
     #[test]

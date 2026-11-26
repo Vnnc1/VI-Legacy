@@ -115,36 +115,55 @@ type Factory = *const Object;
 
 /// Opens `path` for reading; the file object owns the handle.
 extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out: Out) -> HRESULT {
-    const GENERIC_READ: u32 = 0x8000_0000;
-    const FILE_SHARE_READ: u32 = 1;
-    const OPEN_EXISTING: u32 = 3;
+    use windows_sys::Win32::Foundation::{ERROR_SHARING_VIOLATION, GENERIC_READ};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
     if path.is_null() {
         return E_INVALIDARG;
     }
     // Goes through `files`, so paths on our virtual drives work too.
-    let handle = super::files::CreateFileW(
-        path,
-        GENERIC_READ,
-        FILE_SHARE_READ,
-        std::ptr::null(),
-        OPEN_EXISTING,
-        0,
-        std::ptr::null_mut(),
-    );
+    let open = |share| {
+        super::files::CreateFileW(
+            path,
+            GENERIC_READ,
+            share,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            0,
+            std::ptr::null_mut(),
+        )
+    };
+    let mut handle = open(FILE_SHARE_READ);
+    if handle as isize == -1
+        && std::io::Error::last_os_error().raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+    {
+        // A completed package file may still have a writer open on another
+        // hard link. Our handle only reads; keep the original sharing mode
+        // for the normal case.
+        handle = open(FILE_SHARE_READ | FILE_SHARE_WRITE);
+    }
+    let error = (handle as isize == -1).then(std::io::Error::last_os_error);
     // SAFETY: the title passes a NUL-terminated path.
     let name = unsafe {
         let len = (0..).take_while(|&i| *path.add(i) != 0).count();
         String::from_utf16_lossy(std::slice::from_raw_parts(path, len))
     };
-    if handle as isize == -1 {
-        let error = std::io::Error::last_os_error();
+    if let Some(error) = error {
         tracing::warn!(path = name, %error, "dstorage: opening a file failed");
         return from_win32(&error);
     }
     tracing::info!(path = name, iid = iid_text(iid), "dstorage: file opened");
     // SAFETY: a handle we just opened and nobody else owns.
     let file = unsafe { std::fs::File::from_raw_handle(handle) };
-    let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File { file });
+    let file = Instance::create(
+        Object::new("dstorage file", &FILE_VTABLE),
+        File {
+            file,
+            #[cfg(feature = "diagnostics")]
+            name,
+        },
+    );
     put(out, file)
 }
 
@@ -263,6 +282,8 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 
 struct File {
     file: std::fs::File,
+    #[cfg(feature = "diagnostics")]
+    name: String,
 }
 
 static FILE_VTABLE: Methods<8> = Methods([
@@ -960,9 +981,8 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         return Ok(());
     }
     // SAFETY: a file object we created; the title keeps it open.
-    let file = &unsafe { &*request.source.cast::<Instance<File>>() }
-        .state
-        .file;
+    let source = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
+    let file = &source.file;
     let started = std::time::Instant::now();
     let mut done = 0;
     let result = loop {
@@ -976,6 +996,13 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         }
     };
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    #[cfg(feature = "diagnostics")]
+    if let Err(error) = result {
+        tracing::debug!(path = %source.name, offset = request.offset, requested = out.len(),
+            read = done, hresult = format_args!("{error:#x}"), "dstorage: incomplete package read");
+    } else {
+        tracing::trace!(path = %source.name, offset = request.offset, bytes = done, "dstorage: package read");
+    }
     result
 }
 
@@ -1202,6 +1229,22 @@ mod tests {
         std::fs::write(&path, bytes).unwrap();
         let file = open(&path);
         (dir, file)
+    }
+
+    #[test]
+    fn opens_a_completed_file_while_its_writer_shares_reads() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("package.bin");
+        let _writer = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(&path)
+            .unwrap();
+        let file = open(&path);
+        release::<File>(file.cast());
     }
 
     fn pattern(n: usize) -> Vec<u8> {

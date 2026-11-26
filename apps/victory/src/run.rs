@@ -6,6 +6,8 @@ use crate::{Console, Unimplemented};
 
 #[cfg(windows)]
 mod render_scale;
+#[cfg(windows)]
+mod wait_hints;
 
 #[cfg(windows)]
 pub fn run(
@@ -35,6 +37,11 @@ pub fn run(
     let main_cache = match render_scale::configure(&mut prepared, console)? {
         Some(height) => images.join(format!("scene-{height}")),
         None => images.clone(),
+    };
+    let main_cache = if wait_hints::configure(&mut prepared)? {
+        main_cache.join("portable-wait-v1")
+    } else {
+        main_cache
     };
     let image = victory_loader::load(&prepared, &main_cache)?;
     // The program is mapped from the copy `load` wrote: the file's bytes

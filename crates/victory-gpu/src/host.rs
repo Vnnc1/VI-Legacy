@@ -1760,6 +1760,7 @@ struct Deferred {
     constant_descriptors: bool,
     constant_submission: u64,
     spatial_scene: Option<display::SceneCandidate>,
+    opaque: [Option<display::OpaqueSurfaces>; 2],
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -4249,6 +4250,15 @@ impl Host {
         // camera cut uses another shader variant) in submission order while holding its lock.
         // Waiting for the CPU readback worker would miss the following present.
         if display::spatial_enabled() {
+            if display::opaque_enabled() {
+                let frame = crate::queue::presented() + 1;
+                let mut recent = display::OPAQUE.lock().unwrap_or_else(|e| e.into_inner());
+                for (i, last) in recent.iter_mut().enumerate() {
+                    if let Some(group) = runs.iter().rev().find_map(|l| l.deferred().opaque[i].clone()) {
+                        *last = Some((frame, group));
+                    }
+                }
+            }
             let chosen = runs
                 .iter()
                 .rev()
@@ -4262,8 +4272,7 @@ impl Host {
             if let Some(candidate) = chosen {
                 display::publish_scene(display::SceneFrame {
                     frame: crate::queue::presented() + 1,
-                    image: candidate.image,
-                    source: candidate.source,
+                    candidate,
                 });
             }
         }
@@ -5275,9 +5284,54 @@ impl HostList {
         self.deferred().captures.push(Box::new(move || save(&buffer)));
     }
 
+    pub(crate) fn opaque_surfaces(
+        &self, hdr: Option<crate::object::This>, color: crate::object::This, depth: crate::object::This,
+        normal: crate::object::This, srgb: bool,
+    ) {
+        let i = usize::from(hdr.is_none());
+        // Avoid repeated descriptor queries across draws with identical MRT bindings.
+        let key = (hdr.map_or(0, |v| v as usize), color as usize, depth as usize, normal as usize, srgb);
+        if self.deferred().opaque[i].as_ref().is_some_and(|group| group.key == key) {
+            return;
+        }
+        let (Some(color), Some(depth)) =
+            (crate::resource::host_copy(color), crate::resource::host_copy(depth))
+        else { return };
+        // SAFETY: the strong references own both textures.
+        let [c, d] = unsafe { [&color, &depth].map(|t| t.texture.GetDesc()) };
+        if !matches!(c.Format.0, 27 | 28) || d.Format.0 != 19 || c.Width != d.Width || c.Height != d.Height
+            || [c, d].iter().any(|v| v.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                || v.SampleDesc.Count != 1 || v.DepthOrArraySize != 1
+                || v.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)) {
+            return;
+        }
+        let hdr = match hdr {
+            Some(h) => {
+                let Some(image) = crate::resource::host_copy(h) else { return };
+                // SAFETY: image owns the HDR allocation.
+                let desc = unsafe { image.texture.GetDesc() };
+                if !matches!(desc.Format.0, 9 | 10) || desc.Width != c.Width || desc.Height != c.Height {
+                    return;
+                }
+                Some(image)
+            }
+            None => None,
+        };
+        let normal = (display::material_light() != 0 && !normal.is_null() && normal as usize != key.1)
+            .then(|| crate::resource::host_copy(normal)).flatten().filter(|n| {
+                // SAFETY: n owns the native resource.
+                let v = unsafe { n.texture.GetDesc() };
+                matches!(v.Format.0, 27 | 28) && v.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                    && v.Width == c.Width && v.Height == c.Height && v.SampleDesc.Count == 1
+                    && v.DepthOrArraySize == 1 && !v.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+            });
+        self.deferred().opaque[i] = Some(display::OpaqueSurfaces { key, color, depth, hdr, normal, srgb });
+    }
+
     pub(crate) fn spatial_scene(
         &self,
         target: crate::object::This,
+        depth: crate::object::This,
         viewport: Option<&D3D12_VIEWPORT>,
         explicit: bool,
         shader_hash: Option<&str>,
@@ -5329,7 +5383,9 @@ impl HostList {
             }
             let mut deferred = self.deferred();
             if explicit || deferred.spatial_scene.as_ref().is_none_or(|prev| !prev.explicit) {
-                deferred.spatial_scene = Some(display::SceneCandidate { image, source, explicit });
+                let shader = shader_hash.and_then(|s| s.as_bytes().try_into().ok());
+                let depth = if display::opaque_enabled() { crate::resource::host_copy(depth) } else { None };
+                deferred.spatial_scene = Some(display::SceneCandidate { image, source, explicit, shader, depth });
             }
         }
     }

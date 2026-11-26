@@ -1171,13 +1171,28 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
 /// answer is none without a look at the pages between (two queries for the
 /// slots whose texture is away, which are asked again and again).
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
-    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
     if len == 0 {
         return 0;
     }
     let start = at as usize;
     let end = start.saturating_add(len);
     if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
+        return 0;
+    }
+    mapped_blocks(start, end)
+}
+
+/// A bake reads these selected textures once. Its resident mips can lie
+/// between two unmapped ends, unlike the common prefix of a streaming slot.
+pub(crate) fn material_mapped_bytes(at: u64, len: usize) -> u64 {
+    let start = at as usize;
+    mapped_blocks(start, start.saturating_add(len))
+}
+
+fn mapped_blocks(start: usize, end: usize) -> u64 {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    let len = end - start;
+    if len == 0 {
         return 0;
     }
     if !by_query() {
@@ -1316,6 +1331,21 @@ fn staging(resource: This, texture: &ID3D12Resource) -> Option<Arc<Staging>> {
 #[cfg(test)]
 mod title_memory_tests {
     use super::with_title;
+
+    #[test]
+    fn material_probe_finds_a_resident_middle_block() {
+        use windows_sys::Win32::System::Memory::*;
+        const BLOCK: usize = 64 << 10;
+        // SAFETY: only the middle block of this private reservation is committed.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 3 * BLOCK, MEM_RESERVE, PAGE_NOACCESS).cast::<u8>();
+            assert!(!base.is_null());
+            assert_eq!(VirtualAlloc(base.add(BLOCK).cast(), BLOCK, MEM_COMMIT, PAGE_READWRITE), base.add(BLOCK).cast());
+            let counted = super::material_mapped_bytes(base as u64, 3 * BLOCK);
+            VirtualFree(base.cast(), 0, MEM_RELEASE);
+            assert_eq!(counted, BLOCK as u64);
+        }
+    }
 
     /// Title memory whose tail is reserved and not committed reads through
     /// the copy as its bytes and then zeros, without a fault; so does

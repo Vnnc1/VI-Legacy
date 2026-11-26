@@ -334,7 +334,7 @@ pub(crate) fn save_read_back(
 }
 
 /// Reads only bytes backed by the copy (the last row may have no padding).
-fn mapped(buffer: &ID3D12Resource, len: usize, read: impl FnOnce(&[u8])) {
+pub(crate) fn mapped(buffer: &ID3D12Resource, len: usize, read: impl FnOnce(&[u8])) {
     let mut data = std::ptr::null_mut();
     // SAFETY: a completed copy into a readback buffer, mapped for reading.
     unsafe {
@@ -644,6 +644,35 @@ pub(crate) fn display_plane(
     dump_one(host, texture, state, frame, 950 + plane, resource, &d);
 }
 
+/// Save the native base, UI, selected HDR input and composed image from one
+/// presentation. Offsets are relative to the first HDR present, independent
+/// of loading time. These synchronizing readbacks are for image diagnosis.
+pub(crate) fn scene_planes(
+    host: &crate::host::Host,
+    frame: u64,
+    planes: [&crate::host::display::Surface; 3],
+    output: &ID3D12Resource,
+) {
+    static OFFSETS: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
+    static FIRST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let offsets = OFFSETS.get_or_init(|| std::env::var("VICTORY_CAPTURE_SCENE_INPUTS")
+        .unwrap_or_default().split(',').filter_map(|s| s.trim().parse().ok()).collect());
+    if offsets.is_empty() || folder().is_none()
+        || !frame.checked_sub(*FIRST.get_or_init(|| frame)).is_some_and(|offset| offsets.contains(&offset))
+    {
+        return;
+    }
+    for (i, (tex, state)) in planes.into_iter()
+        .map(|s| (&s.image.texture, s.image.state.load(std::sync::atomic::Ordering::Relaxed)))
+        .chain(std::iter::once((output, D3D12_RESOURCE_STATE_COMMON.0 as u32))).enumerate()
+    {
+        // SAFETY: each native resource is owned by the compositor or a live surface.
+        let d = unsafe { tex.GetDesc() };
+        // No title resource id is needed: 960..963 identify the four planes.
+        dump_one(host, tex, state, frame, 960 + i, std::ptr::null(), &d);
+    }
+}
+
 fn dump_one(
     host: &crate::host::Host,
     texture: &ID3D12Resource,
@@ -693,7 +722,8 @@ fn dump_one(
             return;
         }
         let pitch = f.RowPitch as usize;
-        let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
+        // GetCopyableFootprints can omit padding after the final row.
+        let rows = std::slice::from_raw_parts(data.cast::<u8>(), buffer.GetDesc().Width as usize);
         // A 24-bit depth plane comes back as 32-bit words: which depth values
         // (low 24 bits) and which top bytes it holds, the most common first.
         if matches!(d.Format.0, 44..=47) {

@@ -169,6 +169,19 @@ pub(crate) fn release_dynamic(heap: usize, first: u32, n: u32) {
     }
 }
 
+/// A streaming retry may outlive its heap or the original contents of its slot.
+#[cfg(windows)]
+pub(crate) fn retry_texture(heap: usize, index: u32, handle: u64, expected: &View) {
+    let heaps = SHADER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    if heaps.iter().any(|&(start, end, h)| h == heap && (start..end).contains(&handle))
+        && view(handle).as_ref() == Some(expected)
+        // SAFETY: Heap::drop unregisters the object under this same lock.
+        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
+    {
+        host.mirror(index, handle, true);
+    }
+}
+
 #[cfg(windows)]
 impl Drop for Heap {
     fn drop(&mut self) {

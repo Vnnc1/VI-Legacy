@@ -1,5 +1,8 @@
 //! Composites the SDR scene and premultiplied UI planes submitted to PresentX.
 
+#[cfg(feature = "diagnostics")]
+mod replay;
+
 use super::*;
 use std::sync::Arc;
 use windows::core::{Result, s};
@@ -127,26 +130,71 @@ fn sharpen_strength() -> f32 {
 pub(crate) struct SceneCandidate {
     pub(crate) image: Arc<crate::resource::HostTexture>,
     pub(crate) source: Option<[i32; 4]>,
+    pub(crate) depth: Option<Arc<crate::resource::HostTexture>>,
     pub(crate) explicit: bool,
+    pub(crate) shader: Option<[u8; 16]>,
 }
 
 #[derive(Clone)]
 pub(super) struct SceneFrame {
     pub(super) frame: u64,
-    pub(super) image: Arc<crate::resource::HostTexture>,
-    pub(super) source: Option<[i32; 4]>,
+    pub(super) candidate: SceneCandidate,
 }
+
+#[derive(Clone)]
+pub(super) struct OpaqueSurfaces {
+    pub(super) key: (usize, usize, usize, usize, bool),
+    pub(super) normal: Option<Arc<crate::resource::HostTexture>>,
+    pub(super) srgb: bool,
+    pub(super) hdr: Option<Arc<crate::resource::HostTexture>>,
+    pub(super) color: Arc<crate::resource::HostTexture>,
+    pub(super) depth: Arc<crate::resource::HostTexture>,
+}
+
+pub(crate) fn material_light() -> u32 {
+    static MODE: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_MATERIAL_LIGHT").as_deref() {
+        Ok("selective") => 8 | 16,
+        Ok("filtered") => 8 | 32,
+        Ok("coverage") => 8 | 32 | 64,
+        Ok("normal") => 8,
+        _ => 0,
+    })
+}
+
+pub(crate) fn opaque_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OPAQUE_LIGHT").is_some_and(|v| v == "1"))
+}
+
+pub(super) static OPAQUE: std::sync::Mutex<[Option<(u64, OpaqueSurfaces)>; 2]> = std::sync::Mutex::new([None, None]);
 
 static SCENE: std::sync::Mutex<Option<SceneFrame>> = std::sync::Mutex::new(None);
 
 pub(super) fn publish_scene(scene: SceneFrame) {
     let mut latest = SCENE.lock().unwrap_or_else(|e| e.into_inner());
-    if latest.as_ref().is_none_or(|prev| prev.frame <= scene.frame) {
+    if latest.as_ref().is_none_or(|prev| {
+        prefer_scene(prev.frame, prev.candidate.explicit, scene.frame, scene.candidate.explicit)
+    }) {
         *latest = Some(scene);
     }
 }
 
-fn take_scene(frame: u64) -> Option<Surface> {
+// Command lists and submissions for one present can arrive separately.
+fn prefer_scene(previous: u64, known: bool, frame: u64, explicit: bool) -> bool {
+    frame > previous || (frame == previous && (!known || explicit))
+}
+
+#[test]
+fn scene_priority_survives_separate_submissions() {
+    assert!(!prefer_scene(8, true, 8, false));
+    assert!(prefer_scene(8, false, 8, true));
+    assert!(prefer_scene(8, true, 8, true));
+    assert!(prefer_scene(8, true, 9, false));
+    assert!(!prefer_scene(8, false, 7, true));
+}
+
+fn take_scene(frame: u64) -> Option<(Surface, u64, Option<Arc<crate::resource::HostTexture>>)> {
     let mut current = SCENE.lock().unwrap_or_else(|e| e.into_inner());
     #[cfg(feature = "diagnostics")]
     if crate::capture::target_frame(frame) {
@@ -164,11 +212,16 @@ fn take_scene(frame: u64) -> Option<Surface> {
         *current = None;
         return None;
     }
-    Some(Surface {
-        image: scene.image.clone(),
-        source: scene.source,
+    static TRACE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *TRACE.get_or_init(|| std::env::var_os("VICTORY_SCENE_TRACE").is_some_and(|v| v == "1")) {
+        let shader = scene.candidate.shader.as_ref().and_then(|s| std::str::from_utf8(s).ok());
+        tracing::info!(frame, age, shader, explicit = scene.candidate.explicit, "HDR source used at presentation");
+    }
+    Some((Surface {
+        image: scene.candidate.image.clone(),
+        source: scene.candidate.source,
         placement: [0., 0., 1., 1.],
-    })
+    }, scene.frame, scene.candidate.depth.clone()))
 }
 
 #[cfg(test)]
@@ -276,71 +329,7 @@ void main(uint3 tid : SV_GroupThreadID, uint idx : SV_GroupIndex) {
 }
 "#;
 
-const SHADER: &str = r#"
-Texture2D<float4> scene : register(t0);
-Texture2D<float4> ui : register(t1);
-Buffer<uint> exposure : register(t2);
-RWTexture2D<float4> screen : register(u0);
-SamplerState linearClamp : register(s0);
-cbuffer Layout : register(b0) { float4 src0, dst0, src1, dst1; uint flags; float sharpness; }
-float4 plane(Texture2D<float4> image, float2 uv, float4 src, float4 dst) {
-    if (any(uv < dst.xy) || any(uv >= dst.zw)) return 0;
-    return image.SampleLevel(linearClamp, lerp(src.xy, src.zw, (uv-dst.xy)/(dst.zw-dst.xy)), 0);
-}
-float3 aces_filmic(float3 x) {
-    const float a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
-    return saturate((x * (a * x + b)) / (x * (c * x + d) + e));
-}
-float3 map_srgb(float3 raw, float scale, uint flags) {
-    if ((flags & 1u) == 0u) return saturate(raw);
-    float3 clean = (all(raw >= 0.0) && all(raw < 65504.0)) ? raw : 0.0;
-    float3 radiance = clean * scale;
-    float3 mapped = ((flags & 2u) != 0u) ? (radiance / (1.0 + radiance)) : aces_filmic(radiance);
-    float3 hi = max(1.055 * pow(mapped, 1.0/2.4) - 0.055, 0.0);
-    return lerp(12.92 * mapped, hi, step(0.0031308, mapped));
-}
-[RootSignature("DescriptorTable(SRV(t0,numDescriptors=3),UAV(u0)),RootConstants(num32BitConstants=18,b0),StaticSampler(s0,filter=FILTER_MIN_MAG_MIP_LINEAR,addressU=TEXTURE_ADDRESS_CLAMP,addressV=TEXTURE_ADDRESS_CLAMP,addressW=TEXTURE_ADDRESS_CLAMP)")]
-[numthreads(8,8,1)]
-void main(uint3 id : SV_DispatchThreadID) {
-    uint w,h; screen.GetDimensions(w,h);
-    if (id.x>=w || id.y>=h) return;
-    float2 uv = (float2(id.xy)+0.5)/float2(w,h);
-    float scale = 1.0;
-    if ((flags & 1u) != 0u) {
-        scale = asfloat(exposure[0]);
-        if (!(scale > 0.0 && scale < 65504.0)) scale = 1.0;
-    }
-    float3 baseRgb = 0.0;
-    if (all(uv >= dst0.xy) && all(uv < dst0.zw)) {
-        uint sw, sh; scene.GetDimensions(sw, sh);
-        float2 invSrc = 1.0 / max(float2(sw, sh), 1.0);
-        float2 srcUv = lerp(src0.xy, src0.zw, (uv - dst0.xy) / (dst0.zw - dst0.xy));
-        float3 e = map_srgb(scene.SampleLevel(linearClamp, srcUv, 0).rgb, scale, flags);
-        float2 srcSpanPx = abs(src0.zw - src0.xy) * float2(sw, sh);
-        float2 dstSpanPx = abs(dst0.zw - dst0.xy) * float2(w, h);
-        if (sharpness > 0.001 && any(dstSpanPx > srcSpanPx * 1.05)) {
-            float2 lo = min(src0.xy, src0.zw) + 0.5 * invSrc;
-            float2 hi = max(src0.xy, src0.zw) - 0.5 * invSrc;
-            float3 b = map_srgb(scene.SampleLevel(linearClamp, clamp(srcUv + float2(0.0, -invSrc.y), lo, hi), 0).rgb, scale, flags);
-            float3 hTap = map_srgb(scene.SampleLevel(linearClamp, clamp(srcUv + float2(0.0, invSrc.y), lo, hi), 0).rgb, scale, flags);
-            float3 d = map_srgb(scene.SampleLevel(linearClamp, clamp(srcUv + float2(-invSrc.x, 0.0), lo, hi), 0).rgb, scale, flags);
-            float3 f = map_srgb(scene.SampleLevel(linearClamp, clamp(srcUv + float2(invSrc.x, 0.0), lo, hi), 0).rgb, scale, flags);
-            float3 mnRGB = min(e, min(min(b, hTap), min(d, f)));
-            float3 mxRGB = max(e, max(max(b, hTap), max(d, f)));
-            float mnL = dot(mnRGB, float3(0.2126, 0.7152, 0.0722));
-            float mxL = dot(mxRGB, float3(0.2126, 0.7152, 0.0722));
-            float amp = sqrt(saturate(min(mnL, 1.0 - mxL) / max(mxL, 1e-5)));
-            float peak = -rcp(lerp(8.0, 5.0, saturate(sharpness)));
-            float wTap = amp * peak;
-            baseRgb = saturate((e + (b + d + f + hTap) * wTap) * rcp(1.0 + 4.0 * wTap));
-        } else {
-            baseRgb = e;
-        }
-    }
-    float4 over = plane(ui, uv, src1, dst1);
-    screen[id.xy] = float4(over.rgb + baseRgb * (1-over.a), 1);
-}
-"#;
+const SHADER: &str = include_str!("display/compositor.hlsl");
 
 pub(super) struct Compositor {
     meter_root: ID3D12RootSignature,
@@ -383,7 +372,7 @@ impl Compositor {
                 })?;
             let views = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 6,
+                NumDescriptors: 9,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 NodeMask: 0,
             })?;
@@ -451,16 +440,14 @@ impl Compositor {
         }
     }
 
-    fn compose(&self, host: &Host, planes: [&Surface; 2], linear_scene: bool) {
-        self.compose_with_sharpness(host, planes, linear_scene, sharpen_strength());
-    }
-
     fn compose_with_sharpness(
         &self,
         host: &Host,
         planes: [&Surface; 2],
         linear_scene: bool,
         sharpness: f32,
+        opaque: Option<&OpaqueSurfaces>,
+        material_mode: u32,
     ) {
         // SAFETY: execute waits for the previous use of the descriptors and command list.
         unsafe {
@@ -526,7 +513,31 @@ impl Compositor {
             };
             host.device.CreateUnorderedAccessView(&self.exposure, None, Some(&exp_uav), cpu_at(1));
             host.device.CreateShaderResourceView(&self.exposure, Some(&exp_srv), cpu_at(4));
-            host.device.CreateUnorderedAccessView(&self.output, None, None, cpu_at(5));
+            for (index, image, format) in [
+                (5, opaque.map(|o| &o.color), if material_mode != 0 && opaque.is_some_and(|o| o.srgb) {
+                    DXGI_FORMAT_R8G8B8A8_UNORM_SRGB
+                } else { DXGI_FORMAT_R8G8B8A8_UNORM }),
+                (6, opaque.map(|o| &o.depth), DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS),
+                (7, opaque.and_then(|o| o.normal.as_ref()), DXGI_FORMAT_R8G8B8A8_UNORM),
+            ] {
+                let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                    Format: format, ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+                    Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                    Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                        Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() },
+                    },
+                };
+                host.device.CreateShaderResourceView(image.map(|t| &t.texture), Some(&view), cpu_at(index));
+                if let Some(image) = image {
+                    let before = D3D12_RESOURCE_STATES(image.state.load(Ordering::Relaxed) as i32);
+                    let read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+                    if !before.contains(read) {
+                        list.ResourceBarrier(&[transition(&image.texture, before, read)]);
+                        restore.push(transition(&image.texture, read, before));
+                    }
+                }
+            }
+            host.device.CreateUnorderedAccessView(&self.output, None, None, cpu_at(8));
 
             let common = D3D12_RESOURCE_STATE_COMMON;
             let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -569,7 +580,8 @@ impl Compositor {
                 list.ResourceBarrier(&[transition(&self.exposure, common, srv)]);
             }
 
-            let flags = u32::from(linear_scene) | (u32::from(use_reinhard()) << 1);
+            let flags = u32::from(linear_scene) | (u32::from(use_reinhard()) << 1) | (u32::from(opaque.is_some()) << 2)
+                | if opaque.is_some_and(|o| o.normal.is_some()) { material_mode } else { 0 };
             list.ResourceBarrier(&[transition(&self.output, common, uav)]);
             list.SetComputeRootSignature(&self.root);
             list.SetPipelineState(&self.pipeline);
@@ -622,6 +634,26 @@ impl Host {
         }
         let compositor = state.as_ref().unwrap();
         let spatial = spatial_enabled().then(|| take_scene(frame)).flatten();
+        let opaque = if opaque_enabled() {
+            let mut recent = OPAQUE.lock().unwrap_or_else(|e| e.into_inner());
+            for entry in recent.iter_mut() {
+                if entry.as_ref().is_some_and(|(n, _)| n.saturating_add(hold_frames()) < frame) {
+                    *entry = None;
+                }
+            }
+            spatial.as_ref().and_then(|(scene, drawn, depth)| {
+                recent.iter().flatten().find_map(|(n, group)| {
+                    let same_camera = match &group.hdr {
+                        Some(hdr) => Arc::ptr_eq(hdr, &scene.image),
+                        None => depth.as_ref().is_some_and(|d| Arc::ptr_eq(d, &group.depth)),
+                    };
+                    (*n == *drawn && same_camera).then(|| group.clone())
+                })
+            })
+        } else {
+            None
+        };
+        let spatial = spatial.map(|(surface, _, _)| surface);
         if let Some(scene) = &spatial {
             static FIRST: std::sync::Once = std::sync::Once::new();
             FIRST.call_once(|| {
@@ -634,7 +666,17 @@ impl Host {
                     "presenting the rendered HDR scene with spatial scaling");
             });
         }
-        compositor.compose(self, [spatial.as_ref().unwrap_or(base), overlay], spatial.is_some());
+        if let Some(group) = &opaque {
+            static FIRST_OPAQUE: std::sync::Once = std::sync::Once::new();
+            FIRST_OPAQUE.call_once(|| tracing::info!(frame, material_masks_ready = group.hdr.is_some(), normal = group.normal.is_some(), srgb = group.srgb, mode = material_light(), "presenting opaque materials from the G-buffer"));
+        }
+        compositor.compose_with_sharpness(self, [spatial.as_ref().unwrap_or(base), overlay],
+            spatial.is_some(), sharpen_strength(), opaque.as_ref(), material_light());
+        #[cfg(feature = "diagnostics")]
+        if let Some(scene) = &spatial {
+            crate::capture::scene_planes(self, frame, [base, overlay, scene], &compositor.output);
+            if let Some(group) = &opaque { replay::capture(self, frame, scene, overlay, group, compositor); }
+        }
         Ok(self.present(
             &compositor.output,
             D3D12_RESOURCE_STATE_COMMON.0 as u32,
@@ -687,6 +729,11 @@ mod auto_exposure_tests {
                             DepthOrArraySize: 1,
                             MipLevels: 1,
                             Format: format,
+                            Flags: match format {
+                                DXGI_FORMAT_R32G8X24_TYPELESS => D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+                                DXGI_FORMAT_R8G8B8A8_UNORM => D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                                _ => D3D12_RESOURCE_FLAG_NONE,
+                            },
                             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                             ..Default::default()
                         },
@@ -774,7 +821,7 @@ mod auto_exposure_tests {
             ui.state.store(D3D12_RESOURCE_STATE_COMMON.0 as u32, Ordering::Relaxed);
         }
 
-        let eval_radiance = |radiance: f32| -> u8 {
+        let eval_radiance = |radiance: f32, opaque: Option<&OpaqueSurfaces>, mode: u32| -> [u8; 3] {
             let half = f32_to_f16(radiance);
             let one = f32_to_f16(1.0);
             unsafe {
@@ -825,7 +872,7 @@ mod auto_exposure_tests {
             }
             let s0 = Surface { image: hdr.clone(), source: None, placement: [0., 0., 1., 1.] };
             let s1 = Surface { image: ui.clone(), source: None, placement: [0., 0., 1., 1.] };
-            compositor.compose(host, [&s0, &s1], true);
+            compositor.compose_with_sharpness(host, [&s0, &s1], true, sharpen_strength(), opaque, mode);
 
             unsafe {
                 let list = host.new_list().unwrap();
@@ -865,7 +912,7 @@ mod auto_exposure_tests {
                 host.execute(&[&list]);
                 let mut ptr = std::ptr::null_mut();
                 readback.Map(0, None, Some(&mut ptr)).unwrap();
-                let val = *ptr.cast::<u8>();
+                let val = *ptr.cast::<u8>().add(8 * 256 + 8 * 4).cast::<[u8; 3]>();
                 readback.Unmap(0, None);
                 val
             }
@@ -873,14 +920,65 @@ mod auto_exposure_tests {
 
         // 1) Night radiance (-5.5 EV ~ 0.005): without auto-exposure this was 14/255 (~black);
         //    with GPU auto-exposure + ACES it lifts into clear midtones (> 85/255).
-        let night = eval_radiance(0.005);
+        let night = eval_radiance(0.005, None, 0)[0];
         assert!(night >= 85 && night <= 160, "expected dark night scene to lift into midtones, got {night}");
 
         // 2) Sudden cut to bright daylight (8.0 radiance): scene-cut snap + ACES roll-off keeps
         //    detail below hard clip (< 245/255) after adaptation settles.
-        let _ = eval_radiance(8.0);
-        let day = eval_radiance(8.0);
+        let _ = eval_radiance(8.0, None, 0);
+        let day = eval_radiance(8.0, None, 0)[0];
         assert!(day >= 120 && day < 245, "expected bright scene to roll off without clipping, got {day}");
+
+        let surfaces = OpaqueSurfaces {
+            key: (0, 0, 0, 0, false), normal: Some(make_tex(DXGI_FORMAT_R8G8B8A8_UNORM)), srgb: false, hdr: Some(hdr.clone()),
+            color: make_tex(DXGI_FORMAT_R8G8B8A8_UNORM),
+            depth: make_tex(DXGI_FORMAT_R32G8X24_TYPELESS),
+        };
+        let clear_surfaces = |z: f32, packed_normal: [f32; 4]| {
+            let list = host.new_list().unwrap();
+            // SAFETY: both test textures allow the corresponding view and outlive the list.
+            unsafe {
+                for (surface, writable) in [
+                    (&surfaces.color, D3D12_RESOURCE_STATE_RENDER_TARGET),
+                    (surfaces.normal.as_ref().unwrap(), D3D12_RESOURCE_STATE_RENDER_TARGET),
+                    (&surfaces.depth, D3D12_RESOURCE_STATE_DEPTH_WRITE),
+                ] {
+                    let old = surface.state.swap(writable.0 as u32, Ordering::Relaxed);
+                    if old != writable.0 as u32 {
+                        list.list.ResourceBarrier(&[transition(&surface.texture, D3D12_RESOURCE_STATES(old as i32), writable)]);
+                    }
+                }
+                let dsv = host.dsv(&surfaces.depth.texture, Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
+                    Format: DXGI_FORMAT_D32_FLOAT_S8X24_UINT, ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+                    ..Default::default()
+                }));
+                list.list.ClearRenderTargetView(host.rtv(Some(&surfaces.color.texture), None), &[0.5, 0., 0., 1.], None);
+                list.list.ClearRenderTargetView(host.rtv(Some(&surfaces.normal.as_ref().unwrap().texture), None), &packed_normal, None);
+                list.list.ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH, z, 0, None);
+            }
+            list.close();
+            host.execute(&[&list]);
+        };
+        // GBA encodes octahedral X=Y=2048 for +Z, and X=Y=4095 for -Z.
+        let up = [0., 0., 8./255., 128./255.];
+        clear_surfaces(0.0, up);
+        let sky = eval_radiance(0.0, Some(&surfaces), 0);
+        assert_eq!(sky, [0; 3], "cleared depth must preserve the black background");
+        clear_surfaces(0.5, up);
+        let lit = eval_radiance(0.0, Some(&surfaces), 0);
+        assert!(lit[0] > lit[1].saturating_add(50) && lit[1] == lit[2], "opaque material lost its color {lit:?}");
+        let upper = eval_radiance(0.0, Some(&surfaces), 8);
+        assert_eq!(upper, eval_radiance(0.0, Some(&surfaces), 8 | 32));
+        clear_surfaces(0.00012, up);
+        assert_eq!([0; 3], eval_radiance(0.0, Some(&surfaces), 8 | 32));
+        assert_eq!(upper, eval_radiance(0.0, Some(&surfaces), 8 | 32 | 64));
+        clear_surfaces(0.0, up);
+        assert_eq!([0; 3], eval_radiance(0.0, Some(&surfaces), 8 | 32 | 64));
+        clear_surfaces(0.5, [0.,1.,1.,1.]);
+        let lower = eval_radiance(0.0, Some(&surfaces), 8);
+        assert!(upper[0] > lower[0].saturating_add(45), "packed normals did not light the material {upper:?} {lower:?}");
+        let bright = eval_radiance(8.0, Some(&surfaces), 8 | 16);
+        assert!(bright[0] >= 100 && bright[0] == bright[1] && bright[1] == bright[2], "selective light overwrote native HDR {bright:?}");
 
         // 3) 2x upscale (16x16 -> 32x32, matching 540p -> 1080p): CAS increases midtone edge
         //    transition slope without ringing past [0, 255].
@@ -973,7 +1071,7 @@ mod auto_exposure_tests {
         let sample_row = |sharp: f32| -> [u8; 32] {
             let s0 = Surface { image: hdr.clone(), source: None, placement: [0., 0., 1., 1.] };
             let s1 = Surface { image: ui.clone(), source: None, placement: [0., 0., 1., 1.] };
-            upscaler.compose_with_sharpness(host, [&s0, &s1], true, sharp);
+            upscaler.compose_with_sharpness(host, [&s0, &s1], true, sharp, None, 0);
             unsafe {
                 let list = host.new_list().unwrap();
                 list.list.ResourceBarrier(&[transition(

@@ -1358,6 +1358,12 @@ fn drop_levels(desc: &ResourceDesc) -> u32 {
         return 0;
     }
     let mut n = if always > 0 && width.min(height) >= 512 { always } else { 0 };
+    static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let cap = *CAP.get_or_init(|| std::env::var("VICTORY_BC_MAX_SIDE").ok()
+        .and_then(|v| v.trim().parse::<u64>().ok()).filter(|&v| (128..=8192).contains(&v)).unwrap_or(0));
+    if matches!(desc.format, 70..=84 | 94..=99) && cap != 0 {
+        n = n.max(mips_above_cap(width.max(height), cap));
+    }
     if SHORT.get() {
         let side = short_side();
         while width.max(height) >> n > side {
@@ -1365,6 +1371,24 @@ fn drop_levels(desc: &ResourceDesc) -> u32 {
         }
     }
     levels_to_drop(n, width, height, u32::from(desc.mip_levels))
+}
+
+#[cfg(any(windows, test))]
+fn mips_above_cap(mut side: u64, cap: u64) -> u32 {
+    let mut levels = 0;
+    while side > cap {
+        side >>= 1;
+        levels += 1;
+    }
+    levels
+}
+
+#[test]
+fn compressed_texture_cap_preserves_small_materials() {
+    assert_eq!(mips_above_cap(256, 512), 0);
+    assert_eq!(mips_above_cap(512, 512), 0);
+    assert_eq!(mips_above_cap(1024, 512), 1);
+    assert_eq!(mips_above_cap(4096, 512), 3);
 }
 
 fn levels_to_drop(wanted: u32, width: u64, height: u64, mips: u32) -> u32 {

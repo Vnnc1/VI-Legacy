@@ -24,6 +24,36 @@ use crate::host::HostList;
 use crate::object::This;
 use crate::pipeline::host::HostPipeline;
 
+// Indices read by the corresponding pixel shader from table 0 + 0xac0,
+// relative to the byte offset in graphics root 4, dword 1.
+fn material_fields(shader: &str) -> Option<(&'static [usize], bool)> {
+    let (words, ped): (&[usize], bool) = match shader {
+        "09eb0a73df63b87d" | "b0e293b1b8fa5a77" => (&[0, 1, 3, 4, 5], false),
+        "53b1f64ee07ecce4" | "78024f1b6bbce527" => (&[0, 1, 2, 3, 4], false),
+        "b8df138593588098" => (&[0, 1, 3, 4, 5, 6], false),
+        "94d281151ca58b4f" | "818a9a0ec6a53abb" => (&[2], true),
+        "398971d1222d8f95" => (&[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11], true),
+        "6695d7f5e3f6d351" => (&[0, 1, 2, 3, 4, 5, 6, 7, 8], true),
+        "7fe75645c406cac6" | "9106dcae9c22bb51" | "a402e650d0acbc92" => (&[0, 1, 2, 3, 4, 5, 6], true),
+        _ => return None,
+    };
+    Some((words, ped))
+}
+
+/// Verified fields in the same material record for terrain, foliage and opaque props.
+fn world_fields(shader: &str) -> Option<&'static [usize]> {
+    match shader {
+        "d9fcb8a4425fc59b" | "43fc2af1f70920f1" |
+        "64ea0f3428db6a24" | "6539386abadf88c7" => Some(&[0, 1, 2]),
+        "271a87c54ac648a5" => Some(&[0, 1, 3, 4]),
+        "6590393ed93ff071" | "43e24028d4a1faef" |
+        "47ec43235084505f" | "b8e4a3f98d0d271e" => Some(&[0, 1, 3, 4, 5]),
+        "794198ca2f7c9b67" => Some(&[0, 1, 3, 4, 5, 6]),
+        "4a45195a99ac14f7" => Some(&[0, 1, 2, 3, 4]),
+        _ => None,
+    }
+}
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -198,6 +228,8 @@ pub(crate) struct State {
     targets: Vec<usize>,
     /// Resource actually bound at color slot zero, including a null slot.
     color0: usize,
+    color1: usize,
+    color0_srgb: bool,
     depth: usize,
     /// The host state the bound depth view needs ([`depth_state`]).
     depth_state: u32,
@@ -576,6 +608,8 @@ impl State {
         self.targets_set = true;
         self.targets.clear();
         self.color0 = 0;
+        self.color1 = 0;
+        self.color0_srgb = false;
         let mut rtvs = Vec::new();
         let mut max_rtv = (0u32, 0u32);
         for (slot, &h) in handles.iter().enumerate() {
@@ -604,7 +638,12 @@ impl State {
                 max_rtv = (max_rtv.0.max(w), max_rtv.1.max(h));
             }
             self.targets.push(record.resource as usize);
-            if slot == 0 { self.color0 = record.resource as usize; }
+            if slot == 0 {
+                self.color0 = record.resource as usize;
+                self.color0_srgb = desc.as_ref().is_some_and(|v| v.Format.0 == 29);
+            } else if slot == 1 {
+                self.color1 = record.resource as usize;
+            }
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
             rtvs.push(host.rtv(Some(texture), desc.as_ref()));
@@ -967,13 +1006,21 @@ impl State {
                 .iter()
                 .find(|s| s.shader.stage == "pixel")
                 .map(|s| s.shader.hash.as_str());
+            // This group of mesh pixel programs writes the opaque base color to MRT0.
+            // Later the forward HDR producer binds the same depth for this view.
+            if crate::host::display::opaque_enabled() && self.depth != 0 && self.targets.len() >= 3
+                && ps_hash.is_some_and(|ps| material_fields(ps).is_some()
+                    || (crate::host::display::material_light() != 0 && world_fields(ps).is_some()))
+            {
+                list.opaque_surfaces(None, self.color0 as This, self.depth as This, self.color1 as This, self.color0_srgb);
+            }
             if pipeline.spatial_scene {
-                list.spatial_scene(self.color0 as This, self.viewports.first(), true, ps_hash);
+                list.spatial_scene(self.color0 as This, self.depth as This, self.viewports.first(), true, ps_hash);
             } else if crate::host::display::spatial_auto()
                 && self.targets.len() == 1
                 && !pipeline.compute
             {
-                list.spatial_scene(self.color0 as This, self.viewports.first(), false, ps_hash);
+                list.spatial_scene(self.color0 as This, self.depth as This, self.viewports.first(), false, ps_hash);
             }
         }
         for &t in &self.targets {
@@ -1813,12 +1860,15 @@ impl State {
     /// title's bake programs. The uploads are recorded into `list` ahead
     /// of the draw being bound, as the world's pass records them.
     fn early_textures(&self, list: &HostList, p: &HostPipeline, compute: bool) {
+        if !compute {
+            self.surface_textures(list, p);
+        }
         let (early_ms, bake_ms) = early_budgets();
         if compute || (early_ms == 0 && bake_ms == 0) {
             return;
         }
-        let bake = bake_ms > 0
-            && p.stages.iter().any(|s| BAKE_PIXEL_SHADERS.contains(&s.shader.hash.as_str()));
+        let family = p.stages.iter().find_map(|s| BAKE_PIXEL_SHADERS.iter().position(|&h| h == s.shader.hash));
+        let bake = bake_ms > 0 && family.is_some();
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         // The milliseconds this frame's bake draws have taken so far: a
         // frame has several, and together they get `bake_ms`.
@@ -1871,21 +1921,12 @@ impl State {
         let blend_on = *BLEND.get_or_init(|| {
             std::env::var_os("VICTORY_BLEND_PRIORITY").is_none_or(|v| v != "0")
         });
-        let preferred = if bake && priority_on {
-            if p.stages.iter().any(|s| s.shader.hash == BAKE_PIXEL_SHADERS[3]) {
-                if blend_on {
-                    self.decoration_texture_slots(heap, host, true)
-                } else {
-                    Vec::new()
-                }
-            } else {
-                self.decoration_texture_slots(heap, host, false)
-            }
-        } else {
-            Vec::new()
-        };
+        let preferred = family
+            .filter(|&f| bake && priority_on && (f == 0 || blend_on))
+            .map(|f| self.decoration_texture_slots(heap, host, f))
+            .unwrap_or_default();
         if !preferred.is_empty() {
-            self.ensure_bake_slots(list, heap, host, &preferred, frame);
+            self.ensure_bake_slots(list, heap, host, &preferred, frame, false);
         }
         PASS_BUDGET.set(Some(budget));
         self.heap_textures(list, heap, host, &preferred);
@@ -1893,6 +1934,84 @@ impl State {
         if bake {
             BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
         }
+    }
+
+    /// These deferred skin programs load their bindless indices from a byte
+    /// buffer (table 0 + 0xac0), starting at user s14 (root 4, dword 1).
+    /// The offsets differ even among pixel programs with the same debug name.
+    fn surface_textures(&self, list: &HostList, p: &HostPipeline) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_SURFACE_TEXTURES").is_some_and(|v| v == "1")) {
+            return;
+        }
+        let Some(ps) = p.stages.iter().find(|s| s.shader.stage == "pixel") else { return };
+        static WORLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let world = *WORLD.get_or_init(|| std::env::var_os("VICTORY_WORLD_TEXTURES").is_some_and(|v| v == "1"));
+        let (fields, ped, environment) = match material_fields(&ps.shader.hash) {
+            Some((fields, ped)) => (fields, ped, false),
+            None if world => match world_fields(&ps.shader.hash) {
+                Some(fields) => (fields, false, true),
+                None => return,
+            },
+            None => return,
+        };
+        static PED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if ped && !*PED.get_or_init(|| std::env::var_os("VICTORY_PED_TEXTURES").is_some_and(|v| v == "1")) {
+            return;
+        }
+        let roots = self.roots_ref(false);
+        let Some(Root::Constants(constants)) = roots.get(4) else { return };
+        let Some(&offset) = constants.get(1) else { return };
+        let entry = |slot: usize, byte_offset: u64| {
+            let Root::Table(base) = roots.get(slot)? else { return None };
+            crate::descriptor::view(base.checked_add(byte_offset)?)
+        };
+        let read = |slot, binding, start: u32, bytes: &mut [u8]| {
+            let Some(view) = entry(slot, binding) else { return false };
+            let range = match &view {
+                View::Constant(base, len) => Some((*base, u64::from(*len))),
+                _ => crate::descriptor::host::buffer_range(&view),
+            };
+            let Some((base, len)) = range else { return false };
+            let Some(at) = base.checked_add(u64::from(start)) else { return false };
+            u64::from(start) + bytes.len() as u64 <= len && crate::host::read_into(at as *const u8, bytes)
+        };
+        let Some(heap) = self.heaps.iter().copied().filter(|&h| h != 0)
+            .map(|h| crate::descriptor::heap(h as This)).find(|h| !h.samplers()) else { return };
+        let Some(host) = heap.host() else { return };
+        let mut slots = Vec::with_capacity(fields.len() + 2);
+        let mut push = |bytes: &[u8]| {
+            let slot = u32::from_le_bytes(bytes.try_into().unwrap());
+            if slot != 0 && slot < host.count() && !slots.contains(&slot)
+                && heap.handle(slot).and_then(crate::descriptor::view).as_ref().is_some_and(crate::descriptor::host::is_texture_view) {
+                slots.push(slot);
+            }
+        };
+        let size = (fields[fields.len() - 1] + 1) * 4;
+        let mut record = [0u8; 48];
+        if read(0, 0xac0, offset, &mut record[..size]) {
+            for &field in fields { push(&record[4 * field..4 * field + 4]); }
+        }
+        if matches!(ps.shader.hash.as_str(), "94d281151ca58b4f" | "818a9a0ec6a53abb") {
+            // These variants also index two textures through a per-ped layer buffer.
+            // The layer's byte offset comes from a separate CBV, not root constant s14.
+            let mut base = [0u8; 4];
+            let mut indices = [0u8; 8];
+            if read(1, 0xe0, 28, &mut base) && read(0, 0x280, u32::from_le_bytes(base), &mut indices) {
+                push(&indices[..4]);
+                push(&indices[4..]);
+            }
+        }
+        #[cfg(feature = "diagnostics")]
+        {
+            static CALLS: AtomicU64 = AtomicU64::new(0);
+            let n = CALLS.fetch_add(1, Ordering::Relaxed) + 1;
+            if n <= 60 || n.is_power_of_two() {
+                let views: Vec<_> = slots.iter().map(|&slot| describe(heap.handle(slot).and_then(crate::descriptor::view).as_ref())).collect();
+                tracing::info!(frame = crate::queue::presented() + 1, shader = %ps.shader.hash, ped, environment, offset, ?slots, ?views, "deferred surface material texture record");
+            }
+        }
+        self.ensure_bake_slots(list, heap, host, &slots, crate::frame::current(), environment);
     }
 
     /// Directly materializes and stages every mapped texture slot referenced by a
@@ -1905,9 +2024,15 @@ impl State {
         host: &crate::descriptor::host::HostHeap,
         preferred: &[u32],
         frame: u64,
+        environment: bool,
     ) {
         for &index in preferred {
             if index == 0 || index >= host.count() {
+                continue;
+            }
+            // For common world draws the regular queue already services resident slots.
+            // Prioritize pending work only, and use the current generation of the descriptor.
+            if environment && host.texture_slot_write(index).is_none() {
                 continue;
             }
             let Some(handle) = heap.handle(index) else {
@@ -1925,18 +2050,14 @@ impl State {
                 let len = crate::resource::placed_view_bytes(resource, desc[4], address)
                     .or_else(|| crate::resource::placed_stream_bytes(resource))
                     .unwrap_or(1);
-                let mapped = crate::texture::mapped_bytes(address as *const u8, len as usize);
+                let mapped = crate::texture::material_mapped_bytes(address, len as usize);
                 if mapped == 0 {
                     // Defer a submission-time descriptor mirror retry in case the streaming
                     // worker maps the page before ExecuteCommandLists runs.
                     let heap_ptr = std::ptr::from_ref(heap) as usize;
                     list.defer_host(move || {
-                        // SAFETY: `heap` lives in the global descriptor heap table.
-                        let heap = unsafe { &*(heap_ptr as *const crate::descriptor::Heap) };
-                        if let Some(host) = heap.host()
-                            && crate::texture::mapped_bytes(address as *const u8, len as usize) > 0
-                        {
-                            let _ = host.mirror(index, handle, true);
+                        if crate::texture::material_mapped_bytes(address, len as usize) > 0 {
+                            crate::descriptor::retry_texture(heap_ptr, index, handle, &raw_view);
                         }
                     });
                     continue;
@@ -1948,6 +2069,7 @@ impl State {
             let Some(view) = host.mirror(index, handle, true) else {
                 continue;
             };
+            let write = host.texture_slot_write(index);
             let placed = crate::descriptor::host::placed_texture(&view);
             let resource = match placed.as_ref().or(Some(&view)) {
                 Some(&View::Shader(resource, _)) => resource as This,
@@ -1957,26 +2079,22 @@ impl State {
                 readable(list, ResourceType::Srv, &view);
                 let (_, whole) = crate::texture::staged(resource).unwrap_or((0, true));
                 let again = partly.or_else(|| (!whole).then_some((frame + 4, 0)));
-                if let Some((due_frame, mapped)) = again {
-                    let (due_list, _) = host.texture_slots_due(u64::MAX, 4096, &[index]);
-                    if let Some(&(_, write)) = due_list.iter().find(|&&(s, _)| s == index) {
-                        host.texture_slot_done(index, write, Some((due_frame, mapped)));
-                    }
+                if let (Some(again), Some(write)) = (again, write) {
+                    host.texture_slot_done(index, write, Some(again));
                 }
             }
         }
     }
 
     /// Extracts all valid texture heap slots referenced by `PS_BakeDecorations_*`
-    /// and `PS_DecorationBlend_*`. Checks the primary CBV (DWORD 24 for bake,
-    /// DWORD 8 for blend, falling back to the alternate offset for other variants),
-    /// base slots (`+0x20`, `+0x40`, `+0x60`), and up to 64 layer records of 304
+    /// and `PS_DecorationBlend_*`. Checks each variant's CBV and the base
+    /// slots its instructions actually sample, then up to 64 layer records of 304
     /// bytes (collecting valid texture descriptors in the layer's texture fields).
     fn decoration_texture_slots(
         &self,
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
-        blend: bool,
+        family: usize,
     ) -> Vec<u32> {
         let mut slots = Vec::new();
         let mut push_valid = |slot: u32| {
@@ -1994,13 +2112,16 @@ impl State {
         let Some(Root::Table(table)) = self.roots_ref(false).get(1) else {
             return slots;
         };
-        let dwords = if blend { [8u64, 24] } else { [24u64, 8] };
-        let Some((address, size, chosen_dw)) = dwords.into_iter().find_map(|dw| {
-            match table.checked_add(dw * 4).and_then(crate::descriptor::view) {
-                Some(View::Constant(addr, sz)) if sz >= 128 => Some((addr, sz, dw)),
-                _ => None,
-            }
-        }) else {
+        // Root table loads at byte 0x60 for BakeDecorations, 0x20 for the
+        // three DecorationBlend variants. Other valid CBVs can coexist here.
+        let (cbv_offset, bases): (u64, &[usize]) = match family {
+            0 => (0x60, &[0x20]),
+            1 => (0x20, &[0x20, 0x40]),
+            2 => (0x20, &[0x20, 0x60]),
+            3 => (0x20, &[0x20, 0x40, 0x60]),
+            _ => return slots,
+        };
+        let Some(View::Constant(address, size)) = table.checked_add(cbv_offset).and_then(crate::descriptor::view) else {
             return slots;
         };
         let mut constants = [0u8; 128];
@@ -2008,11 +2129,8 @@ impl State {
             return slots;
         }
         let word = |i: usize| u32::from_le_bytes([constants[i], constants[i + 1], constants[i + 2], constants[i + 3]]);
-        let bases: &[usize] = if chosen_dw == 8 { &[0x20, 0x40, 0x60] } else { &[0x20, 0x24, 0x40] };
         for &offset in bases {
-            if offset + 4 <= constants.len() {
-                push_valid(word(offset));
-            }
+            push_valid(word(offset));
         }
         let Some((base, len)) = crate::descriptor::view(*table)
             .as_ref()
@@ -2068,7 +2186,7 @@ impl State {
                 .map(|h| crate::descriptor::heap(h as This)).find(|h| !h.samplers())
             && let Some(host) = heap.host()
         {
-            for (order, slot) in self.decoration_texture_slots(heap, host, family == 3).into_iter().enumerate() {
+            for (order, slot) in self.decoration_texture_slots(heap, host, family).into_iter().enumerate() {
                 let view = heap.handle(slot).and_then(crate::descriptor::view);
                 let desc = match view.as_ref() {
                     Some(v) if crate::descriptor::host::is_texture_view(v) => describe(Some(v)),
@@ -2528,6 +2646,23 @@ impl State {
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if crate::host::display::opaque_enabled() && p.stages.first().is_some_and(|s| s.shader.hash == "f0c91b4d2578f5bf") {
+            // GenerateMaterialMasks binds all three actual resources for this camera.
+            let entry = |slot: usize, offset: u64| {
+                let Root::Table(base) = self.compute.get(slot)? else { return None; };
+                crate::descriptor::view(base.checked_add(offset * 4)?)
+            };
+            if let (Some(View::Unordered(hdr, ..)), Some(View::Shader(color, color_view)), Some(View::Shader(depth, _))) =
+                (entry(1, 56), entry(0, 584), entry(0, 432))
+            {
+                let normal = match entry(0, 1168) {
+                    Some(View::Shader(r, _)) => r,
+                    _ => 0,
+                };
+                list.opaque_surfaces(Some(hdr as This), color as This, depth as This, normal as This,
+                    color_view.is_some_and(|v| v[0] == 29));
+            }
+        }
         if self.ambient(list, p) {
             self.host_pipeline = 0;
             self.host_roots = [0; 2];
@@ -3740,9 +3875,7 @@ struct DepthPadPass {
     root: ID3D12RootSignature,
     vs: Vec<u8>,
     ps: Vec<u8>,
-    views: ID3D12DescriptorHeap,
-    step: usize,
-    next: std::sync::atomic::AtomicU32,
+    ps_stencil: Option<Vec<u8>>,
     psos: std::sync::Mutex<std::collections::HashMap<i32, ID3D12PipelineState>>,
 }
 
@@ -3751,11 +3884,10 @@ unsafe impl Send for DepthPadPass {}
 // SAFETY: as above.
 unsafe impl Sync for DepthPadPass {}
 
-const DEPTH_PAD_SLOTS: u32 = 256;
-
 const DEPTH_PAD_HLSL: &str = r#"
-#define RS "DescriptorTable(SRV(t0))"
-Texture2D<float> srcDepth : register(t0);
+#define RS "DescriptorTable(SRV(t0,numDescriptors=2))"
+Texture2DArray<float> srcDepth : register(t0);
+Texture2DArray<uint2> srcStencil : register(t1);
 [RootSignature(RS)]
 float4 vs_main(uint vid : SV_VertexID) : SV_Position {
     float2 uv = float2((vid << 1) & 2, vid & 2);
@@ -3763,7 +3895,16 @@ float4 vs_main(uint vid : SV_VertexID) : SV_Position {
 }
 [RootSignature(RS)]
 float ps_main(float4 pos : SV_Position) : SV_Depth {
-    return srcDepth.Load(int3(int2(pos.xy), 0));
+    return srcDepth.Load(int4(int2(pos.xy), 0, 0));
+}
+struct DepthStencil { float z : SV_Depth; uint mask : SV_StencilRef; };
+[RootSignature(RS)]
+DepthStencil ps_depth_stencil(float4 pos : SV_Position) {
+    int4 coord = int4(int2(pos.xy), 0, 0);
+    DepthStencil result;
+    result.z = srcDepth.Load(coord);
+    result.mask = srcStencil.Load(coord).y;
+    return result;
 }
 "#;
 
@@ -3802,20 +3943,17 @@ impl DepthPadPass {
         // SAFETY: embedded root signature and standard descriptor heap creation.
         unsafe {
             let root: ID3D12RootSignature = device.CreateRootSignature(0, &vs)?;
-            let views: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
-                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: DEPTH_PAD_SLOTS,
-                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
-                NodeMask: 0,
-            })?;
-            let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            let mut caps = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+            let supported = device.CheckFeatureSupport(
+                D3D12_FEATURE_D3D12_OPTIONS, (&raw mut caps).cast(), size_of_val(&caps) as u32,
+            ).is_ok() && caps.PSSpecifiedStencilRefSupported.as_bool();
+            let ps_stencil = if supported {
+                Some(compile(windows::core::s!("ps_depth_stencil"), windows::core::s!("ps_5_1"))?)
+            } else {
+                None
+            };
             Ok(Self {
-                root,
-                vs,
-                ps,
-                views,
-                step,
-                next: std::sync::atomic::AtomicU32::new(0),
+                root, vs, ps, ps_stencil,
                 psos: std::sync::Mutex::new(std::collections::HashMap::new()),
             })
         }
@@ -3826,11 +3964,17 @@ impl DepthPadPass {
         if let Some(pso) = map.get(&dsv_format) {
             return Some(pso.clone());
         }
+        let stencil = matches!(dsv_format, 20 | 45).then_some(self.ps_stencil.as_deref()).flatten();
+        let pixel = stencil.unwrap_or(&self.ps);
+        let face = D3D12_DEPTH_STENCILOP_DESC {
+            StencilFailOp: D3D12_STENCIL_OP_KEEP, StencilDepthFailOp: D3D12_STENCIL_OP_KEEP,
+            StencilPassOp: D3D12_STENCIL_OP_REPLACE, StencilFunc: D3D12_COMPARISON_FUNC_ALWAYS,
+        };
         let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: borrowed root signature lives in static `DepthPadPass`.
             pRootSignature: unsafe { std::mem::transmute_copy(&self.root) },
             VS: D3D12_SHADER_BYTECODE { pShaderBytecode: self.vs.as_ptr().cast(), BytecodeLength: self.vs.len() },
-            PS: D3D12_SHADER_BYTECODE { pShaderBytecode: self.ps.as_ptr().cast(), BytecodeLength: self.ps.len() },
+            PS: D3D12_SHADER_BYTECODE { pShaderBytecode: pixel.as_ptr().cast(), BytecodeLength: pixel.len() },
             BlendState: D3D12_BLEND_DESC::default(),
             SampleMask: u32::MAX,
             RasterizerState: D3D12_RASTERIZER_DESC {
@@ -3843,7 +3987,8 @@ impl DepthPadPass {
                 DepthEnable: true.into(),
                 DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
                 DepthFunc: D3D12_COMPARISON_FUNC_ALWAYS,
-                ..Default::default()
+                StencilEnable: stencil.is_some().into(), StencilReadMask: 0xff, StencilWriteMask: 0xff,
+                FrontFace: face, BackFace: face,
             },
             PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
             NumRenderTargets: 0,
@@ -3859,6 +4004,9 @@ impl DepthPadPass {
 }
 
 struct PaddedDsvEntry {
+    // The immutable SRVs and original allocation must survive every recorded use.
+    source: ID3D12Resource,
+    views: ID3D12DescriptorHeap,
     texture: ID3D12Resource,
     state: std::sync::atomic::AtomicI32,
 }
@@ -3903,9 +4051,21 @@ fn padded_small_dsv(
     let pso = pass.pso(&host.device, dsv_fmt)?;
     let (pad_w, pad_h) = (rtv_w.max(dsv_w), rtv_h.max(dsv_h));
 
-    static CACHE: std::sync::Mutex<Option<std::collections::HashMap<(usize, u32, u32, i32), std::sync::Arc<PaddedDsvEntry>>>> =
+    static CACHE: std::sync::Mutex<Option<std::collections::HashMap<(usize, u32, u32, i32, u32, u32), std::sync::Arc<PaddedDsvEntry>>>> =
         std::sync::Mutex::new(None);
-    let key = (src_resource as usize, pad_w, pad_h, dsv_fmt);
+    // SAFETY: the active DSV dimension selects the matching union member.
+    let (mip, slice) = unsafe {
+        match dsv_desc {
+            Some(d) if d.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2D => (d.Anonymous.Texture2D.MipSlice, 0),
+            Some(d) if d.ViewDimension == D3D12_DSV_DIMENSION_TEXTURE2DARRAY => {
+                let v = d.Anonymous.Texture2DArray;
+                if v.ArraySize != 1 { return None; }
+                (v.MipSlice, v.FirstArraySlice)
+            }
+            _ => (0, 0),
+        }
+    };
+    let key = (src_tex.as_raw() as usize, pad_w, pad_h, dsv_fmt, mip, slice);
     let entry = {
         let mut cache = CACHE.lock().unwrap_or_else(|e| e.into_inner());
         let map = cache.get_or_insert_with(Default::default);
@@ -3950,8 +4110,40 @@ fn padded_small_dsv(
                     )
                     .ok()?;
             }
+            // SAFETY: the entries describe the selected single source mip and slice.
+            let views: ID3D12DescriptorHeap = unsafe {
+                let views: ID3D12DescriptorHeap = host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, NumDescriptors: 2,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, NodeMask: 0,
+                }).ok()?;
+                if !src_desc.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) {
+                    let cpu = views.GetCPUDescriptorHandleForHeapStart();
+                    let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                    let stencil_format = match dsv_fmt { 20 => Some(22), 45 => Some(47), _ => None };
+                    for (plane, format) in [(0, Some(srv_fmt)), (1, stencil_format)] {
+                        let Some(format) = format else { continue };
+                        let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                            Format: DXGI_FORMAT(format),
+                            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                                Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
+                                    PlaneSlice: plane,
+                                    MostDetailedMip: mip,
+                                    MipLevels: 1,
+                                    FirstArraySlice: slice,
+                                    ArraySize: 1,
+                                    ..Default::default()
+                                },
+                            },
+                        };
+                        host.device.CreateShaderResourceView(src_tex, Some(&srv), D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + plane as usize * step });
+                    }
+                }
+                views
+            };
             let made = std::sync::Arc::new(PaddedDsvEntry {
-                texture: padded?,
+                source: src_tex.clone(), views, texture: padded?,
                 state: std::sync::atomic::AtomicI32::new(D3D12_RESOURCE_STATE_DEPTH_WRITE.0),
             });
             tracing::info!(
@@ -3959,7 +4151,7 @@ fn padded_small_dsv(
                 rtv_h,
                 dsv_w,
                 dsv_h,
-                dsv_fmt,
+                dsv_fmt, stencil_copy = pass.ps_stencil.is_some() && matches!(dsv_fmt, 20 | 45),
                 "allocated padded host depth-stencil target for dynamic-resolution RTV/DSV pair"
             );
             map.insert(key, made.clone());
@@ -3968,6 +4160,8 @@ fn padded_small_dsv(
     };
 
     list.keep(&entry.texture);
+    list.keep(&entry.views);
+    list.keep(&entry.source);
     let can_read_src = !src_desc.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
     let write_dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
         Format: DXGI_FORMAT(dsv_fmt),
@@ -3994,43 +4188,12 @@ fn padded_small_dsv(
         if can_read_src {
             list.twin_use(src_resource, false, false);
             crate::list::ensure_state(list, src_resource, SHADER_RESOURCE);
-            let slot = (pass.next.fetch_add(1, Ordering::Relaxed) % DEPTH_PAD_SLOTS) as usize;
-            let cpu_base = pass.views.GetCPUDescriptorHandleForHeapStart();
-            let gpu_base = pass.views.GetGPUDescriptorHandleForHeapStart();
-            let mip = dsv_desc.map_or(0, |d| match d.ViewDimension {
-                D3D12_DSV_DIMENSION_TEXTURE2D => d.Anonymous.Texture2D.MipSlice,
-                D3D12_DSV_DIMENSION_TEXTURE2DARRAY => d.Anonymous.Texture2DArray.MipSlice,
-                _ => 0,
-            });
-            let slice = dsv_desc.map_or(0, |d| match d.ViewDimension {
-                D3D12_DSV_DIMENSION_TEXTURE2DARRAY => d.Anonymous.Texture2DArray.FirstArraySlice,
-                _ => 0,
-            });
-            let srv = D3D12_SHADER_RESOURCE_VIEW_DESC {
-                Format: DXGI_FORMAT(srv_fmt),
-                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
-                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV {
-                        MostDetailedMip: mip,
-                        MipLevels: 1,
-                        FirstArraySlice: slice,
-                        ArraySize: 1,
-                        ..Default::default()
-                    },
-                },
-            };
-            host.device.CreateShaderResourceView(
-                src_tex,
-                Some(&srv),
-                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu_base.ptr + slot * pass.step },
-            );
-            l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+            l.SetDescriptorHeaps(&[Some(entry.views.clone())]);
             l.SetGraphicsRootSignature(&pass.root);
             l.SetPipelineState(&pso);
             l.SetGraphicsRootDescriptorTable(
                 0,
-                D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu_base.ptr + (slot * pass.step) as u64 },
+                entry.views.GetGPUDescriptorHandleForHeapStart(),
             );
             l.OMSetRenderTargets(0, None, false, Some(&write_dsv));
             l.RSSetViewports(&[D3D12_VIEWPORT {

@@ -924,6 +924,11 @@ impl HostHeap {
         }
     }
 
+    pub(crate) fn texture_slot_write(&self, index: u32) -> Option<u64> {
+        let textures = self.textures.lock().unwrap_or_else(|e| e.into_inner());
+        textures.slots.get(&index).map(|waiting| waiting.write)
+    }
+
     /// Title slot `index` was uploaded whole: see [`TextureQueue::recheck`].
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn texture_slot_recheck(

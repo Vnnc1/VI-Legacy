@@ -294,6 +294,7 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
+    crate::port::forget(at, len);
     let mut v = views();
     if v.views.is_empty() {
         return;
@@ -304,6 +305,41 @@ pub(crate) fn views_gone(at: usize, len: usize) {
     for base in gone {
         v.views.remove(&base);
     }
+}
+
+pub(crate) fn is_section_committed(section: usize) -> bool {
+    views().sections.get(&section).is_some_and(|&(_, committed, _)| committed)
+}
+
+/// Maximal contiguous stretch `(first_va, total_bytes, section, first_offset)`
+/// of one `xmem` section holding `[at, at + len)`.
+pub(crate) fn stretch(at: usize, len: usize) -> Option<(usize, usize, usize, u64)> {
+    let v = views();
+    let Cover::Run(section, offset) = cover_in(&v.views, at, len) else {
+        return None;
+    };
+    let mut first = at;
+    let mut first_offset = offset;
+    while let Some((&base, &(bytes, s, o))) = v.views.range(..first).next_back() {
+        if base + bytes != first || s != section || o + bytes as u64 != first_offset {
+            break;
+        }
+        first = base;
+        first_offset = o;
+    }
+    let mut end = at.saturating_add(len.max(1));
+    if let Some((&base, &(bytes, _, _))) = v.views.range(..=at).next_back()
+        && base + bytes > end
+    {
+        end = base + bytes;
+    }
+    while let Some(&(bytes, s, o)) = v.views.get(&end) {
+        if s != section || o != first_offset + (end - first) as u64 {
+            break;
+        }
+        end += bytes;
+    }
+    Some((first, end - first, section, first_offset))
 }
 
 /// How the views cover `[at, at + len)`.

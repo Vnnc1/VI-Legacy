@@ -4624,6 +4624,26 @@ impl Host {
     }
 }
 
+fn refresh_coalesce() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_COALESCE").is_none_or(|v| v != "0"))
+}
+
+#[inline]
+fn try_coalesce_refresh_range(at: &mut usize, n: &mut usize, address: usize, len: usize) -> bool {
+    let end = at.saturating_add(*n);
+    let next_end = address.saturating_add(len);
+    if address <= end && *at <= next_end {
+        let merged_start = (*at).min(address);
+        let merged_end = end.max(next_end);
+        *at = merged_start;
+        *n = merged_end - merged_start;
+        true
+    } else {
+        false
+    }
+}
+
 impl HostList {
     /// The timestamp heap and its read-back buffer (diagnostics, timing on).
     #[cfg(feature = "diagnostics")]
@@ -5249,6 +5269,15 @@ impl HostList {
         let mut deferred = self.deferred();
         let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
         if deferred.refreshed.insert(key) {
+            if refresh_coalesce()
+                && let Some(Step::Refresh(previous, at, n)) = deferred.copies.last_mut()
+                && std::sync::Arc::ptr_eq(previous, shadow)
+                && try_coalesce_refresh_range(at, n, address, len)
+            {
+                let merged_key = (std::sync::Arc::as_ptr(shadow) as usize, *at, *n);
+                deferred.refreshed.insert(merged_key);
+                return;
+            }
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
@@ -5912,7 +5941,11 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     #[cfg(feature = "diagnostics")]
     let moved = std::time::Instant::now();
-    let whole = read(src, dst, len);
+    let whole = if !title_dst && crate::plaincopy::copy(dst, src, len) {
+        true
+    } else {
+        read(src, dst, len)
+    };
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
     if whole {
@@ -5992,6 +6025,9 @@ fn read_pieces(src: *const u8, dst: *mut u8, len: usize) {
 /// Reads title memory at `src` into `dst`; false if a page of it is not
 /// readable.
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
+    if crate::plaincopy::copy(dst.as_mut_ptr(), src, dst.len()) {
+        return true;
+    }
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
@@ -6052,7 +6088,7 @@ pub(crate) fn write_mapped(dst: *mut u8, src: *const u8, len: usize) {
         // destination.
         unsafe { WriteProcessMemory(GetCurrentProcess(), at as _, from.cast(), n, &mut done) != 0 }
     };
-    if len == 0 || write(dst as usize, len) {
+    if len == 0 || crate::plaincopy::write(dst, src, len) || write(dst as usize, len) {
         return;
     }
     for_pieces(dst as usize, len, 64 << 10, |at, n| {

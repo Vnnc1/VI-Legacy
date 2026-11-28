@@ -353,9 +353,9 @@ fn record_clamp_as(
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
     #[cfg(feature = "diagnostics")]
-    let waits = crate::copystat::barrier_test() & 2 == 0;
+    let waits = clamp_waits() && crate::copystat::barrier_test() & 2 == 0;
     #[cfg(not(feature = "diagnostics"))]
-    let waits = true;
+    let waits = clamp_waits();
     let first = [
         uav_barrier(),
         transition(
@@ -406,6 +406,11 @@ fn done_on(list: &ID3D12GraphicsCommandList, scratch: &ID3D12Resource) {
             D3D12_RESOURCE_STATE_COMMON,
         )])
     };
+}
+
+fn clamp_waits() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CLAMP_WAITS").is_none_or(|v| v != "0"))
 }
 
 fn uav_barrier() -> D3D12_RESOURCE_BARRIER {
@@ -711,7 +716,7 @@ void main() {
         unsafe { std::ptr::copy_nonoverlapping(content.as_ptr(), now_ptr, size) };
         // One pass over the three pieces; what it left in `differs` (7s
         // where it stored nothing).
-        let run = |warp: &mut WarpHarness, mode: u32| -> [u32; 3] {
+        let run_to = |warp: &mut WarpHarness, mode: u32, extent: u32| -> [u32; 3] {
             // SAFETY: our open list, live buffers, the compare's own root
             // signature; the mappings hold what is read and written.
             unsafe {
@@ -724,12 +729,13 @@ void main() {
                 warp.list.SetComputeRootUnorderedAccessView(2, hashes_gpu);
                 warp.list.SetComputeRootUnorderedAccessView(3, differs_gpu);
                 let span = crate::shadow::CardSpan { from: 0, to: size as u32 - skew, first: 0, pieces: PIECES, skew };
-                crate::host::card_compare_pass(&warp.list, &span, size as u32, 0, mode, grouped);
+                crate::host::card_compare_pass(&warp.list, &span, extent, 0, mode, grouped);
             }
             warp.submit_and_wait();
             // SAFETY: as above.
             [0, 1, 2].map(|piece| unsafe { differs_ptr.cast::<u32>().add(piece).read_volatile() })
         };
+        let run = |warp: &mut WarpHarness, mode| run_to(warp, mode, size as u32);
         let at = PIECE + 1234;
         // SAFETY (each): inside the mapping.
         let set = |value: u8| unsafe { now_ptr.add(at).write_volatile(value) };
@@ -763,6 +769,17 @@ void main() {
         }
         assert_eq!(run(&mut warp, 2), [1, 0, 1]);
         assert_eq!(run(&mut warp, 1), [0, 0, 0]);
+
+        // A short last piece still covers the last title byte, but changes
+        // in the unused allocation beyond its last Load4 do not cause a fetch.
+        let logical_end = 2 * PIECE + 37;
+        let extent = crate::shadow::card_hash_extent(logical_end as u64, size as u64) as u32;
+        assert_eq!(run_to(&mut warp, 0, extent), [7, 7, 7]);
+        // SAFETY: both bytes are inside the allocation and the queue is idle.
+        unsafe { now_ptr.add(extent as usize).write_volatile(content[extent as usize] ^ 1) };
+        assert_eq!(run_to(&mut warp, 1, extent), [0, 0, 0]);
+        unsafe { now_ptr.add(logical_end - 1).write_volatile(content[logical_end - 1] ^ 1) };
+        assert_eq!(run_to(&mut warp, 1, extent), [0, 0, 1]);
     }
 
     /// The clamp compiles with the system's compiler and the host takes it.

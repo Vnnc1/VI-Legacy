@@ -39,6 +39,12 @@ pub mod list;
 pub mod object;
 pub mod pipeline;
 #[cfg(windows)]
+mod placement;
+#[cfg(windows)]
+mod plaincopy;
+#[cfg(windows)]
+mod port;
+#[cfg(windows)]
 mod primitive;
 #[cfg(all(test, windows))]
 mod card_commit_probe;

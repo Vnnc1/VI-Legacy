@@ -1,12 +1,43 @@
 # Continuidade da RX 580 — 26 de novembro de 2026
 
-**Resultado mais recente.** No enquadramento com três personagens, o buffer de materiais contém a cor da pele e a normal por pixel. A imagem HDR selecionada para apresentação mostra céu sobre os mesmos rostos. A correção usa esses materiais para apresentar os opacos em 540p com saída a 720p. A iluminação original, o cabelo e as superfícies escuras continuam em investigação. [Quadros, medições e reprodução na RX 580](#cor-e-normal-na-primeira-cutscene).
+**Cópias de buffers e pressão de memória.** A comparação com o cool_fox usa o seletor de jogador e os primeiros 90 segundos da apresentação HDR na RX 580. [Medições da cutscene](#cópias-de-buffers-na-primeira-cutscene).
+
+**Materiais na primeira cutscene.** No enquadramento com três personagens, o buffer de materiais contém a cor da pele e a normal por pixel. A imagem HDR selecionada para apresentação mostra céu sobre os mesmos rostos. A correção usa esses materiais para apresentar os opacos em 540p com saída a 720p. A iluminação original, o cabelo e as superfícies escuras continuam em investigação. [Quadros, medições e reprodução na RX 580](#cor-e-normal-na-primeira-cutscene).
 
 **A RX 580 apresentou a rua da primeira cena com créditos e legenda em português no quadro 2635 do piloto `hdr-apresentacao-fila`.** Também foram observados o menu, a abertura e o áudio. A câmera avançou durante a cena. A iluminação continua escura, a paginação é intensa e o controle do personagem segue sem confirmação. Os quadros 2528 e 2752 descritos mais abaixo pertencem à referência anterior ao caminho de mesh e à apresentação espacial.
 
 As primeiras medições foram feitas sobre `c679539`. O piloto descrito na seção da primeira legenda usa as alterações locais da branch `amd-rx580` sobre `b762650`, incluindo o compositor, a conversão dos shaders de mesh e os ajustes de memória. Os resultados de NVIDIA no README referem-se a outra máquina.
 
 Os testes de descritores, cópias de constantes e texturas leves partiram de `422d7ef`. Os resultados e o roteiro de reprodução estão na [seção de descritores e materiais](#descritores-e-materiais-na-primeira-legenda).
+
+## Cópias de buffers na primeira cutscene
+
+Ensaios locais na RX 580 2048SP de 8 GiB e no Xeon E5-2666 v3, com 15,85 GiB de RAM física utilizável. O controle usa `b4b2ac0`. As variantes usam o mesmo perfil Series S, a mesma sequência de entradas, cópias independentes do save e do cache de pipelines iniciais e cena a 960 × 540 com saída a 1280 × 720. O monitor registrou a memória do processo e os contadores do Windows aproximadamente uma vez por segundo. As capturas são da janela. As leituras adicionais da GPU para replay ficaram desligadas.
+
+As duas adaptações do cool_fox estão em `crates/victory-gpu/src/shadow.rs`. Com `VICTORY_CARD_HASH_LEN=1`, os passes de gravação e comparação de hashes terminam no último vetor de 16 bytes que contém dados do jogo. Com `VICTORY_CARD_BUFFERS_MIN_KB=64`, buffers com pelo menos 64 KiB de dados podem ganhar uma cópia em VRAM. O limite em KiB usa o comprimento real para evitar que buffers minúsculos se qualifiquem só pelo alinhamento de 64 KiB do D3D12. O teto de cópias continua em 1 GiB por padrão e a decisão considera o orçamento de memória local informado pelo Windows. A cópia de preparação em memória do sistema continua existindo. Para o ensaio de janelas menores foi usada a opção preexistente `VICTORY_WINDOW_KB=512`, que só muda a grade das leituras com tamanho conhecido.
+
+Para reproduzir, usar uma etiqueta nova com `iniciar.py ETIQUETA EXECUTAVEL [OPÇÃO=VALOR ...]` na pasta `D:\Leonida\victory-work\execucoes\rx580-copias-20261126-2049`. Nesse script os nomes das opções dispensam o prefixo `VICTORY_`. Os arquivos `perfil.json`, `quadros.csv`, `memoria.csv`, `boot.err.log` e as capturas estão em uma subpasta por execução. `comparar.py ETIQUETA` calcula as métricas a partir do primeiro registro de apresentação HDR. A coleta encerra intencionalmente o jogo cerca de 95 s depois desse registro.
+
+O quadro abaixo cobre os mesmos 90 s de relógio a partir do primeiro HDR de cada execução. A taxa conta apresentações do host. O p95 usa os intervalos que começam e terminam dentro da janela. A coluna de memória privada mede o pico de compromisso do processo na janela. A leitura de páginas inclui o Windows inteiro. A preparação de cópias é o tempo de parede instrumentado no host por apresentação.
+
+| Perfil | Apresentações | FPS do host | Intervalo p95 | Pico privado | RAM física livre mínima | Leitura de páginas | Preparação por quadro | Bytes preparados por quadro |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Controle | 58 | 0,64 | 4,61 s | 15,10 GiB | 0,26 GiB | 41,30 MiB/s | 317 ms | 90,9 MiB |
+| Hash útil | 48 | 0,53 | 5,07 s | 15,05 GiB | 0,33 GiB | 33,04 MiB/s | 635 ms | 92,8 MiB |
+| Hash útil e buffers a partir de 64 KiB na VRAM | 29 | 0,32 | 8,04 s | 15,24 GiB | 0,14 GiB | 41,16 MiB/s | 1.288 ms | 123,1 MiB |
+| Janelas de 512 KiB | 22 | 0,24 | 9,72 s | 14,44 GiB | 0,40 GiB | 31,10 MiB/s | 1.016 ms | 145,3 MiB |
+| Hash útil, buffers de 64 KiB na VRAM e janelas de 512 KiB | 22 | 0,24 | 9,26 s | 15,16 GiB | 0,20 GiB | 32,61 MiB/s | 2.193 ms | 149,6 MiB |
+| Compilação final com as opções experimentais desligadas | 31 | 0,34 | 10,01 s | 14,71 GiB | 0,04 GiB | 37,45 MiB/s | 602 ms | 110,1 MiB |
+
+O limiar de 64 KiB levou a mediana de cópias de buffers registradas em VRAM de 77 para 193. A comparação de dados desses buffers no Xeon caiu de 24,6 para 2,7 MiB por quadro nas amostras de diagnóstico. Nessa execução apareceram os rostos, as roupas e as mãos dos dois personagens. Faltaram cabelo e partes do ambiente. Na referência também houve legendas sobre fundo preto. As execuções avançaram por planos diferentes dentro da janela de 90 s, o que limita as conclusões de uma única passagem por configuração. A imagem da janela está em `buffers64/janela/1795737908233.jpg`.
+
+Com a grade de 512 KiB isolada, a última amostra dentro da janela somou 2.538 MiB de buffers sobre 1.510 MiB de endereços distintos do jogo. Na referência foram 3.296 MiB sobre 2.864 MiB. A grade fina reduziu a alocação total nessa amostra, mas aumentou a quantidade de memória coberta por mais de uma janela. O pico privado da rodada inteira com 512 KiB chegou a 15,22 GiB.
+
+A imagem `mesma-legenda.png` no laboratório reúne quatro capturas da fala “Roubou? Você não disse que era da sua mãe?”. O controle e o hash isolado exibiram a fala sobre preto. O perfil de 64 KiB exibiu um rosto em close. A combinação dos três ajustes exibiu os dois personagens, cabelo, boné e palmeiras, com partes da roupa e do cenário ainda pretas. A fala coincide entre as capturas, mas o ângulo de câmera varia. A suíte de GPU registrou 146 aprovações, quatro testes ignorados e zero falhas. O teste de limite executou o shader de comparação na RX 580 e no WARP, alterando separadamente o último byte útil e o primeiro byte após o vetor final.
+
+Na compilação final com as opções desligadas, o seletor de jogador aceitou a entrada e a abertura chegou às legendas e à rua. Tanto a taxa de apresentações quanto os planos visíveis variaram entre as duas passagens do perfil padrão. O PresentMon não produziu uma série de eventos para estas rodadas. A conclusão de desempenho usa o contador de apresentações do host. Os testes cobrem a entrada pelo menu até a primeira cutscene. O controle jogável do personagem continua pendente.
+
+As opções do cool_fox ficaram disponíveis para diagnóstico. O lançador de uso normal conserva a configuração anterior. O próximo experimento é identificar, na fala acima, os buffers entre 64 KiB e 1 MiB usados pelos desenhos dos personagens, registrando os bytes enviados, lidos de volta e o tempo de espera por recurso. Com esses dados, testar residência seletiva em VRAM mantendo a grade de 4 MiB. Repetir o controle e o candidato alternadamente e comparar o mesmo plano antes de adotar uma configuração padrão.
 
 ## Máquina, arquivos e fases
 

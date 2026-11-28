@@ -1131,6 +1131,7 @@ pub(crate) struct HostTexture {
     filled: bool,
     /// How many of the title's largest mips this host copy leaves out.
     pub(crate) dropped: u32,
+    placement: Option<crate::placement::Placement>,
 }
 
 /// What a title texture has on the host: its host copy and, for a depth
@@ -1483,6 +1484,12 @@ pub(crate) fn host_waits(this: This) -> bool {
         && r.host.made.lock().unwrap_or_else(|e| e.into_inner()).is_none()
 }
 
+#[cfg(windows)]
+thread_local! {
+    static PLACED_IN_HEAP: std::cell::Cell<Option<crate::placement::Placement>> =
+        const { std::cell::Cell::new(None) };
+}
+
 /// The host side of title texture `this`: made now if it is not there and
 /// `make` says so. `None` for buffers and for textures the host refuses.
 #[cfg(windows)]
@@ -1503,10 +1510,12 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             .as_ref()
             .map_or(std::ptr::null(), |c| std::ptr::from_ref(c).cast::<c_void>());
         let dropped = resident_levels(r, drop_levels(&r.desc));
+        PLACED_IN_HEAP.set(None);
         let Some(texture) = host_texture_dropped(&r.desc, r.host.state, clear, dropped) else {
             r.host.refused.store(true, Relaxed);
             return None;
         };
+        let placement = PLACED_IN_HEAP.take();
         let twin = twin_texture(&r.desc, &texture);
         // One line per depth texture with unordered access: its address is
         // the one target dumps and the captured frame's list of commands
@@ -1523,6 +1532,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
         let mut host = HostTexture::new(texture, state);
         host.filled = fills(&r.desc);
         host.dropped = dropped;
+        host.placement = placement;
         if dropped > 0 {
             SHORT_MADE[0].fetch_add(1, Relaxed);
             SHORT_MADE[1].fetch_add(host.bytes, Relaxed);
@@ -1590,7 +1600,9 @@ pub(crate) fn room() -> bool {
         return true;
     }
     match video {
-        Some([budget, used, ..]) => used < budget / 100 * room_percent(),
+        Some([budget, used, ..]) => {
+            used.saturating_sub(crate::placement::free_bytes()) < budget / 100 * room_percent()
+        }
         None => filled < WITHOUT_BUDGET,
     }
 }
@@ -1893,6 +1905,7 @@ impl HostTexture {
             bytes,
             filled: false,
             dropped: 0,
+            placement: None,
         }
     }
 }
@@ -1906,6 +1919,9 @@ impl Drop for HostTexture {
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
+        }
+        if let Some(p) = self.placement {
+            crate::placement::free(self.texture.clone(), p);
         }
     }
 }
@@ -2018,6 +2034,44 @@ fn host_texture_dropped(
         }
         value
     });
+    if clear_value.is_none()
+        && d.flags == 0
+        && d.sample_count <= 1
+        && crate::placement::enabled()
+    {
+        // SAFETY: `ResourceDesc` matches `D3D12_RESOURCE_DESC` layout.
+        let dd: &D3D12_RESOURCE_DESC = unsafe { &*(&raw const d).cast() };
+        if crate::placement::fits(&host.device, dd)
+            && let Some((tex_heap, placement)) = crate::placement::place(&host.device, dd)
+        {
+            let mut texture: Option<ID3D12Resource> = None;
+            // SAFETY: exclusive 64 KiB-aligned range in `tex_heap`.
+            let made = unsafe {
+                host.device.CreatePlacedResource(
+                    &tex_heap,
+                    placement.offset(),
+                    dd,
+                    D3D12_RESOURCE_STATES(
+                        crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
+                    ),
+                    None,
+                    &mut texture,
+                )
+            };
+            match (made, texture) {
+                (Ok(()), Some(t)) => {
+                    crate::host::name(&t, || {
+                        format!("texture {}x{} f{} placed", d.width, d.height, d.format)
+                    });
+                    PLACED_IN_HEAP.set(Some(placement));
+                    return Some(t);
+                }
+                _ => {
+                    crate::placement::unplace(placement);
+                }
+            }
+        }
+    }
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         ..Default::default()

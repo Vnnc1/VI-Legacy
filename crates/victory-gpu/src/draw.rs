@@ -2997,16 +2997,23 @@ impl State {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
                 continue;
             }
-            // The table and what its entries hold (record words).
+            // The table and what its entries hold (record words), using fast
+            // 128-bit folded mix instead of SipHash `DefaultHasher`.
             let key = {
-                use std::hash::{Hash, Hasher};
-                let mut h = std::collections::hash_map::DefaultHasher::new();
+                let fold = |x: u64, y: u64| {
+                    let p = u128::from(x) * u128::from(y);
+                    p as u64 ^ (p >> 64) as u64
+                };
+                let mut h = 0u64;
                 for k in 0..n {
                     let at = table + u64::from(k) * 32;
                     // SAFETY: a descriptor slot in title memory.
-                    unsafe { (at as *const [u32; 3]).read_unaligned() }.hash(&mut h);
+                    let [a, b, c] = unsafe { (at as *const [u32; 3]).read_unaligned() };
+                    let words = u64::from(a) << 32 | u64::from(b);
+                    let first = fold(h ^ words ^ 0x2d35_8dcc_aa6c_78a5, 0x8bb8_4b93_962e_acc9 ^ u64::from(c));
+                    h = fold(first ^ 0x4b33_a62e_d433_d4a3, 0x4d5a_2da5_1de1_aa47 ^ h.rotate_left(23)) ^ first;
                 }
-                (table, n, h.finish())
+                (table, n, h)
             };
             if let Some(&first) = self.fresh_tables.get(&key) {
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {

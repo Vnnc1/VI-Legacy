@@ -162,6 +162,12 @@ pub extern "system" fn XMemVirtualAlloc(
             "XMemVirtualAlloc"
         );
     }
+    if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
+        LOW_RESERVATIONS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((at as usize, size));
+    }
     at
 }
 
@@ -344,6 +350,7 @@ const PAGE: usize = 64 << 10;
 
 struct Section {
     handle: HANDLE,
+    size: usize,
     committed: Box<[AtomicU64]>,
 }
 
@@ -351,8 +358,15 @@ impl Section {
     fn new(handle: HANDLE, pages: usize) -> Section {
         Section {
             handle,
+            size: pages * PAGE,
             committed: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
         }
+    }
+
+    fn any_committed(&self, index: usize) -> bool {
+        self.committed
+            .get(index / 64)
+            .is_some_and(|w| w.load(Ordering::Relaxed) & (1 << (index % 64)) != 0)
     }
 }
 
@@ -459,12 +473,17 @@ fn allocate_physical(n: usize, per: Option<usize>, out: &mut [usize]) -> Option<
     while left > 0 {
         let pages_here = left.min(per);
         let bytes = pages_here * PAGE;
+        // When `VICTORY_PORT_CONSTANTS=1` is enabled, commit sections in the
+        // 128..=256 MiB band (the title's 185 MiB 32-bit graphics heap) so
+        // `ID3D12Device3::OpenExistingHeapFromFileMapping` can open it zero-copy
+        // on RX 580 / Windows 10 without needing `ID3D12Device13`.
+        let sec_commit = on_wine() || (port_on() && (128 * MIB..=256 * MIB).contains(&bytes));
         // SAFETY: plain section creation.
         let handle = unsafe {
             CreateFileMappingW(
                 INVALID_HANDLE_VALUE,
                 std::ptr::null(),
-                PAGE_READWRITE | if on_wine() { SEC_COMMIT } else { SEC_RESERVE },
+                PAGE_READWRITE | if sec_commit { SEC_COMMIT } else { SEC_RESERVE },
                 (bytes as u64 >> 32) as u32,
                 bytes as u32,
                 std::ptr::null(),
@@ -475,7 +494,7 @@ fn allocate_physical(n: usize, per: Option<usize>, out: &mut [usize]) -> Option<
             tracing::warn!(n, made = sections.len(), %error, "XMemAllocatePhysicalPages failed");
             return None;
         }
-        victory_gpu::title_memory_section(handle as usize, bytes as u64, on_wine());
+        victory_gpu::title_memory_section(handle as usize, bytes as u64, sec_commit);
         sections.push((Arc::new(Section::new(handle, pages_here)), pages_here));
         left -= pages_here;
     }
@@ -667,6 +686,79 @@ pub(crate) fn page_window(pages: &[usize], offset: usize, len: usize) -> Option<
     })
 }
 
+static LOW_RESERVATIONS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+fn port_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
+}
+
+fn arrange(physical: &mut Physical, base: usize, pages: &[usize]) {
+    if base >= 1usize << 32 || pages.is_empty() {
+        return;
+    }
+    let Some((first, bytes)) = LOW_RESERVATIONS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .copied()
+        .find(|&(at, len)| at <= base && base.saturating_add(pages.len() * PAGE) <= at + len)
+    else {
+        return;
+    };
+    let Some(section) = pages.first().and_then(|p| physical.pages.get(p)).map(|s| s.section.clone()) else {
+        return;
+    };
+    if section.size < bytes
+        || !pages
+            .iter()
+            .all(|p| physical.pages.get(p).is_some_and(|s| Arc::ptr_eq(&s.section, &section)))
+    {
+        return;
+    }
+    let mapped_in_section = |phys: &Physical, index: usize| {
+        section.any_committed(index)
+            || phys.views.values().any(|(sz, s)| {
+                Arc::ptr_eq(&s.section, &section) && index >= s.index && index < s.index + sz / PAGE
+            })
+    };
+    let mut owner: HashMap<usize, usize> = physical
+        .pages
+        .iter()
+        .filter(|(_, s)| Arc::ptr_eq(&s.section, &section))
+        .map(|(&number, s)| (s.index, number))
+        .collect();
+    let mut moved = 0u64;
+    for (i, number) in pages.iter().enumerate() {
+        let want = (base - first) / PAGE + i;
+        let Some(have) = physical.pages.get(number).map(|s| s.index) else {
+            continue;
+        };
+        if have == want || mapped_in_section(physical, have) || mapped_in_section(physical, want) {
+            continue;
+        }
+        if let Some(other) = owner.get(&want).copied()
+            && let Some(slice) = physical.pages.get_mut(&other)
+        {
+            slice.index = have;
+            owner.insert(have, other);
+        }
+        if let Some(slice) = physical.pages.get_mut(number) {
+            slice.index = want;
+        }
+        owner.insert(want, *number);
+        moved += 1;
+    }
+    if moved > 0 {
+        tracing::info!(
+            at = format_args!("{base:#x}"),
+            pages = pages.len(),
+            moved,
+            "renderer port 1: 32-bit graphics pages arranged in address order"
+        );
+    }
+}
+
 /// Maps `n` pages at `address`, in place of what is mapped there; null
 /// `pages` unmaps. Returns `address`, or null if a page or the host fails.
 pub extern "system" fn XMemMapPhysicalPages(
@@ -687,6 +779,9 @@ pub extern "system" fn XMemMapPhysicalPages(
     }
     // SAFETY: the title passes `n` page numbers.
     let pages = unsafe { std::slice::from_raw_parts(pages, n) };
+    if port_on() {
+        arrange(&mut physical, base, pages);
+    }
     let mut i = 0;
     while i < n {
         let Some(first) = physical.pages.get(&pages[i]).cloned() else {

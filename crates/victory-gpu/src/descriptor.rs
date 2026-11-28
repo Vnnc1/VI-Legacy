@@ -704,6 +704,21 @@ pub(crate) fn make_waiting() {
     }
 }
 
+/// Flushes deferred null descriptor writes across all live shader-visible heaps
+/// once no GPU submissions are in the air (`sweep`).
+#[cfg(windows)]
+pub(crate) fn flush_deferred_nulls() {
+    let heaps = SHADER_HEAPS.lock().unwrap_or_else(|e| e.into_inner());
+    for &(_, _, at) in heaps.iter() {
+        // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
+        // `SHADER_HEAPS`.
+        let heap = unsafe { &*(at as *const Heap) };
+        if let Some(Some(host)) = heap.host.get() {
+            host.flush_deferred_nulls();
+        }
+    }
+}
+
 fn record(handle: u64, view: View) {
     if handle == 0 {
         return;

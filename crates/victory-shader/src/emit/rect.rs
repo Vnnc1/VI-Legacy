@@ -242,7 +242,7 @@ fn build(mut outputs: Vec<SigElement>, ps_inputs: &[SigElement]) -> Result<Vec<u
 }
 
 /// Column `col` of input `id` at vertex `vertex` of the triangle.
-fn load(s: &mut Shader, id: usize, col: u8, vertex: u32) -> V {
+pub(super) fn load(s: &mut Shader, id: usize, col: u8, vertex: u32) -> V {
     let (name, ty) = if s.inputs[id].comp == 9 {
         ("loadInput.f32", s.t.f32)
     } else {

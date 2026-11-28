@@ -159,22 +159,25 @@ pub(crate) fn vram_idle_ms(video_memory: Option<[u64; 4]>) -> u64 {
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (staging
 /// buffers, loose shadows, and the mapped pipeline library), scaled down
-/// when free physical RAM is low. Never returns less than 2,000 ms.
+/// when free physical RAM is low (`VICTORY_WINDOW_IDLE_MS` overrides the cap).
 pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
     const NORMAL_MS: u64 = 10_000;
     const MODERATE_MS: u64 = 5_000;
     const HIGH_MS: u64 = 2_000;
-    let Some(avail) = avail_phys else {
-        return NORMAL_MS;
+    static OVERRIDE: OnceLock<Option<u64>> = OnceLock::new();
+    let cap = *OVERRIDE.get_or_init(|| {
+        std::env::var("VICTORY_WINDOW_IDLE_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(|ms| ms.max(250))
+    });
+    let scaled = match avail_phys {
+        Some(avail) if avail < 2 * GIB => HIGH_MS,
+        Some(avail) if avail < 4 * GIB => MODERATE_MS,
+        _ => NORMAL_MS,
     };
-    if avail < 2 * GIB {
-        HIGH_MS
-    } else if avail < 4 * GIB {
-        MODERATE_MS
-    } else {
-        NORMAL_MS
-    }
+    cap.map_or(scaled, |ms| scaled.min(ms))
 }
 
 /// How many references are held on a host object (its COM count): ours
@@ -199,6 +202,9 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// host copies of textures the title fills).
 /// `VICTORY_SWEEP=0` keeps everything, as before.
 fn sweep() {
+    // Flush any view-heap slots nulled while GPU flights were in the air now
+    // that `submit` verified no flights are running (`!behind`).
+    crate::descriptor::flush_deferred_nulls();
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
     static ON: OnceLock<bool> = OnceLock::new();
@@ -277,7 +283,7 @@ fn trim_spare_chunks() {
         ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
         ALIVE[1].fetch_sub(count, Ordering::Relaxed);
         ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
-        drop(gone);
+        retire(gone);
     }
 }
 
@@ -713,6 +719,20 @@ fn create() -> windows::core::Result<Host> {
         {
             tracing::info!(min = o1.WaveLaneCountMin, max = o1.WaveLaneCountMax, "host wave lanes");
             victory_shader::emit::set_host_max_wave(o1.WaveLaneCountMax);
+            // GCN (the RX 580) runs waves of 64 and nothing else; its
+            // compiler's wave defects are worked around whatever the shader
+            // model (SM 6.6 under the Agility SDK).
+            victory_shader::emit::set_host_wave64_only(o1.WaveLaneCountMin == 64 && o1.WaveLaneCountMax == 64);
+        }
+        // `SV_Barycentrics` is a capability of its own: an RX 580 at SM 6.6
+        // (Agility SDK) still has none.
+        let mut o3 = D3D12_FEATURE_DATA_D3D12_OPTIONS3::default();
+        if device
+            .CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS3, (&raw mut o3).cast(), size_of_val(&o3) as u32)
+            .is_ok()
+        {
+            tracing::info!(barycentrics = o3.BarycentricsSupported.as_bool(), "host barycentrics");
+            victory_shader::emit::set_host_barycentrics(o3.BarycentricsSupported.as_bool());
         }
         for candidate in [D3D_SHADER_MODEL_6_6, D3D_SHADER_MODEL_6_5] {
             let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL {
@@ -1560,8 +1580,10 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
             }
         }
     }
-    // Freed outside the lock.
-    drop(freed);
+    // Retired outside the lock so concurrent flights never fault on freed scratch.
+    if !freed.is_empty() {
+        retire(freed);
+    }
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -2267,7 +2289,7 @@ fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = 
 }
 
 /// Whether anything is in the air.
-fn flying() -> bool {
+pub(crate) fn flying() -> bool {
     if !late() {
         return false;
     }
@@ -6252,12 +6274,53 @@ impl Host {
                 })
         };
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                note_alloc_ok();
+                Some((buffer?, data.cast()))
+            }
             Err(e) => {
+                note_alloc_err(&e, size, "upload");
                 tracing::warn!(error = %e, size, "no upload buffer");
                 None
             }
         }
+    }
+}
+
+/// Consecutive `E_OUTOFMEMORY` failures across host buffer allocations. On 16 GiB
+/// hosts without a hard stop (`VICTORY_OOM_ABORT=0` disables), spinning past 32
+/// consecutive OOMs starves Windows DWM and freezes the desktop.
+static OOM_STREAK: AtomicU32 = AtomicU32::new(0);
+
+fn oom_abort_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_OOM_ABORT").is_none_or(|v| v != "0"))
+}
+
+fn note_alloc_ok() {
+    if OOM_STREAK.load(Ordering::Relaxed) != 0 {
+        OOM_STREAK.store(0, Ordering::Relaxed);
+    }
+}
+
+fn note_alloc_err(err: &windows::core::Error, size: u64, kind: &'static str) {
+    const E_OUTOFMEMORY_HR: i32 = 0x8007_000Eu32 as i32;
+    if err.code().0 != E_OUTOFMEMORY_HR {
+        return;
+    }
+    trim_spare_chunks();
+    crate::shadow::let_go_idle();
+    crate::texture::let_go_idle();
+    crate::resource::let_go_idle();
+    let streak = OOM_STREAK.fetch_add(1, Ordering::Relaxed) + 1;
+    if oom_abort_on() && streak >= 32 {
+        tracing::error!(
+            streak,
+            size,
+            kind,
+            "32 consecutive D3D12 out-of-memory failures (VICTORY_OOM_ABORT): exiting cleanly before Windows freezes"
+        );
+        std::process::exit(137);
     }
 }
 
@@ -6824,8 +6887,12 @@ impl Host {
                 })
         };
         match made {
-            Ok(()) => Some((buffer?, data.cast())),
+            Ok(()) => {
+                note_alloc_ok();
+                Some((buffer?, data.cast()))
+            }
             Err(e) => {
+                note_alloc_err(&e, size, "shared");
                 tracing::warn!(error = %e, size, "no shared buffer");
                 None
             }
@@ -6868,8 +6935,12 @@ impl Host {
             )
         };
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                note_alloc_ok();
+                buffer
+            }
             Err(e) => {
+                note_alloc_err(&e, size, "uav");
                 tracing::warn!(error = %e, size, "no unordered-access buffer");
                 None
             }

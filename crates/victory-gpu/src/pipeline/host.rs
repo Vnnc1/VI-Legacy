@@ -635,12 +635,36 @@ impl HostPipeline {
                 Err(e) => tracing::warn!(error = %e, ?shaders, "no rectangle geometry stage"),
             }
         }
+        // A pixel shader translated with triangle inputs (a host without
+        // barycentrics, `victory_shader::emit::triangle_inputs_gs`) takes
+        // its exact barycentrics and corner values from a geometry stage
+        // behind the vertex shader. After ITzNomadic/VIctory and
+        // DanShag/deVIant (GPL-3.0-or-later).
+        let mut tri_gs = None;
+        if rect_gs.is_none()
+            && let Some(ps) = stages.get(1).and_then(|(s, _)| s.translated())
+            && victory_shader::emit::needs_triangle_inputs(&ps.host.dxil)
+        {
+            if g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE || g.topology.0 == QUADS {
+                let vs = &stages[0].0.translated()?.host.dxil;
+                match victory_shader::emit::triangle_inputs_gs(vs, &ps.host.dxil) {
+                    Ok(gs) => tri_gs = gs,
+                    Err(e) => tracing::warn!(error = %e, ?shaders, "no triangle geometry stage"),
+                }
+            } else {
+                static ONCE: std::sync::Once = std::sync::Once::new();
+                ONCE.call_once(|| {
+                    tracing::warn!(topology = g.topology.0, "a pixel shader with triangle inputs drawn without triangles")
+                });
+            }
+        }
+        let gs = rect_gs.as_ref().or(tri_gs.as_ref());
         let mut desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: a borrowed pointer the description never releases.
             pRootSignature: unsafe { std::mem::transmute_copy(&root) },
             VS: code(0),
             PS: code(1),
-            GS: rect_gs.as_ref().map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
+            GS: gs.map_or(D3D12_SHADER_BYTECODE::default(), |gs| {
                 D3D12_SHADER_BYTECODE {
                     pShaderBytecode: gs.as_ptr().cast(),
                     BytecodeLength: gs.len(),
@@ -695,7 +719,10 @@ impl HostPipeline {
                 || unsafe { host.device.CreateGraphicsPipelineState(desc) },
             )
         };
-        let mut made = make(&desc, &name(rect_gs.as_ref()));
+        let mut made = make(&desc, &name(gs));
+        if made.is_err() && tri_gs.is_some() {
+            tracing::warn!(?shaders, "host pipeline refused with the triangle geometry stage");
+        }
         if made.is_err() && rect_gs.is_some() {
             // The host refused the geometry stage: once more without it.
             tracing::warn!(?shaders, "host pipeline refused with the rectangle geometry stage");
@@ -807,12 +834,34 @@ impl HostPipeline {
             .map_or(&[][..], |s| &s.translated().host.dxil[..]);
         let depth_bounds = g.depth_bounds && host.depth_bounds();
         let rasterizer = host_rasterizer(&g.rasterizer, host);
+        // Triangle inputs of the pixel shader (no host barycentrics): the
+        // geometry stage behind the emulated mesh's vertex stage.
+        let tri_gs = if !ps_dxil_slice.is_empty() && victory_shader::emit::needs_triangle_inputs(ps_dxil_slice) {
+            match victory_shader::emit::triangle_inputs_gs(vs_dxil, ps_dxil_slice) {
+                Ok(gs) => gs,
+                Err(e) => {
+                    tracing::warn!(error = %e, ?shaders, "no triangle geometry stage for an emulated mesh pipeline");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let tri_gs_slice = tri_gs.as_deref().unwrap_or(&[]);
         let gfx_desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
             // SAFETY: borrowed pointer, never released by the description.
             pRootSignature: unsafe { std::mem::transmute_copy(&gfx_root) },
             VS: D3D12_SHADER_BYTECODE {
                 pShaderBytecode: vs_dxil.as_ptr().cast(),
                 BytecodeLength: vs_dxil.len(),
+            },
+            GS: if tri_gs_slice.is_empty() {
+                D3D12_SHADER_BYTECODE::default()
+            } else {
+                D3D12_SHADER_BYTECODE {
+                    pShaderBytecode: tri_gs_slice.as_ptr().cast(),
+                    BytecodeLength: tri_gs_slice.len(),
+                }
             },
             PS: if ps_dxil_slice.is_empty() {
                 D3D12_SHADER_BYTECODE::default()
@@ -837,7 +886,11 @@ impl HostPipeline {
         let gfx_name = super::library::name(
             "mesh-emul-gfx",
             &gfx_root_blob,
-            &[vs_dxil, ps_dxil_slice],
+            &if tri_gs_slice.is_empty() {
+                vec![&vs_dxil[..], ps_dxil_slice]
+            } else {
+                vec![&vs_dxil[..], ps_dxil_slice, tri_gs_slice]
+            },
             &state,
         );
         let gfx_made = if depth_bounds {

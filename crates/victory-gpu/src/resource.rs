@@ -1589,7 +1589,10 @@ pub(crate) fn room() -> bool {
     let filled = KINDS[1].load(Relaxed);
     let video = crate::host::host().and_then(|h| h.video_memory());
     let floor = video.map_or(FLOOR, |[budget, ..]| (budget / 4).min(FLOOR));
-    if filled >= floor && (commit_short(100) || ram_short(100)) {
+    let shared_high = video.is_some_and(|[_, _, shared_budget, shared_used]| {
+        shared_budget > 0 && u128::from(shared_used) * 100 >= u128::from(shared_budget) * 82
+    });
+    if shared_high || (filled >= floor && (commit_short(100) || ram_short(100))) {
         COMMIT_SHORT[0].fetch_add(1, Relaxed);
         return false;
     }

@@ -21,6 +21,10 @@ clap.workspace = true
 walkdir.workspace = true
 
 [features]
+# The D3D12 Agility SDK runtime beside the executable (src/agility.rs): SM 6.6
+# on Windows 10 (an RX 580 gets it there). The executable then needs a
+# `D3D12\D3D12Core.dll` beside it, or D3D12 refuses to make a device.
+agility = []
 # Debug-level logs and the debugging switches (frame capture, stack dumps,
 # the host debug layer, scripted keys). Off in a plain release build.
 diagnostics = [

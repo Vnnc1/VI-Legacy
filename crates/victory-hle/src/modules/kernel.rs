@@ -259,6 +259,17 @@ pub extern "C" fn _invalid_parameter_noinfo_noreturn() -> ! {
 /// reports the crash first; the title still gets its own back.
 static TITLE_FILTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
+/// The title's vectored exception handlers go behind ours, whatever `first`
+/// asks: ours emulate the console CPU's instructions this one lacks
+/// (`monitorx`, `mwaitx`, `clzero`...), which the title's code runs all
+/// along. A title handler in front saw them first: the movie library's
+/// (the only title module that registers one) took an emulated `monitorx`
+/// for a crash right after the window opened (2026-11-28).
+pub extern "system" fn AddVectoredExceptionHandler(first: u32, handler: usize) -> *mut c_void {
+    let _ = first;
+    host::add_vectored_exception_handler_last(handler)
+}
+
 pub extern "system" fn SetUnhandledExceptionFilter(filter: usize) -> usize {
     host::set_unhandled_exception_filter(report_unhandled);
     TITLE_FILTER.swap(filter, std::sync::atomic::Ordering::AcqRel)
@@ -382,6 +393,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(_invalid_parameter_noinfo_noreturn),
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
+            hle_export!(AddVectoredExceptionHandler),
         ],
     }
 }
@@ -486,6 +498,17 @@ mod host {
         unsafe { TerminateProcess(process, code) }
     }
 
+    /// Registers the title's vectored handler last in the process's list.
+    pub(super) fn add_vectored_exception_handler_last(handler: usize) -> *mut c_void {
+        // SAFETY: the title's handler, of the system's handler type.
+        unsafe {
+            windows_sys::Win32::System::Diagnostics::Debug::AddVectoredExceptionHandler(
+                0,
+                std::mem::transmute::<usize, windows_sys::Win32::System::Diagnostics::Debug::PVECTORED_EXCEPTION_HANDLER>(handler),
+            )
+        }
+    }
+
     pub(super) fn set_unhandled_exception_filter(filter: extern "system" fn(*const c_void) -> i32) {
         // SAFETY: our filter takes the exception pointers as an opaque pointer.
         unsafe {
@@ -552,6 +575,10 @@ mod host {
     }
 
     pub(super) fn set_last_error(_: u32) {}
+
+    pub(super) fn add_vectored_exception_handler_last(_: usize) -> *mut c_void {
+        std::ptr::null_mut()
+    }
 
     pub(super) fn load_library_ex_w(_: *const u16, _: *mut c_void, _: u32) -> *mut c_void {
         std::ptr::null_mut()

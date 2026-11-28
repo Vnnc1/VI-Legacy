@@ -678,9 +678,11 @@ impl Host {
 /// A vertex shader that feeds `ps`'s inputs (zeros) and a position.
 pub fn stub_vs(ps: &HostShader) -> Result<HostShader, String> {
     let inputs = sig(&ps.dxil, FourCC::ISG1)?;
+    // Triangle inputs come from the geometry stage (`triangle_inputs_gs`),
+    // not from the vertex shader.
     let mut outputs: Vec<SigElement> = inputs
         .into_iter()
-        .filter(|e| matches!(e.kind, 0 | 3 | 6 | 7))
+        .filter(|e| matches!(e.kind, 0 | 3 | 6 | 7) && !super::triangle::generated(e))
         .collect();
     if !outputs.iter().any(|e| e.kind == 3) {
         let row = outputs

@@ -360,6 +360,8 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // an instruction of the console's CPU this one lacks: emulated, the title goes on
     // SAFETY: the system passes valid exception pointers.
     if unsafe { (*(*info).ExceptionRecord).ExceptionCode } == EXCEPTION_ILLEGAL_INSTRUCTION {
+        // SAFETY: as above.
+        LAST_ILLEGAL.store(unsafe { (*(*info).ContextRecord).Rip } as usize, std::sync::atomic::Ordering::Relaxed);
         // SAFETY: the faulting thread's context, for the exception being dispatched.
         let r = unsafe { crate::console_insn::emulate(&mut *(*info).ContextRecord) };
         if r != 0 {
@@ -384,9 +386,21 @@ unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
+    // SAFETY: the system passes valid exception pointers.
+    let (code, rip) = unsafe { ((*(*info).ExceptionRecord).ExceptionCode, (*(*info).ContextRecord).Rip as usize) };
+    if code == EXCEPTION_ILLEGAL_INSTRUCTION {
+        let seen = LAST_ILLEGAL.load(std::sync::atomic::Ordering::Relaxed);
+        eprintln!(
+            "VItoriaBr: the vectored handler {} this illegal instruction (last seen {seen:#x}, here {rip:#x})",
+            if seen == rip { "saw" } else { "did not see" }
+        );
+    }
     // SAFETY: forwarded from the caller.
     unsafe { report("unhandled exception", info, true) };
 }
+
+/// The last illegal instruction's address the vectored handler was given.
+static LAST_ILLEGAL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// The bytes at `at` as hex, as many as the longest x86 instruction (15),
 /// but none past the end of `at`'s page: the next page may not be mapped.

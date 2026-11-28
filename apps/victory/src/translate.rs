@@ -294,6 +294,13 @@ pub fn run(
              VICTORY_SM65_BARYCENTRICS=1 keeps them exact)"
         );
     }
+    let emulated = victory_shader::emit::sm65_image_atomic64_emulations();
+    if emulated > 0 {
+        println!(
+            "             {emulated} 64-bit image atomics emulated for SM 6.5 by a read and a write \
+             (not atomic; on with VICTORY_SM65_IMAGE_ATOMIC64=1)"
+        );
+    }
     #[cfg(windows)]
     if warm_cache {
         let (hits, misses) = victory_hle::modules::d3d12x::shader_cache_counts();
@@ -401,6 +408,9 @@ fn translate(
             t.lines.push(format!("{}  duplicate", example()));
         }
         return;
+    }
+    if emit::gcn_compiler_refuses(&hash) {
+        return t.fail("a program the host's GCN compiler crashes on (VICTORY_GCN_SKIP=0 tries it)".into(), example);
     }
     let programs = match native_programs(dxil) {
         Ok(p) => p,
@@ -591,7 +601,16 @@ fn check(
             HwStage::Vs => h.pipeline(&shader, stub_ps).map(drop),
             HwStage::Cs => h.compute_pipeline(&shader).map(drop),
             HwStage::Ms => h.mesh_pipeline(&shader, stub_ps).map(drop),
-            _ => host::stub_vs(&shader).and_then(|vs| h.pipeline(&vs, &shader).map(drop)),
+            // A pixel shader with triangle inputs gets its geometry stage
+            // (hosts without barycentrics, `emit::triangle_inputs_gs`).
+            _ => host::stub_vs(&shader).and_then(|vs| {
+                if !emit::needs_triangle_inputs(&shader.dxil) {
+                    return h.pipeline(&vs, &shader).map(drop);
+                }
+                let gs = emit::triangle_inputs_gs(&vs.dxil, &shader.dxil).map_err(|e| e.to_string())?;
+                let root = h.root_signature(&vs, &shader)?;
+                h.pipeline_with_gs(&root, &vs.dxil, gs.as_deref(), &shader.dxil).map(drop)
+            }),
         };
         match made {
             Ok(()) => {

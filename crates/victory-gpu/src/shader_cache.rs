@@ -101,6 +101,23 @@ fn build() -> &'static [u8; 32] {
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         if victory_shader::emit::host_shader_model() < 0x66 {
             bytes.extend_from_slice(b":sm65-bary-v2");
+        } else {
+            // At SM 6.6 these follow the device, not the shader model (an
+            // RX 580 under the Agility SDK has neither barycentrics nor more
+            // than waves of 64). SM 6.5 keys stay as they were.
+            // v2: no `WaveSize` a wave64-only host cannot run.
+            bytes.extend_from_slice(b":sm66-caps-v2");
+            bytes.push(u8::from(victory_shader::emit::host_barycentrics()));
+            bytes.push(u8::from(victory_shader::emit::host_wave64_only()));
+        }
+        // Pixel shaders with triangle inputs (exact barycentrics from a
+        // geometry stage, `victory_shader::emit::triangle_inputs_gs`) on a
+        // host without barycentrics; `VICTORY_TRIANGLE_INPUTS=0` keeps the
+        // old approximated translations and their keys.
+        if !victory_shader::emit::host_barycentrics()
+            && std::env::var_os("VICTORY_TRIANGLE_INPUTS").is_none_or(|v| v != "0")
+        {
+            bytes.extend_from_slice(b":triangle-inputs-v1");
         }
         *blake3::hash(&bytes).as_bytes()
     })
@@ -160,6 +177,10 @@ pub fn store_host_shader(container: &[u8], shader: &HostShader) -> Result<bool, 
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    let hash = blake3::hash(container).to_hex();
+    if victory_shader::emit::gcn_compiler_refuses(&hash[..16]) {
+        return Err("a program the host's GCN compiler crashes on (VICTORY_GCN_SKIP=0 tries it)".into());
+    }
     let translate = |c: &[u8]| {
         let shader = victory_shader::emit::translate(c).map_err(|e| e.to_string());
         if victory_shader::emit::sm65_barycentric_approximations() > 0 {

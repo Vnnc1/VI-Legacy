@@ -95,6 +95,7 @@ mod rect;
 mod sampler;
 mod shader;
 mod threading;
+mod triangle;
 #[cfg(windows)]
 pub mod validator;
 #[cfg(all(test, windows))]
@@ -119,8 +120,10 @@ pub use shader::{
     MESH_VTX_CAP_DWORDS, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_MESH_CTRL,
     SLOT_MESH_IDX, SLOT_MESH_VTX, SLOT_STRIDES, SLOT_STRIDES_COUNT, SLOT_VIEW_BYTES, SLOT_VIEWS,
     SLOT_VIEWS_COUNT, USER_DATA_SPACE, USER_MEMORY_BASE, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
-    host_shader_model, set_host_shader_model, set_view_heap_limit, view_heap_limit,
+    host_barycentrics, host_shader_model, host_wave64_only, set_host_barycentrics,
+    set_host_shader_model, set_host_wave64_only, set_view_heap_limit, view_heap_limit,
 };
+pub use triangle::{needs_triangle_inputs, triangle_inputs_gs, with_triangle_inputs};
 
 /// The loop limit without an override: 4096.
 pub const DEFAULT_LOOP_LIMIT: u32 = lower::LOOP_LIMIT;
@@ -185,6 +188,35 @@ pub fn group_sync() -> u8 {
 /// keeps them exact).
 pub fn sm65_barycentric_approximations() -> u64 {
     lower::SM65_BARYCENTRICS_APPROXIMATED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Programs AMD's GCN compiler (`amdxc64.dll`, driver 31.0.21924.61 on an
+/// RX 580) crashes on when it makes their pipeline, at SM 6.5 and at SM 6.6
+/// alike, by the first 16 hex digits of their container's BLAKE3 (as the
+/// logs name shaders). Found by bisecting a whole translation of the title's
+/// shaders (2026-11-28). A crash there costs the whole process outside the
+/// pipeline workers, so these are refused before the driver sees them.
+const GCN_COMPILER_CRASHES: &[&str] = &[
+    // A breakable-glass alpha prepass pixel program.
+    "cad3ecfdcdcf2a7d",
+];
+
+/// Whether the program whose container hash is `hash` (16 hex digits) is
+/// one the host's compiler crashes on: on a wave64-only GCN host only, and
+/// unless `VICTORY_GCN_SKIP=0`.
+pub fn gcn_compiler_refuses(hash: &str) -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    host_wave64_only()
+        && GCN_COMPILER_CRASHES.contains(&hash)
+        && *ON.get_or_init(|| std::env::var_os("VICTORY_GCN_SKIP").is_none_or(|v| v != "0"))
+}
+
+/// How many 64-bit image atomics translations so far emulated for SM 6.5 by
+/// a read, the operation and a write (not atomic;
+/// only with `VICTORY_SM65_IMAGE_ATOMIC64=1`; by default those programs are
+/// refused).
+pub fn sm65_image_atomic64_emulations() -> u64 {
+    lower::SM65_IMAGE_ATOMIC64_EMULATED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Part of the translation: the shader cache keys on it (`victory-gpu`'s
@@ -339,7 +371,16 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
-    let original = emit_program(c, native, p, st, io, res);
+    let mut original = emit_program(c, native, p, st, io, res);
+    // Triangle inputs that do not fit the pixel shader's 32 input registers:
+    // this program keeps the approximated barycentrics it had before, rather
+    // than being refused (72 of the title's pixel programs, 2026-11-28).
+    if matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == triangle::NO_ROOM)
+        && triangle::enabled()
+    {
+        lower::take_needs();
+        original = triangle::without_triangle_inputs(|| emit_program(c, native, p, st, io, res));
+    }
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
     // lane runs: once more with its early-outs left out
@@ -608,11 +649,12 @@ fn emit_program(
     let pixel = native.stage == HwStage::Ps;
     let mut inputs = sig(FourCC::ISG1)?;
     if pixel
-        && host_shader_model() < 0x66
+        && !host_barycentrics()
         && std::env::var_os("VICTORY_SM65_BARYCENTRICS").is_none_or(|v| v != "1")
     {
-        // Pre-SM 6.6 / Polaris D3D12 devices (`BarycentricsSupported = FALSE`)
-        // reject `CreateGraphicsPipelineState` with `E_INVALIDARG` whenever a
+        // Devices without `SV_Barycentrics` (`BarycentricsSupported = FALSE`:
+        // Polaris, at SM 6.5 or at SM 6.6 under the Agility SDK) reject
+        // `CreateGraphicsPipelineState` with `E_INVALIDARG` whenever a
         // pixel shader's input signature declares `SV_Barycentrics` (kind 28).
         inputs.retain(|e| e.kind != 28);
     }
@@ -701,6 +743,68 @@ fn emit_program(
         root_indexed_views: res.root_indexed_views.clone(),
     };
     Ok((shader, wave_size))
+}
+
+/// The title's vertex output interpolation lives in PSV0. A float packed
+/// beside an integer can be explicitly constant, as can a float on its own.
+/// OSG1 supplies the physical rows and columns used to match both tables.
+/// After ITzNomadic/VIctory and DanShag/deVIant (GPL-3.0-or-later).
+fn vertex_output_interpolation(
+    mut data: &[u8],
+    outputs: &mut [container::SigElement],
+) -> Result<(), ShaderError> {
+    const TRUNCATED: ShaderError =
+        ShaderError::Malformed("truncated vertex pipeline validation data");
+    fn take<'a>(data: &mut &'a [u8], len: usize) -> Result<&'a [u8], ShaderError> {
+        let (head, tail) = data.split_at_checked(len).ok_or(TRUNCATED)?;
+        *data = tail;
+        Ok(head)
+    }
+    fn size(data: &mut &[u8]) -> Result<usize, ShaderError> {
+        Ok(u32::from_le_bytes(take(data, 4)?.try_into().unwrap()) as usize)
+    }
+    let info_size = size(&mut data)?;
+    let info = take(&mut data, info_size)?;
+    // PSVRuntimeInfo0 has no signature. PSVRuntimeInfo1 and later share
+    // these stage and signature count fields.
+    if info.len() < 36 || info[24] != 1 || info[29] == 0 {
+        return Ok(());
+    }
+    let resources = size(&mut data)?;
+    if resources != 0 {
+        let stride = size(&mut data)?;
+        take(&mut data, resources.checked_mul(stride).ok_or(TRUNCATED)?)?;
+    }
+    let strings = size(&mut data)?;
+    take(&mut data, strings)?;
+    let indices = size(&mut data)?;
+    take(&mut data, indices.checked_mul(4).ok_or(TRUNCATED)?)?;
+    let stride = size(&mut data)?;
+    if stride < 16 {
+        return Err(TRUNCATED);
+    }
+    let count = usize::from(info[28]) + usize::from(info[29]);
+    let elements = take(&mut data, count.checked_mul(stride).ok_or(TRUNCATED)?)?;
+    for record in elements.chunks_exact(stride).skip(usize::from(info[28])) {
+        let packed = record[10];
+        if packed & 0x40 == 0 {
+            continue;
+        }
+        if record[13] > 7 {
+            return Err(ShaderError::Malformed("invalid vertex output interpolation"));
+        }
+        let first = u32::from(record[9]);
+        let rows = first..first + u32::from(record[8]);
+        for output in outputs.iter_mut().filter(|e| {
+            e.row.is_some_and(|r| rows.contains(&r))
+                && e.col == ((packed >> 4) & 3)
+                && e.cols == (packed & 15)
+                && e.kind == record[11]
+        }) {
+            output.interp = record[13];
+        }
+    }
+    Ok(())
 }
 
 /// The rows of an `ISG1`/`OSG1` part.
@@ -1513,32 +1617,60 @@ mod atomic_tests {
                 v.validate(&mut shader.dxil.clone()).unwrap();
             }
 
-            let sm65_res = shader::with_test_shader_model(0x65, || {
-                emit(
-                    &Container::parse(&bytes).unwrap(),
-                    &native,
-                    &p,
-                    &structure::structure(&p).unwrap(),
-                    &io::raise(&p, &native).unwrap(),
-                    &resource::track(&p, &native.layout, native.stage, None).unwrap(),
-                )
+            // (the emulation turned on, as `VICTORY_SM65_IMAGE_ATOMIC64=1` does)
+            let sm65_res = lower::TEST_SM65_IMAGE_ATOMIC64.with(|c| {
+                c.set(Some(true));
+                let r = shader::with_test_shader_model(0x65, || {
+                    emit(
+                        &Container::parse(&bytes).unwrap(),
+                        &native,
+                        &p,
+                        &structure::structure(&p).unwrap(),
+                        &io::raise(&p, &native).unwrap(),
+                        &resource::track(&p, &native.layout, native.stage, None).unwrap(),
+                    )
+                });
+                c.set(None);
+                r
             });
+            // SM 6.5: a 64-bit atomic is emulated by a read, the operation
+            // and a write of the texel's two dwords (no 64-bit typed atomics
+            // declared) when turned on, else refused (the default).
+            let mut sm65_dxil = sm65_res.unwrap().dxil;
             if wide {
+                let container = Container::parse(&sm65_dxil).unwrap();
+                let features = u64::from_le_bytes(
+                    container.part(FourCC::SFI0).unwrap().data.try_into().unwrap(),
+                );
+                assert_eq!(features & 0x1040_0000, 0, "no 64-bit typed or heap atomics on SM 6.5");
+                let refused = lower::TEST_SM65_IMAGE_ATOMIC64.with(|c| {
+                    c.set(Some(false));
+                    let r = shader::with_test_shader_model(0x65, || {
+                        emit(
+                            &Container::parse(&bytes).unwrap(),
+                            &native,
+                            &p,
+                            &structure::structure(&p).unwrap(),
+                            &io::raise(&p, &native).unwrap(),
+                            &resource::track(&p, &native.layout, native.stage, None).unwrap(),
+                        )
+                    });
+                    c.set(None);
+                    r
+                });
                 assert!(matches!(
-                    sm65_res,
+                    refused,
                     Err(ShaderError::Unsupported {
                         what: "a 64-bit image atomic on SM 6.5",
                         ..
                     })
                 ));
-            } else {
-                let mut sm65_dxil = sm65_res.unwrap().dxil;
-                #[cfg(windows)]
-                if let Ok(mut v) =
-                    validator::Validator::load(validator::Validator::default_path().as_deref())
-                {
-                    v.validate(&mut sm65_dxil).unwrap();
-                }
+            }
+            #[cfg(windows)]
+            if let Ok(mut v) =
+                validator::Validator::load(validator::Validator::default_path().as_deref())
+            {
+                v.validate(&mut sm65_dxil).unwrap();
             }
         }
     }

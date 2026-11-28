@@ -90,7 +90,22 @@ pub(crate) struct HostHeap {
     /// other memory there makes stale, and which to look at again when the
     /// runtime maps, unmaps or writes memory ([`remapped`]).
     placed: Mutex<Spans>,
+    /// Last descriptor class written into each view-heap slot (`KIND_*`), so
+    /// nulling a slot whose resource was already released preserves its SRV/UAV
+    /// dimension instead of clobbering buffer or 3D-UAV slots with a 2D texture SRD.
+    slot_kind: Mutex<Vec<u8>>,
+    /// Title heap slots nulled while GPU flights were in the air: their old
+    /// resources stay alive in `RETIRED` and the shader-visible descriptor is
+    /// overwritten only once flights settle (`flush_deferred_nulls`).
+    deferred_nulls: Mutex<Vec<u32>>,
 }
+
+const KIND_TEX2D_SRV: u8 = 0;
+const KIND_BUF_SRV: u8 = 1;
+const KIND_BUF_UAV: u8 = 2;
+const KIND_CBV: u8 = 3;
+const KIND_TEX_SRV_BASE: u8 = 8;
+const KIND_TEX_UAV_BASE: u8 = 24;
 
 /// Title memory by the placed texture views that describe it: per span of
 /// memory (its start, its end) the title slots holding a view of a
@@ -735,6 +750,8 @@ impl HostHeap {
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
             placed: Mutex::default(),
+            slot_kind: Mutex::new(vec![KIND_TEX2D_SRV; if sampler { 0 } else { (count + extra) as usize }]),
+            deferred_nulls: Mutex::default(),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -1010,7 +1027,9 @@ impl HostHeap {
     }
 
     /// Makes host slot `index` null again, as it is before its view is
-    /// made: a null view of the kind it held.
+    /// made: a null view of the kind it held. While GPU flights are in the
+    /// air, defers overwriting the shader-visible descriptor until flights
+    /// settle (`flush_deferred_nulls`) while retiring the old resource safely.
     fn unmake(&self, made: &mut [u64], index: u32) {
         let Some(key) = made.get_mut(index as usize).map(std::mem::take) else {
             return;
@@ -1018,11 +1037,65 @@ impl HostHeap {
         if key == 0 {
             return;
         }
+        if !self.sampler && crate::host::flying() {
+            self.deferred_nulls
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(index);
+            self.keep(index, None);
+            return;
+        }
         match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => null_for(&view, self.cpu(index)),
-            None => null_view(self.cpu(index)),
+            Some(view) => {
+                self.note_kind(index, view_slot_kind(&view));
+                null_for(&view, self.cpu(index));
+            }
+            None => null_by_kind(self.kind_of(index), self.cpu(index)),
         }
         self.keep(index, None);
+    }
+
+    /// Writes typed null descriptors for title slots that were unmade while
+    /// GPU flights were in the air and have not been remade since.
+    pub(crate) fn flush_deferred_nulls(&self) {
+        if self.sampler {
+            return;
+        }
+        let pending = {
+            let mut list = self.deferred_nulls.lock().unwrap_or_else(|e| e.into_inner());
+            if list.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *list)
+        };
+        let made = self.made.lock().unwrap_or_else(|e| e.into_inner());
+        for index in pending {
+            if made.get(index as usize).copied() == Some(0) {
+                null_by_kind(self.kind_of(index), self.cpu(index));
+            }
+        }
+    }
+
+    fn note_kind(&self, index: u32, kind: u8) {
+        if self.sampler {
+            return;
+        }
+        let mut kinds = self.slot_kind.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slot) = kinds.get_mut(index as usize) {
+            *slot = kind;
+        }
+    }
+
+    fn kind_of(&self, index: u32) -> u8 {
+        if self.sampler {
+            return KIND_TEX2D_SRV;
+        }
+        self.slot_kind
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(index as usize)
+            .copied()
+            .unwrap_or(KIND_TEX2D_SRV)
     }
 
     /// Title slot `index` is a table's ([`HostHeap::tabled`]). `read`: a
@@ -1269,19 +1342,21 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) from `view`; a null view if the
     /// host cannot.
     pub(crate) fn make_at(&self, index: u32, view: &View) {
+        self.note_kind(index, view_slot_kind(view));
         let kept = make(view, self.cpu(index));
-        if kept.is_none() {
+        if kept.is_none() && !self.sampler {
             null_for(view, self.cpu(index));
         }
         self.keep(index, kept.flatten());
     }
 
-    /// Makes slot `index` read nothing: a null view, or a plain sampler.
+    /// Makes slot `index` read nothing: a null view of its last descriptor
+    /// class, or a plain sampler.
     pub(crate) fn make_null(&self, index: u32) {
         if self.sampler {
             self.null_sampler(index);
         } else {
-            null_view(self.cpu(index));
+            null_by_kind(self.kind_of(index), self.cpu(index));
         }
         self.keep(index, None);
     }
@@ -1323,12 +1398,14 @@ impl HostHeap {
             host.device
                 .CreateShaderResourceView(buffer, Some(&desc), self.cpu(index))
         };
+        self.note_kind(index, KIND_BUF_SRV);
         self.keep(index, Some(buffer.clone()));
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
     /// zeros.
     pub(crate) fn null_raw_at(&self, index: u32) {
+        self.note_kind(index, KIND_BUF_SRV);
         null_buffer_view(self.cpu(index));
         self.keep(index, None);
     }
@@ -1362,12 +1439,14 @@ impl HostHeap {
                 self.cpu(index),
             )
         };
+        self.note_kind(index, KIND_BUF_UAV);
         self.keep(index, Some(buffer.clone()));
     }
 
     /// Makes slot `index` (a dynamic one) a raw unordered access view of
     /// nothing: reads give zeros, writes are dropped.
     pub(crate) fn null_raw_uav_at(&self, index: u32) {
+        self.note_kind(index, KIND_BUF_UAV);
         self.keep(index, None);
         let Some(host) = host() else { return };
         let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
@@ -1404,6 +1483,7 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a constant buffer view of host
     /// memory (the list's own, which it holds).
     pub(crate) fn constant_at(&self, index: u32, gpu: u64, size: u32) {
+        self.note_kind(index, KIND_CBV);
         self.keep(index, None);
         let Some(host) = host() else { return };
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
@@ -1452,8 +1532,7 @@ impl HostHeap {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
             if made[index as usize] != 0 {
-                made[index as usize] = 0;
-                self.make_null(index);
+                self.unmake(&mut made, index);
                 let _ = self.note_buffer(index, None, false);
             } else if for_draw {
                 // Left for later and stale since: out of the sets and the stride table.
@@ -1495,13 +1574,21 @@ impl HostHeap {
                 return Some(view);
             }
             made[index as usize] = if later { 0 } else { key };
+            self.note_kind(index, view_slot_kind(&view));
             let kept = if later {
                 None
             } else {
                 make(&view, self.cpu(index))
             };
             if kept.is_none() && !self.sampler {
-                null_for(&view, self.cpu(index));
+                if later && crate::host::flying() {
+                    self.deferred_nulls
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(index);
+                } else {
+                    null_for(&view, self.cpu(index));
+                }
             }
             self.keep(index, kept.flatten());
         }
@@ -2466,6 +2553,87 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
 }
 
+/// Compact descriptor class code (`KIND_*`) for `view`, used so `unmake` /
+/// `make_null` can emit a matching typed null descriptor even after the viewed
+/// resource has been released.
+fn view_slot_kind(view: &View) -> u8 {
+    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
+    match view {
+        View::Unordered(r, _, desc) => {
+            if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) {
+                KIND_BUF_UAV
+            } else {
+                KIND_TEX_UAV_BASE + desc.map_or(0, |d| d[1].min(11) as u8)
+            }
+        }
+        View::Placed(true, resource, desc) => {
+            if resource[0] == 1 {
+                KIND_BUF_UAV
+            } else {
+                KIND_TEX_UAV_BASE + desc[1].min(11) as u8
+            }
+        }
+        View::Shader(r, desc) if is_buffer(r) || desc.is_some_and(|d| d[1] == 1) => KIND_BUF_SRV,
+        View::Placed(false, resource, _) if resource[0] == 1 => KIND_BUF_SRV,
+        View::Shader(_, Some(desc)) if (2..=10).contains(&desc[1]) => {
+            KIND_TEX_SRV_BASE + desc[1] as u8
+        }
+        View::Placed(false, _, desc) if (2..=10).contains(&desc[1]) => {
+            KIND_TEX_SRV_BASE + desc[1] as u8
+        }
+        View::Constant(..) => KIND_CBV,
+        _ => KIND_TEX2D_SRV,
+    }
+}
+
+/// Emits a typed null descriptor matching `kind` (`KIND_*`) into `at`.
+fn null_by_kind(kind: u8, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
+    match kind {
+        KIND_BUF_SRV => null_buffer_view(at),
+        KIND_BUF_UAV => {
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                ..Default::default()
+            };
+            // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+            unsafe {
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&desc),
+                    at,
+                )
+            };
+        }
+        KIND_CBV => {
+            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC::default();
+            // SAFETY: a slot of our heap; a zero location makes a null view.
+            unsafe { host.device.CreateConstantBufferView(Some(&desc), at) };
+        }
+        k if (KIND_TEX_SRV_BASE + 2..=KIND_TEX_SRV_BASE + 10).contains(&k) => {
+            let mut w = [0u32; 10];
+            w[1] = u32::from(k - KIND_TEX_SRV_BASE);
+            null_like(&w, at);
+        }
+        k if (KIND_TEX_UAV_BASE..=KIND_TEX_UAV_BASE + 11).contains(&k) => {
+            let dim = (k > KIND_TEX_UAV_BASE).then(|| u32::from(k - KIND_TEX_UAV_BASE));
+            let desc = null_uav_desc(dim);
+            // SAFETY: a slot of our heap; a null resource is allowed with a desc.
+            unsafe {
+                host.device.CreateUnorderedAccessView(
+                    None::<&ID3D12Resource>,
+                    None::<&ID3D12Resource>,
+                    Some(&desc),
+                    at,
+                )
+            };
+        }
+        _ => null_view(at),
+    }
+}
+
 /// A null view of the kind `view` is, for a slot whose view the host
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
@@ -2986,5 +3154,29 @@ mod tests {
         // The only free slots are now 10..14, straddling the cursor at 12.
         heap.release(base + 10, 2);
         assert_eq!(heap.dynamic(4), Some(base + 10));
+    }
+
+    #[test]
+    fn typed_null_preserves_buffer_and_uav_slot_kinds() {
+        let Some(host) = host() else {
+            return;
+        };
+        let Some(heap) = HostHeap::new(false, 8) else {
+            return;
+        };
+        for (slot, kind) in [
+            (0, KIND_TEX2D_SRV),
+            (1, KIND_BUF_SRV),
+            (2, KIND_BUF_UAV),
+            (3, KIND_CBV),
+            (4, KIND_TEX_SRV_BASE + 8),
+            (5, KIND_TEX_UAV_BASE + 8),
+        ] {
+            heap.note_kind(slot, kind);
+            heap.make_null(slot);
+            assert_eq!(heap.kind_of(slot), kind);
+        }
+        // SAFETY: plain device health query.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
     }
 }

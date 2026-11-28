@@ -1030,6 +1030,32 @@ fn half_sum_near() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_HALF_SUM_NEAR").is_none_or(|v| v != "0"))
 }
 
+/// 64-bit image atomics emulated (not atomically) for SM 6.5 since the
+/// start (`Lower::image_atomic64_sm65`).
+pub(super) static SM65_IMAGE_ATOMIC64_EMULATED: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Whether a 64-bit image atomic on SM 6.5 is emulated by a read, the
+/// operation and a write: only with `VICTORY_SM65_IMAGE_ATOMIC64=1`; else
+/// the program is refused as before. Off by default: the programs that need
+/// it (alpha prepasses of skin, cloth, hair and glass) were under suspicion
+/// in driver timeouts on the RX 580 when they ran (at SM 6.6, with the
+/// hardware's atomics, 2026-11-28), and the SM 6.5 build without them was
+/// the stable one.
+fn sm65_image_atomic64() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_SM65_IMAGE_ATOMIC64.with(std::cell::Cell::get) {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SM65_IMAGE_ATOMIC64").is_some_and(|v| v == "1"))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_SM65_IMAGE_ATOMIC64: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 /// SM 6.5 barycentric approximations made since the start
 /// (`Lower::approximate_barycentrics`), for `victory translate`'s report.
 pub(super) static SM65_BARYCENTRICS_APPROXIMATED: std::sync::atomic::AtomicU64 =
@@ -2026,8 +2052,10 @@ impl<'a> Lower<'a> {
             .s
             .m
             .named_struct("dx.types.splitdouble", vec![i32t, i32t]);
-        let sum = if self.s.sm65 {
-            // AMD Polaris (GCN 4 / SM 6.5) `amdxc64.dll` miscompiles `dx.op.waveActiveOp.f64`
+        // The driver's defect, not the shader model's: kept at SM 6.6 too
+        // (Agility SDK) on a wave64-only GCN host.
+        let sum = if super::host_wave64_only() {
+            // AMD Polaris (GCN 4) `amdxc64.dll` miscompiles `dx.op.waveActiveOp.f64`
             // on partial waves (lacking 64-bit DPP, inactive lanes corrupt the sum). Sum over
             // active lanes directly via `waveActiveBallot` + `waveReadLaneAt.i32`.
             let four = self.s.m.named_struct("dx.types.fouri32", vec![i32t; 4]);
@@ -2598,7 +2626,11 @@ impl<'a> Lower<'a> {
     /// refuses those pipelines).
     fn sm65_no_barycentrics(&self) -> bool {
         static RAW: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        self.s.sm65
+        // The host's own answer, not its shader model: an RX 580 at SM 6.6
+        // (Agility SDK) has no barycentrics either. With triangle inputs
+        // (`super::triangle`) nothing is approximated.
+        !super::host_barycentrics()
+            && !super::triangle::enabled()
             && !*RAW.get_or_init(|| {
                 std::env::var_os("VICTORY_SM65_BARYCENTRICS").is_some_and(|v| v == "1")
             })
@@ -2618,6 +2650,13 @@ impl<'a> Lower<'a> {
         };
         if index > 1 {
             return Val::Missing("pull-model barycentrics");
+        }
+        // Exact weights from the triangle geometry stage (`super::triangle`).
+        if super::triangle::enabled() {
+            return match super::triangle::weights(&mut self.s.inputs, mode) {
+                Ok(id) => self.load_any_input(id, index),
+                Err(what) => Val::Missing(what),
+            };
         }
         if self.sm65_no_barycentrics() {
             // RDNA2 shaders evaluate smooth inputs via `P0 + i * P10 + j * P20`.
@@ -8235,6 +8274,123 @@ impl<'a> Lower<'a> {
     }
 
     /// The low and high dwords of an i64.
+    /// A 64-bit image atomic (`op` as the instruction names it, the data in
+    /// `vals`: the value's two dwords, then the comparand's for `cmpswap`)
+    /// on SM 6.5, which has no 64-bit typed atomics: the texel's two dwords
+    /// are read through an R32G32_UINT view, combined in 64-bit integers and
+    /// written back; `glc` returns the old value.
+    /// shortcut: not atomic. Two lanes (or two pixels of one draw) updating
+    /// the same texel at once can lose one update, where the console's
+    /// atomic keeps both. Before this the whole program was refused, and
+    /// every draw with it lost all its outputs.
+    #[allow(clippy::too_many_arguments)]
+    fn image_atomic64_sm65(
+        &mut self,
+        inst: &Inst,
+        site: Site,
+        src: &Source,
+        kind: u32,
+        op: &str,
+        cs: Vec<V>,
+        vals: &[V],
+        compare: bool,
+        glc: bool,
+        reg: u8,
+        guard: Option<V>,
+    ) -> Result<(), Why> {
+        let i32t = self.s.t.i32;
+        let ret = self.s.m.named_struct("dx.types.ResRet.i32", vec![i32t; 5]);
+        // Two 32-bit unsigned channels: the console's R32G32_UINT view.
+        let h = self.handle(site, src, false, (kind | 0x1000, 0x205))?;
+        // On 32-bit dwords only: AMD's Polaris compiler (amdxc64) crashes
+        // on some of these programs with 64-bit integers in them.
+        self.s.flags |= flags::TYPED_UAV_LOADS;
+        SM65_IMAGE_ATOMIC64_EMULATED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (vlo, vhi) = (vals[0], vals[1]);
+        let at = self.begin_guarded(guard);
+        let c = self.cur;
+        let iu = self.s.m.undef(i32t);
+        let mut args = vec![h, iu];
+        args.extend(&cs);
+        args.extend([iu, iu, iu]);
+        let r = self.s.op(c, "textureLoad.i32", Attr::ReadOnly, ret, 66, &args);
+        let (lo, hi) = (self.s.m.extract(c, r, 0), self.s.m.extract(c, r, 1));
+        let m = &mut self.s.m;
+        // Whether `(xhi, xlo) p (yhi, ylo)`: the high dwords decide unless
+        // equal, then the low ones, unsigned.
+        let wide_cmp = |m: &mut super::bitcode::Module, hi_p, lo_p, (xlo, xhi): (V, V), (ylo, yhi): (V, V)| {
+            let h = m.cmp(c, hi_p, xhi, yhi);
+            let eq = m.cmp(c, pred::EQ, xhi, yhi);
+            let l = m.cmp(c, lo_p, xlo, ylo);
+            let l = m.bin(c, Bin::And, eq, l);
+            m.bin(c, Bin::Or, h, l)
+        };
+        let pick = |m: &mut super::bitcode::Module, cond: V| {
+            (m.select(c, cond, vlo, lo), m.select(c, cond, vhi, hi))
+        };
+        let (nlo, nhi) = match op {
+            "add" => {
+                let nlo = m.bin(c, Bin::Add, lo, vlo);
+                let carry = m.cmp(c, pred::IULT, nlo, lo);
+                let carry = m.cast(c, Cast::ZExt, carry, i32t);
+                let nhi = m.bin(c, Bin::Add, hi, vhi);
+                (nlo, m.bin(c, Bin::Add, nhi, carry))
+            }
+            "sub" => {
+                let nlo = m.bin(c, Bin::Sub, lo, vlo);
+                let borrow = m.cmp(c, pred::IULT, lo, vlo);
+                let borrow = m.cast(c, Cast::ZExt, borrow, i32t);
+                let nhi = m.bin(c, Bin::Sub, hi, vhi);
+                (nlo, m.bin(c, Bin::Sub, nhi, borrow))
+            }
+            "and" | "or" | "xor" => {
+                let b = match op {
+                    "and" => Bin::And,
+                    "or" => Bin::Or,
+                    _ => Bin::Xor,
+                };
+                (m.bin(c, b, lo, vlo), m.bin(c, b, hi, vhi))
+            }
+            "smin" | "smax" | "umin" | "umax" => {
+                let (hi_p, lo_p) = match op {
+                    "smin" => (pred::SLT, pred::IULT),
+                    "smax" => (pred::SGT, pred::IUGT),
+                    "umin" => (pred::IULT, pred::IULT),
+                    _ => (pred::IUGT, pred::IUGT),
+                };
+                let take = wide_cmp(m, hi_p, lo_p, (vlo, vhi), (lo, hi));
+                pick(m, take)
+            }
+            "swap" => (vlo, vhi),
+            "cmpswap" if compare => {
+                let (clo, chi) = (vals[2], vals[3]);
+                let a = m.cmp(c, pred::EQ, lo, clo);
+                let b = m.cmp(c, pred::EQ, hi, chi);
+                let same = m.bin(c, Bin::And, a, b);
+                pick(m, same)
+            }
+            _ => return Err("a 64-bit image atomic"),
+        };
+        let c = self.cur;
+        let mut args = vec![h];
+        args.extend(&cs);
+        // A typed store writes all four channels (the validator wants it);
+        // an R32G32_UINT view keeps the first two.
+        args.extend([nlo, nhi, nlo, nhi]);
+        args.push(self.s.m.i8(0xF));
+        let void = self.s.t.void;
+        self.s.op(c, "textureStore.i32", Attr::NoUnwind, void, 67, &args);
+        if glc {
+            // Lanes the guard leaves out keep the data registers.
+            let old = self.end_guarded(at, &[(lo, vals[0]), (hi, vals[1])]);
+            self.write(inst, Reg::V(reg), old[0], None);
+            self.write(inst, Reg::V(reg + 1), old[1], None);
+        } else {
+            self.end_guarded(at, &[]);
+        }
+        Ok(())
+    }
+
     fn split64(&mut self, x: V) -> (V, V) {
         let c = self.cur;
         let i64t = self.s.m.int(64);
@@ -9719,12 +9875,12 @@ impl<'a> Lower<'a> {
                 _ => Err("an input"),
             };
         };
-        let v0 = self.vertex_input(id, col, 0);
+        let v0 = self.vertex_input(id, col, 0)?;
         let c = self.cur;
         let mut acc = p0.then_some(v0);
         for (k, w) in [(1, i), (2, j)] {
             let Some(w) = w else { continue };
-            let vk = self.vertex_input(id, col, k);
+            let vk = self.vertex_input(id, col, k)?;
             let d = self.s.m.bin(c, Bin::Sub, vk, v0);
             acc = Some(match acc {
                 Some(a) => self.fmad(w, d, a),
@@ -9737,7 +9893,21 @@ impl<'a> Lower<'a> {
 
     /// Vertex `k` (0 the provoking vertex, as `barycentric` orders them)
     /// of a constant input element's channel, as a float.
-    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> V {
+    /// Without host barycentrics, vertices 1 and 2 come as flat triangle
+    /// inputs from the geometry stage (`super::triangle`) and vertex 0, the
+    /// provoking vertex, as the element's own flat read.
+    fn vertex_input(&mut self, id: usize, col: u8, k: u8) -> Result<V, Why> {
+        if super::triangle::enabled() {
+            let (id, col) = if k == 0 {
+                (id, col)
+            } else {
+                (super::triangle::corner(&mut self.s.inputs, id, col, k)?, 0)
+            };
+            return match self.load_any_input(id, col) {
+                Val::I32(v) => Ok(self.s.m.cast(self.s.entry, Cast::Bitcast, v, self.s.t.f32)),
+                _ => Err("a triangle input"),
+            };
+        }
         let e = &mut self.s.inputs[id];
         e.usage |= 1 << col;
         let int = e.comp != 9;
@@ -9762,11 +9932,11 @@ impl<'a> Lower<'a> {
             137,
             &args,
         );
-        if int {
+        Ok(if int {
             self.s.m.cast(entry, Cast::Bitcast, v, self.s.t.f32)
         } else {
             v
-        }
+        })
     }
 
     /// `x` (an f16 in the low bits) as the low half of VGPR `reg`: 16-bit
@@ -9899,10 +10069,13 @@ impl<'a> Lower<'a> {
             };
             let width = if wide { 2 } else { 1 };
             let vals = self.vgprs(inst, data, if compare { 2 * width } else { width })?;
-            let (ty, component) = if wide {
-                if self.s.sm65 {
+            if wide && self.s.sm65 {
+                if !sm65_image_atomic64() {
                     return Err("a 64-bit image atomic on SM 6.5");
                 }
+                return self.image_atomic64_sm65(inst, site, src, kind, op, cs, &vals, compare, cache.glc, reg, guard);
+            }
+            let (ty, component) = if wide {
                 self.s.flags |= flags::INT64 | flags::ATOMIC_TYPED64 | flags::ATOMIC_HEAP64;
                 (self.s.m.int(64), 0x107) // one uint64_t in an R32G32_UINT view
             } else {

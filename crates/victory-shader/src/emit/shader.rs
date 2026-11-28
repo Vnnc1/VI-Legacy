@@ -195,6 +195,49 @@ pub fn set_host_shader_model(sm: u32) {
     HOST_SM.store(sm, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Host capabilities that do not follow the shader model (`0`: not told,
+/// `1`: no, `2`: yes). An RX 580 under the D3D12 Agility SDK runs SM 6.6 and
+/// still has no `SV_Barycentrics`, and its compiler keeps GCN's defects.
+static HOST_BARYCENTRICS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static HOST_WAVE64_ONLY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Tells whether the host has `SV_Barycentrics` (D3D12 options 3).
+pub fn set_host_barycentrics(supported: bool) {
+    HOST_BARYCENTRICS.store(1 + u8::from(supported), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Tells whether the host's waves are 64 lanes and nothing else (AMD GCN,
+/// such as the RX 580: its compiler's wave defects are worked around).
+pub fn set_host_wave64_only(only: bool) {
+    HOST_WAVE64_ONLY.store(1 + u8::from(only), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether translated pixel shaders may declare `SV_Barycentrics`: as the
+/// host said, else as its shader model implies (SM 6.6 hosts here have it).
+pub fn host_barycentrics() -> bool {
+    #[cfg(test)]
+    if TEST_SM.with(std::cell::Cell::get) != 0 {
+        return host_shader_model() >= 0x66;
+    }
+    match HOST_BARYCENTRICS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => host_shader_model() >= 0x66,
+        told => told == 2,
+    }
+}
+
+/// Whether the host is a GCN-like wave64-only GPU: as the host said, else
+/// as its shader model implies (an SM 6.5 host here is the RX 580).
+pub fn host_wave64_only() -> bool {
+    #[cfg(test)]
+    if TEST_SM.with(std::cell::Cell::get) != 0 {
+        return host_shader_model() < 0x66;
+    }
+    match HOST_WAVE64_ONLY.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => host_shader_model() < 0x66,
+        told => told == 2,
+    }
+}
+
 /// Target shader model for newly translated shaders (`0x65` or `0x66`).
 /// `VICTORY_SHADER_MODEL=65` (or `66`) overrides the host probe.
 pub fn host_shader_model() -> u32 {
@@ -763,6 +806,16 @@ impl Shader {
             &[index, s, n],
         );
         self.annotate(block, h, props.0, props.1)
+    }
+
+    /// The `WaveSize` the shader declares: none at SM 6.5 (no such
+    /// attribute), and none that the host cannot run. A wave64-only GCN host
+    /// at SM 6.6 (an RX 580 under the Agility SDK) refuses `WaveSize(32)`
+    /// pipelines (E_INVALIDARG): such programs run there as at SM 6.5.
+    fn declared_wave_size(&self) -> Option<u32> {
+        self.wave_size
+            .filter(|_| !self.sm65)
+            .filter(|&n| !(host_wave64_only() && n != 64))
     }
 
     /// The finished container.
@@ -1389,7 +1442,7 @@ impl Shader {
                 }
             }
         }
-        if let Some(n) = self.wave_size.filter(|_| !self.sm65) {
+        if let Some(n) = self.declared_wave_size() {
             props.push(i32c(&mut self, 11));
             let n = Some(i32c(&mut self, n));
             props.push(self.m.md_node(vec![n]));
@@ -1492,7 +1545,7 @@ impl Shader {
             geometry: self.geometry.map(|g| g.max_vertices),
             bindings: &bindings,
             threads: self.threads.unwrap_or_default(),
-            wave_size: self.wave_size.filter(|_| !self.sm65),
+            wave_size: self.declared_wave_size(),
         });
         let hash = [0u8; 20];
         let psg1 = container::signature(&self.prims, false);

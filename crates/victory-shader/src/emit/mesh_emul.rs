@@ -216,8 +216,12 @@ fn build_passthrough_vs(
         Some(ps_ins) => {
             // Match every stage-linked PS input element in order and register.
             for pi in ps_ins {
-                // PS-generated system values are produced by the rasterizer, not VS.
-                if matches!(pi.kind, 10 | 13 | 14 | 15 | 28) || pi.row.is_none() {
+                // PS-generated system values and triangle-GS inputs are produced
+                // downstream of VS, not exported by the mesh compute pre-pass.
+                if matches!(pi.kind, 10 | 13 | 14 | 15 | 28)
+                    || super::triangle::generated(pi)
+                    || pi.row.is_none()
+                {
                     continue;
                 }
                 let mut elem_srcs = Vec::with_capacity(usize::from(pi.cols));
@@ -238,14 +242,15 @@ fn build_passthrough_vs(
                 });
                 sources.push(elem_srcs);
             }
-            let mut next_row = vs_outputs
-                .iter()
-                .filter_map(|e| e.row)
-                .map(|r| r + 1)
-                .max()
-                .unwrap_or(0);
+            let used_row = |r: u32, outs: &[SigElement]| {
+                outs.iter()
+                    .chain(ps_ins.iter())
+                    .any(|e| e.row == Some(r))
+            };
+            let mut next_row = 0u32;
             // Ensure rasterizer system-value outputs (`SV_Position`, clip/cull,
-            // render-target/viewport array index) are always exported.
+            // render-target/viewport array index) are always exported on rows
+            // disjoint from both VS user outputs and PS triangle inputs.
             for (is_prim, list, offs) in [
                 (false, ms_outputs, &vtx_offsets),
                 (true, ms_prims, &prim_offsets),
@@ -259,6 +264,9 @@ fn build_passthrough_vs(
                         .any(|v| v.kind == o.kind && v.index == o.index);
                     if already {
                         continue;
+                    }
+                    while next_row < 32 && used_row(next_row, &vs_outputs) {
+                        next_row += 1;
                     }
                     let row = next_row;
                     next_row += 1;
@@ -343,6 +351,10 @@ fn build_passthrough_vs(
             what: "a mesh shader without SV_Position",
         });
     }
+    let mut paired: Vec<(SigElement, Vec<Option<ScalarSource>>)> =
+        vs_outputs.into_iter().zip(sources).collect();
+    paired.sort_by_key(|(o, _)| (o.row.unwrap_or(u32::MAX), o.col));
+    let (vs_outputs, sources): (Vec<_>, Vec<_>) = paired.into_iter().unzip();
 
     let mut vs = Shader::new(false);
     vs.inputs = vec![SigElement {
@@ -518,6 +530,63 @@ mod tests {
             ) {
                 v.validate(&mut ps_dxil.clone()).expect("valid ps_6_5");
                 v.validate(&mut vs.dxil.clone()).expect("valid vs_6_5");
+            }
+        });
+    }
+
+    #[test]
+    fn passthrough_vs_with_triangle_inputs_builds_valid_gs() {
+        super::super::shader::with_test_shader_model(0x65, || {
+            let ms_outputs = vec![
+                elem("SV_Position", 0, 3, 9, 0, 4),
+                elem("TEXCOORD", 0, 0, 9, 1, 4),
+                elem("TEXCOORD", 1, 0, 9, 2, 4),
+            ];
+            let ms_prims = vec![elem("BLENDINDICES", 0, 0, 5, 0, 1)];
+
+            let mut ps = Shader::new(true);
+            ps.inputs = vec![
+                SigElement {
+                    interp: 1,
+                    ..elem("TEXCOORD", 0, 0, 9, 0, 4)
+                },
+                SigElement {
+                    interp: 1,
+                    ..elem("BLENDINDICES", 0, 0, 5, 1, 1)
+                },
+            ];
+            let w_id = super::super::triangle::weights(&mut ps.inputs, 2).unwrap();
+            let c_id = super::super::triangle::corner(&mut ps.inputs, 0, 0, 1).unwrap();
+            assert!(w_id >= 2 && c_id > w_id);
+            ps.outputs = vec![elem("SV_Target", 0, 16, 9, 0, 4)];
+            let b = ps.entry;
+            let iu = ps.m.undef(ps.t.i32);
+            let t_f32 = ps.t.f32;
+            let t_void = ps.t.void;
+            let w_args = [ps.m.i32(w_id as u32), ps.m.i32(0), ps.m.i8(0), iu];
+            let w0 = ps.op(b, "loadInput.f32", Attr::ReadNone, t_f32, 4, &w_args);
+            let c_args = [ps.m.i32(c_id as u32), ps.m.i32(0), ps.m.i8(0), iu];
+            let c0 = ps.op(b, "loadInput.f32", Attr::ReadNone, t_f32, 4, &c_args);
+            for (col, val) in [w0, c0, w0, c0].into_iter().enumerate() {
+                let args = [ps.m.i32(0), ps.m.i32(0), ps.m.i8(col as u8), val];
+                ps.op(b, "storeOutput.f32", Attr::NoUnwind, t_void, 5, &args);
+            }
+            ps.m.terminate(b, Term::Ret);
+            let ps_dxil = ps.finish();
+
+            let ps_c = Container::parse(&ps_dxil).unwrap();
+            let ps_ins = super::super::signature(ps_c.part(FourCC::ISG1).unwrap().data).unwrap();
+            let vs = build_passthrough_vs(&ms_outputs, &ms_prims, Some(&ps_ins), 64).unwrap();
+            let gs_dxil = super::super::triangle::triangle_inputs_gs(&vs.dxil, &ps_dxil)
+                .expect("triangle_inputs_gs succeeds on emulated mesh VS+PS")
+                .expect("PS requests triangle inputs");
+
+            if let Ok(mut v) = super::super::validator::Validator::load(
+                super::super::validator::Validator::default_path().as_deref(),
+            ) {
+                v.validate(&mut ps_dxil.clone()).expect("valid ps_6_5");
+                v.validate(&mut vs.dxil.clone()).expect("valid vs_6_5");
+                v.validate(&mut gs_dxil.clone()).expect("valid gs_6_5");
             }
         });
     }

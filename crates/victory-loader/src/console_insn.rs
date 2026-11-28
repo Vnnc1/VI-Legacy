@@ -105,13 +105,24 @@ fn writable_to(va: usize, end: usize) -> Option<usize> {
 /// `ctx` is the faulting thread's context, from the exception being dispatched.
 pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     let rip = ctx.Rip as usize;
+    // Why an illegal instruction was left to the crash report (once per reason).
+    let refuse = |why: &'static str| {
+        static SAID: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+        if let Ok(mut said) = SAID.lock()
+            && !said.contains(&why)
+        {
+            said.push(why);
+            tracing::warn!(why, at = format_args!("{rip:#x}"), "an illegal instruction not emulated");
+        }
+        0
+    };
     // The same few instructions fault again and again: their bytes are asked about once.
     let known = if remembers() { CODE.with(Cell::get) } else { [(0, 0); 8] };
     let n = match known.iter().find(|&&(at, n)| at == rip && n > 0) {
         Some(&(_, n)) => n,
         None => {
             if !readable(rip, 1) {
-                return 0;
+                return refuse("its code is not readable");
             }
             let n = (1..=16).rev().find(|&n| readable(rip, n)).unwrap_or(0);
             if remembers() {
@@ -125,7 +136,9 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
     };
     // SAFETY: `n` bytes at `rip` are readable.
     let code = unsafe { std::slice::from_raw_parts(rip as *const u8, n) };
-    let Some((what, len)) = decode::decode(code) else { return 0 };
+    let Some((what, len)) = decode::decode(code) else {
+        return refuse(if n < 3 { "fewer than 3 code bytes readable" } else { "its bytes do not decode" });
+    };
     static SEEN: std::sync::Mutex<Vec<std::mem::Discriminant<ConsoleOnly>>> = std::sync::Mutex::new(Vec::new());
     if let Ok(mut seen) = SEEN.lock()
         && !seen.contains(&std::mem::discriminant(&what))

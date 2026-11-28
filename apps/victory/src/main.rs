@@ -3,6 +3,8 @@
 //! Every command reads the user's own files and writes only to stdout or to
 //! the user's cache directory (outside the repository).
 
+#[cfg(all(windows, feature = "agility"))]
+mod agility;
 mod census;
 mod inspect;
 mod run;
@@ -127,6 +129,8 @@ enum Console {
 
 fn main() -> Result<()> {
     victory_core::logging::init("info");
+    #[cfg(all(windows, feature = "agility"))]
+    agility::check();
     // The audio recorder `run` starts for `VICTORY_AUDIO_CAPTURE`.
     #[cfg(all(windows, feature = "diagnostics"))]
     if victory_hle::modules::audio::capture::child() {

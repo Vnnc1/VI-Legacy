@@ -737,11 +737,13 @@ fn arrange(physical: &mut Physical, base: usize, pages: &[usize]) {
         if have == want || mapped_in_section(physical, have) || mapped_in_section(physical, want) {
             continue;
         }
-        if let Some(other) = owner.get(&want).copied()
-            && let Some(slice) = physical.pages.get_mut(&other)
-        {
-            slice.index = have;
-            owner.insert(have, other);
+        if let Some(other) = owner.get(&want).copied() {
+            if let Some(slice) = physical.pages.get_mut(&other) {
+                slice.index = have;
+                owner.insert(have, other);
+            }
+        } else {
+            owner.remove(&have);
         }
         if let Some(slice) = physical.pages.get_mut(number) {
             slice.index = want;

@@ -2671,13 +2671,14 @@ impl State {
     }
 
     /// After a dispatch of `p`: the least indirect light, if it is the
-    /// program that resolves it, or reflection clamping after history update ([`crate::ambient`]).
+    /// program that resolves it, or reflection clamping after history / ray-miss ([`crate::ambient`]).
     fn ambient(&self, list: &HostList, p: &HostPipeline) -> bool {
-        let Some(stage) = p
-            .stages
-            .first()
-            .filter(|s| s.shader.resolves_light || s.shader.ends_reflections)
-        else {
+        let Some(stage) = p.stages.first().filter(|s| {
+            s.shader.resolves_light
+                || s.shader.ends_reflections
+                || (crate::ambient::eyes_fix()
+                    && (s.shader.ray_miss_reflections || s.shader.water_reflections))
+        }) else {
             return false;
         };
         let view = |kind: ResourceType, (slot, offset): (u8, u32)| {
@@ -2691,6 +2692,25 @@ impl State {
             };
             crate::descriptor::view(table + u64::from(u.table_offset_dwords) * 4)
         };
+        if stage.shader.water_reflections {
+            if let Some(crate::descriptor::View::Shader(r, _) | crate::descriptor::View::Unordered(r, ..)) =
+                view(ResourceType::Srv, crate::ambient::RAY_MISS_OUT)
+                && r != 0
+            {
+                crate::ambient::note_water(r);
+            }
+            return false;
+        }
+        if stage.shader.ray_miss_reflections {
+            return match view(ResourceType::Uav, crate::ambient::RAY_MISS_OUT) {
+                Some(crate::descriptor::View::Unordered(r, ..))
+                    if r != 0 && !crate::ambient::is_water(r) =>
+                {
+                    crate::ambient::hold(list, r as This)
+                }
+                _ => false,
+            };
+        }
         if !stage.shader.resolves_light {
             return match view(ResourceType::Uav, crate::ambient::REFLECTIONS) {
                 Some(crate::descriptor::View::Unordered(r, ..)) if r != 0 => {
@@ -3588,6 +3608,11 @@ impl State {
         crate::indirect::done(list, &bounded);
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            if crate::ambient::eyes_fix() && self.ambient(list, p) {
+                self.host_pipeline = 0;
+                self.host_roots = [0; 2];
+                self.host_heaps = [0; 2];
+            }
         } else {
             #[cfg(feature = "diagnostics")]
             self.capture_decoration(list);

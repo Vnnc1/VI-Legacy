@@ -1710,6 +1710,67 @@ type Kept = Option<ID3D12Resource>;
 /// views were right there). So the host's view is raw whenever it can be:
 /// the bytes must start on 16 (the host's raw view alignment) and be whole
 /// dwords. A view that cannot stays structured.
+fn raw_view_fix() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KLBF_RAW_VIEW_FIX").is_none_or(|v| v != "0"))
+}
+
+/// Thread-local non-shader-visible CPU descriptor slot used to patch 4/8/12-byte
+/// sub-16-byte offsets into AMD raw buffer SRDs before `CopyDescriptorsSimple`.
+fn cpu_raw_stage(device: &ID3D12Device) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+    thread_local! {
+        static STAGE: std::cell::RefCell<Option<(ID3D12DescriptorHeap, D3D12_CPU_DESCRIPTOR_HANDLE)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    STAGE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if let Some((_, handle)) = *slot {
+            return Some(handle);
+        }
+        // SAFETY: 1-descriptor CPU-only heap creation.
+        let heap: ID3D12DescriptorHeap = unsafe {
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                NumDescriptors: 1,
+                Flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+                NodeMask: 0,
+            })
+        }
+        .ok()?;
+        // SAFETY: live CPU descriptor heap.
+        let handle = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+        *slot = Some((heap, handle));
+        Some(handle)
+    })
+}
+
+/// Advances an AMD raw buffer CPU descriptor (`SQ_BUF_RSRC_WORD0..3`) by `by`
+/// bytes (`1..16`) after verifying the first three dwords match `start` (48-bit
+/// GPU VA) and `bytes`. Safely returns `false` on non-matching / software adapters.
+fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, by: u32) -> bool {
+    if by == 0 || by >= bytes {
+        return false;
+    }
+    let mut words = [0u8; 16];
+    if !crate::host::read_into(at.ptr as *const u8, &mut words) {
+        return false;
+    }
+    let word = |i: usize| u32::from_le_bytes([words[4 * i], words[4 * i + 1], words[4 * i + 2], words[4 * i + 3]]);
+    let address = u64::from(word(0)) | u64::from(word(1)) << 32;
+    if address != start || word(2) != bytes || start >> 48 != 0 {
+        return false;
+    }
+    let moved = start + u64::from(by);
+    // SAFETY: thread-local CPU staging descriptor slot verified above.
+    unsafe {
+        let ptr = at.ptr as *mut u32;
+        ptr.write(moved as u32);
+        ptr.add(1).write((moved >> 32) as u32);
+        ptr.add(2).write(bytes - by);
+    }
+    true
+}
+
 fn raw_window(offset: u64, first: u64, count: u32, stride: u32) -> Option<(u64, u32)> {
     if stride == 0 {
         return None;
@@ -1719,6 +1780,22 @@ fn raw_window(offset: u64, first: u64, count: u32, stride: u32) -> Option<(u64, 
     (start % 16 == 0 && bytes % 4 == 0)
         .then(|| u32::try_from(bytes / 4).ok().map(|dwords| (start / 4, dwords)))
         .flatten()
+}
+
+/// Unaligned raw window `(aligned_first_dword, aligned_dwords, shift_bytes)` when
+/// `start % 16 != 0` (`KLBF_RAW_VIEW_FIX`, adapted from `klbf-lab` / `RAZDA4A-XEN`).
+fn raw_window_shifted(offset: u64, first: u64, count: u32, stride: u32, width: u64) -> Option<(u64, u32, u32)> {
+    if !raw_view_fix() || stride == 0 || count == 0 {
+        return None;
+    }
+    let start = first.checked_mul(u64::from(stride))?.checked_add(offset)?;
+    let end = start.checked_add(u64::from(count) * u64::from(stride))?.min(width & !3);
+    let from = start & !15;
+    if end <= start || from == start || (end - from) % 4 != 0 {
+        return None;
+    }
+    let dwords = u32::try_from((end - from) / 4).ok()?;
+    Some((from / 4, dwords, (start - from) as u32))
 }
 
 /// Whether the host accepts a buffer view with these fields of a buffer of
@@ -1799,6 +1876,50 @@ fn buffer_srv(
     let raw = buffer.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
     // SAFETY: a live buffer.
     let width = unsafe { shadow.buffer.GetDesc() }.Width;
+    let host = host()?;
+    // Unaligned raw or structured-as-raw buffer SRV (`KLBF_RAW_VIEW_FIX`): build a
+    // 16-byte-aligned raw SRV in a CPU staging slot, shift its AMD SRD via `move_raw`,
+    // and copy into `at` instead of dropping 370-575 foliage/prop views per frame!
+    let shifted = if raw && format_is_r32_typeless(desc.Format) && stride == 0 && first % 4 != 0 && count > 0 && raw_view_fix() {
+        let start = first * 4;
+        let end = (start + u64::from(count) * 4).min(width & !3);
+        let from = start & !15;
+        (end > start).then(|| u32::try_from((end - from) / 4).ok().map(|dw| (from / 4, dw, (start - from) as u32))).flatten()
+    } else if window.is_none() && desc.Format == DXGI_FORMAT_UNKNOWN {
+        raw_window_shifted(offset, structured.FirstElement, structured.NumElements, structured.StructureByteStride, width)
+    } else {
+        None
+    };
+    if let Some((aligned_first, aligned_count, by)) = shifted
+        && buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, aligned_first, aligned_count, 0, true, width)
+        && let Some(stage_slot) = cpu_raw_stage(&host.device)
+    {
+        let raw_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_SRV {
+                    FirstElement: aligned_first,
+                    NumElements: aligned_count,
+                    StructureByteStride: 0,
+                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                },
+            },
+        };
+        // SAFETY: live buffer and thread-local CPU staging descriptor slot.
+        let gpu_start = unsafe {
+            host.device.CreateShaderResourceView(&shadow.buffer, Some(&raw_desc), stage_slot);
+            shadow.buffer.GetGPUVirtualAddress() + aligned_first * 4
+        };
+        if move_raw(stage_slot, gpu_start, aligned_count.saturating_mul(4), by) {
+            // SAFETY: copying 1 patched CPU descriptor to shader-visible slot `at`.
+            unsafe {
+                host.device.CopyDescriptorsSimple(1, at, stage_slot, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            }
+            return Some(Some(shadow.buffer.clone()));
+        }
+    }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
@@ -1816,13 +1937,17 @@ fn buffer_srv(
     if desc.Shader4ComponentMapping != D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING {
         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
     }
-    let host = host()?;
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
         host.device
             .CreateShaderResourceView(&shadow.buffer, Some(&desc), at)
     };
     Some(Some(shadow.buffer.clone()))
+}
+
+#[inline]
+fn format_is_r32_typeless(format: DXGI_FORMAT) -> bool {
+    format == DXGI_FORMAT_R32_TYPELESS
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -1879,6 +2004,43 @@ fn buffer_uav(
     }
     // SAFETY: a live buffer.
     let width = unsafe { shadow.buffer.GetDesc() }.Width;
+    let host = host()?;
+    if raw && format_is_r32_typeless(desc.Format) && stride == 0 && first % 4 != 0 && count > 0 && raw_view_fix() {
+        let start = first * 4;
+        let end = (start + u64::from(count) * 4).min(width & !3);
+        let from = start & !15;
+        if end > start
+            && let Ok(aligned_count) = u32::try_from((end - from) / 4)
+            && buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, from / 4, aligned_count, 0, true, width)
+            && let Some(stage_slot) = cpu_raw_stage(&host.device)
+        {
+            let raw_desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_UAV {
+                        FirstElement: from / 4,
+                        NumElements: aligned_count,
+                        StructureByteStride: 0,
+                        CounterOffsetInBytes: 0,
+                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                    },
+                },
+            };
+            // SAFETY: live buffer and thread-local CPU staging descriptor slot.
+            let gpu_start = unsafe {
+                host.device.CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&raw_desc), stage_slot);
+                shadow.buffer.GetGPUVirtualAddress() + (from / 4) * 4
+            };
+            if move_raw(stage_slot, gpu_start, aligned_count.saturating_mul(4), (start - from) as u32) {
+                // SAFETY: copying 1 patched CPU descriptor to shader-visible slot `at`.
+                unsafe {
+                    host.device.CopyDescriptorsSimple(1, at, stage_slot, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+                }
+                return Some(Some(shadow.buffer.clone()));
+            }
+        }
+    }
     if !buffer_view_ok(desc.Format, first, count, stride, raw, width) {
         REFUSED_VIEWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         once!(
@@ -1892,7 +2054,6 @@ fn buffer_uav(
         );
         return None;
     }
-    let host = host()?;
     // SAFETY: a live buffer and a slot of our heap.
     unsafe {
         host.device

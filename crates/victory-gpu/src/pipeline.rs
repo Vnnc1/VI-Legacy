@@ -70,6 +70,12 @@ pub(crate) struct Shader {
     /// It writes the frame's reflections for the last time ([`crate::ambient::ends_reflections`]).
     #[cfg(windows)]
     pub(crate) ends_reflections: bool,
+    /// (`KLBF_EYES_FIX`) Missed reflection ray sky fill ([`crate::ambient::ray_miss_reflections`]).
+    #[cfg(windows)]
+    pub(crate) ray_miss_reflections: bool,
+    /// (`KLBF_EYES_FIX`) Water reflection temporal resolve ([`crate::ambient::water_reflections`]).
+    #[cfg(windows)]
+    pub(crate) water_reflections: bool,
     /// It serves the title's rays and is left out while they do not run
     /// ([`crate::ambient::activates_rays`]).
     #[cfg(windows)]
@@ -130,6 +136,10 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
                 draws_sky: crate::ambient::draws_sky(bytes),
                 #[cfg(windows)]
                 ends_reflections: crate::ambient::ends_reflections(bytes),
+                #[cfg(windows)]
+                ray_miss_reflections: crate::ambient::ray_miss_reflections(bytes),
+                #[cfg(windows)]
+                water_reflections: crate::ambient::water_reflections(bytes),
                 #[cfg(windows)]
                 activates_rays: crate::ambient::activates_rays(bytes),
                 #[cfg(windows)]
@@ -753,6 +763,8 @@ pub(crate) mod host;
 mod library;
 #[cfg(windows)]
 mod make;
+#[cfg(windows)]
+mod sampler_order;
 
 /// Lets the pipeline library's mapped file go from memory when no pipeline
 /// has loaded for a while (`library::trim`); called by the host's sweep.

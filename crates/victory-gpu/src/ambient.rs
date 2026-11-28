@@ -53,6 +53,12 @@ const ENDS_REFLECTIONS: (usize, u64, &[u8; 3]) = (16, 0xc920_6bf2_d985_b75f, b"C
 /// Prefix of the pixel program that draws the paraboloid sky dome.
 const DRAWS_SKY: (usize, u64, &[u8; 3]) = (28, 0x33f3_9076_e1ab_8efa, b"ps_");
 
+/// (`KLBF_EYES_FIX`) Prefix of the reflection ray-miss compute program, and the
+/// screen-probe ray-miss prefix excluded from it, plus the water reflection resolve.
+const RAY_MISS: (usize, u64, &[u8; 3]) = (11, 0x7471_fc99_f17a_0d35, b"CS_");
+const PROBE_RAY_MISS: (usize, u64, &[u8; 3]) = (23, 0x9e5f_2162_48ed_b876, b"CS_");
+const WATER_RESOLVE: (usize, u64, &[u8; 3]) = (25, 0x07e8_7786_95e1_96d8, b"CS_");
+
 /// Whether `container` is the program that activates the screen probes'
 /// rays, which only makes sense while the title's rays run.
 /// shortcut: left out while they do not (`crate::draw`). Run without rays
@@ -77,6 +83,28 @@ pub(crate) fn draws_sky(container: &[u8]) -> bool {
     container.windows(len).any(|w| w.starts_with(start) && fnv(w) == hash)
 }
 
+/// `KLBF_EYES_FIX` (on by default unless `=0`): clamps missed reflection rays
+/// (`R11G11B10_FLOAT` at `(1, 104)`) so eyes and indoor surfaces do not glow white
+/// with open sky when hardware ray tracing is inactive, leaving water untouched.
+pub(crate) fn eyes_fix() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KLBF_EYES_FIX").is_none_or(|v| v != "0"))
+}
+
+pub(crate) fn ray_miss_reflections(container: &[u8]) -> bool {
+    let (plen, phash, pstart) = PROBE_RAY_MISS;
+    if container.windows(plen).any(|w| w.starts_with(pstart) && fnv(w) == phash) {
+        return false;
+    }
+    let (len, hash, start) = RAY_MISS;
+    container.windows(len).any(|w| w.starts_with(start) && fnv(w) == hash)
+}
+
+pub(crate) fn water_reflections(container: &[u8]) -> bool {
+    let (len, hash, start) = WATER_RESOLVE;
+    container.windows(len).any(|w| w.starts_with(start) && fnv(w) == hash)
+}
+
 fn fnv(bytes: &[u8]) -> u64 {
     bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
@@ -87,6 +115,26 @@ pub(crate) const LIGHT: (u8, u32) = (1, 176);
 
 /// Where the history program writes reflections (R9G9B9E5 as 32-bit integers).
 pub(crate) const REFLECTIONS: (u8, u32) = (1, 40);
+
+/// (`KLBF_EYES_FIX`) Where the ray-miss reflection program writes `R11G11B10_FLOAT`
+/// reflections, and where the water resolve reads them.
+pub(crate) const RAY_MISS_OUT: (u8, u32) = (1, 104);
+
+static WATER: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+pub(crate) fn note_water(resource: usize) {
+    let mut water = WATER.lock().unwrap_or_else(|e| e.into_inner());
+    if !water.contains(&resource) {
+        if water.len() >= 8 {
+            water.remove(0);
+        }
+        water.push(resource);
+    }
+}
+
+pub(crate) fn is_water(resource: usize) -> bool {
+    WATER.lock().unwrap_or_else(|e| e.into_inner()).contains(&resource)
+}
 
 /// Maximum reflection luminance relative to the surrounding ambient light
 /// (`VICTORY_AMBIENT_REFLECT=<part>`, 0.5 by default; 0 leaves reflections untouched).
@@ -418,6 +466,22 @@ void main(uint3 at : SV_DispatchThreadID) {
     float open = strength > 0.0 ? open_to_light(int2(at.xy), float2(w, h)) : 1.0;
     light[at.xy] = pack(amb * open);
 }
+#ifdef FLOAT_LIGHT
+RWTexture2D<float3> mirrored : register(u0);
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void hold_float(uint3 at : SV_DispatchThreadID) {
+    uint w, h;
+    mirrored.GetDimensions(w, h);
+    if (at.x >= w || at.y >= h) return;
+    const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+    float3 amb = from_around();
+    float3 seen_there = mirrored[at.xy];
+    float most = dot(amb, LUMA) * held;
+    float has = dot(seen_there, LUMA);
+    if (!(has <= most)) mirrored[at.xy] = seen_there * (most / max(has, 1e-6));
+}
+#endif
 "#;
 
 /// Triplets of views (the light, the depth, and the sky dome), used in turn:
@@ -427,6 +491,7 @@ const SLOTS: u32 = 1024;
 struct Pass {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
+    pso_float: Option<ID3D12PipelineState>,
     views: ID3D12DescriptorHeap,
     step: u32,
     next: AtomicU32,
@@ -478,6 +543,42 @@ fn make(device: &ID3D12Device) -> windows::core::Result<Pass> {
             },
             ..Default::default()
         })?;
+        let defs = [
+            windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO {
+                Name: s!("FLOAT_LIGHT"),
+                Definition: s!("1"),
+            },
+            windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO::default(),
+        ];
+        let mut fcode: Option<ID3DBlob> = None;
+        let pso_float = D3DCompile(
+            SOURCE.as_ptr().cast(),
+            SOURCE.len(),
+            s!("ambient_float"),
+            Some(defs.as_ptr()),
+            None,
+            s!("hold_float"),
+            s!("cs_5_1"),
+            0,
+            0,
+            &mut fcode,
+            None,
+        )
+        .ok()
+        .and_then(|()| fcode)
+        .and_then(|b| {
+            let bytes = text(&b);
+            device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: bytes.as_ptr().cast(),
+                        BytecodeLength: bytes.len(),
+                    },
+                    ..Default::default()
+                })
+                .ok()
+        });
         let kind = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
         let views = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: kind,
@@ -488,6 +589,7 @@ fn make(device: &ID3D12Device) -> windows::core::Result<Pass> {
         Ok(Pass {
             root,
             pso,
+            pso_float,
             views,
             step: device.GetDescriptorHandleIncrementSize(kind),
             next: AtomicU32::new(0),
@@ -551,8 +653,12 @@ fn record(list: &HostList, light: This, depth: Option<This>, held: f32) -> bool 
     };
     // SAFETY: a live resource.
     let d = unsafe { light.GetDesc() };
+    let float_light = held > 0.0 && d.Format == DXGI_FORMAT_R11G11B10_FLOAT;
+    if float_light && pass.pso_float.is_none() {
+        return false;
+    }
     static ONCE: std::sync::Once = std::sync::Once::new();
-    if d.Format != DXGI_FORMAT_R32_UINT {
+    if d.Format != DXGI_FORMAT_R32_UINT && !float_light {
         ONCE.call_once(|| tracing::warn!(format = d.Format.0, "no ambient light: another format"));
         return false;
     }
@@ -650,7 +756,11 @@ fn record(list: &HostList, light: This, depth: Option<This>, held: f32) -> bool 
             ptr: cpu.ptr + (slot * pass.step) as usize,
         };
         let view = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_UINT,
+            Format: if float_light {
+                DXGI_FORMAT_R11G11B10_FLOAT
+            } else {
+                DXGI_FORMAT_R32_UINT
+            },
             ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
             ..Default::default()
         };
@@ -689,7 +799,11 @@ fn record(list: &HostList, light: This, depth: Option<This>, held: f32) -> bool 
         host.device.CreateShaderResourceView(sky.map(|s| s.0), Some(&around), third);
         l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
         l.SetComputeRootSignature(&pass.root);
-        l.SetPipelineState(&pass.pso);
+        if let Some(pso_f) = pass.pso_float.as_ref().filter(|_| float_light) {
+            l.SetPipelineState(pso_f);
+        } else {
+            l.SetPipelineState(&pass.pso);
+        }
         let level = live_level().unwrap_or(level);
         let strength = if depth.is_some() && held <= 0.0 { strength } else { 0.0 };
         let [gain, least, power] = sky.map_or([0.0, 0.0, 1.0], |s| s.1);

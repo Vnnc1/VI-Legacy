@@ -59,6 +59,7 @@ pub struct Status {
 
 pub struct Stream {
     dsp: *mut Dsp,
+    kind: u32,
     frames: u32,
     channels: u32,
     status: Box<Status>,
@@ -166,6 +167,7 @@ pub extern "system" fn XDspActivate(
     }
     let new = Box::new(Stream {
         dsp,
+        kind: desc.kind,
         frames: desc.frames,
         channels: desc.channels,
         status: Box::new(Status {
@@ -195,7 +197,14 @@ pub extern "system" fn XDspDeactivate(stream: *mut Stream) -> HRESULT {
     S_OK
 }
 
-/// Completes the command at once: its output block is silence.
+fn phone_silent() -> bool {
+    static SILENT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SILENT.get_or_init(|| std::env::var("KLBF_PHONE_SILENT").is_ok_and(|v| v.trim() == "1"))
+}
+
+/// Completes the command at once: convolution streams pass their input through
+/// (so phone calls stay audible; `KLBF_PHONE_SILENT=1` restores silence), while
+/// other transforms output silence.
 pub extern "system" fn XDspSubmitCommand(
     stream: *mut Stream,
     command: *const Command,
@@ -208,8 +217,15 @@ pub extern "system" fn XDspSubmitCommand(
     let (stream, command) = unsafe { (&mut *stream, &*command) };
     if !command.output.is_null() {
         let samples = (stream.frames * stream.channels) as usize;
-        // SAFETY: the title's output buffer holds one block of the stream.
-        unsafe { std::ptr::write_bytes(command.output, 0, samples) };
+        let pass = stream.kind == CONVOLUTION && !command.input.is_null() && !phone_silent();
+        // SAFETY: input and output buffers each hold one block of the stream.
+        unsafe {
+            if pass {
+                std::ptr::copy(command.input, command.output, samples);
+            } else {
+                std::ptr::write_bytes(command.output, 0, samples);
+            }
+        }
     }
     let status = &mut *stream.status;
     let next = status.submitted.wrapping_add(1);
@@ -284,7 +300,7 @@ mod tests {
         // SAFETY: the stream's status block.
         let (completed, result) = unsafe { ((*status).completed, (*status).result) };
         assert_eq!((completed, result), (ticket, S_OK));
-        assert!(output.iter().all(|&s| s == 0.0));
+        assert!(output.iter().all(|&s| s == 0.5));
         assert_eq!(XDspDeactivate(stream), S_OK);
 
         // Mono streams refuse stereo options; transforms are mono only.

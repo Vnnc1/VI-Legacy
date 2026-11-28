@@ -29,6 +29,10 @@ pub(crate) struct Pending {
     pub(crate) graphics: Option<Box<GraphicsState>>,
     queue_state: AtomicU8,
     made: OnceLock<Option<HostPipeline>>,
+    /// Lifetime milliseconds draws waited for this pipeline (`VICTORY_PIPELINE_WAIT_CAP_MS`).
+    waited_ms: AtomicU64,
+    /// True once a non-screen pipeline missed half a frame's wait budget (`KLBF_PIPELINE_NOBLOCK=1`).
+    missed_wait: AtomicBool,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
@@ -54,6 +58,8 @@ impl Pending {
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
             made: OnceLock::new(),
+            waited_ms: AtomicU64::new(0),
+            missed_wait: AtomicBool::new(false),
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
         }
@@ -106,14 +112,34 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
+fn no_block() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("KLBF_PIPELINE_NOBLOCK").is_some_and(|v| v == "1"))
+}
+
+fn wait_cap_ms() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        match std::env::var("VICTORY_PIPELINE_WAIT_CAP_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+        {
+            Some(0) => u64::MAX,
+            Some(n) => n,
+            None => 5000,
+        }
+    })
+}
+
 /// Waiting allowed per title frame, over all threads.
 fn wait_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
+        let default = if no_block() { 80 } else { 500 };
         let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS")
             .ok()
             .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(500);
+            .unwrap_or(default);
         tracing::info!(millis, "host pipeline wait budget per frame");
         Duration::from_millis(millis)
     })
@@ -177,6 +203,13 @@ fn wait(p: &Pending, frame: u64) {
     if budget.is_zero() {
         return;
     }
+    if p.waited_ms.load(Ordering::Relaxed) >= wait_cap_ms() {
+        return;
+    }
+    let noblock = no_block();
+    if noblock && p.missed_wait.load(Ordering::Relaxed) {
+        return;
+    }
     // The frame the budget belongs to, and what was waited of it (or is
     // taken by a thread waiting now).
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
@@ -207,6 +240,10 @@ fn wait(p: &Pending, frame: u64) {
     }
     drop(held);
     let waited = started.elapsed().min(left);
+    p.waited_ms.fetch_add(waited.as_millis() as u64, Ordering::Relaxed);
+    if noblock && p.made.get().is_none() && waited * 2 >= budget {
+        p.missed_wait.store(true, Ordering::Relaxed);
+    }
     {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.

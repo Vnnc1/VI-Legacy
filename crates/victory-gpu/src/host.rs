@@ -207,6 +207,7 @@ fn sweep() {
     }
     // Sub-second guard against staging spikes exhausting 16 GiB RAM during texture bursts.
     crate::texture::enforce_staging_cap();
+    emergency_reclaim();
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = now_ms();
     let last = LAST.load(Ordering::Relaxed);
@@ -221,6 +222,63 @@ fn sweep() {
     crate::shadow::let_go_idle();
     crate::texture::let_go_idle();
     crate::resource::let_go_idle();
+}
+
+/// (`KLBF_EMERGENCY_RECLAIM=1`, adapted from `klbf-lab` / `RAZDA4A-XEN`):
+/// immediately drops idle spare scratch chunks and triggers idle eviction when
+/// free system commit drops below 2.5 GiB or shared GPU memory reaches 88%.
+fn emergency_reclaim() {
+    static ON: OnceLock<bool> = OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("KLBF_EMERGENCY_RECLAIM").is_some_and(|v| v == "1")) {
+        return;
+    }
+    static LAST_RECLAIM: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let now = now_ms();
+    let prev = LAST_RECLAIM.load(Ordering::Relaxed);
+    if now < prev + 250 {
+        return;
+    }
+    let shared_full = host()
+        .and_then(|h| h.video_memory())
+        .is_some_and(|[_, _, budget, used]| budget > 0 && u128::from(used) * 100 >= u128::from(budget) * 88);
+    let low_commit = {
+        use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+        // SAFETY: zeroed `MEMORYSTATUSEX` with `dwLength` initialized.
+        let mut mem: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        mem.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: valid struct pointer.
+        unsafe { GlobalMemoryStatusEx(&mut mem) != 0 && mem.ullAvailPageFile < (2560u64 << 20) }
+    };
+    if !shared_full && !low_commit {
+        return;
+    }
+    if LAST_RECLAIM
+        .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+        .is_err()
+    {
+        return;
+    }
+    trim_spare_chunks();
+    crate::shadow::let_go_idle();
+    crate::texture::let_go_idle();
+    crate::resource::let_go_idle();
+}
+
+fn trim_spare_chunks() {
+    let gone: Vec<(Chunk, u64)> = {
+        let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        spare.bytes = 0;
+        std::mem::take(&mut spare.kept)
+    };
+    if !gone.is_empty() {
+        let count = gone.len() as u64;
+        let bytes: u64 = gone.iter().map(|(_, s)| *s).sum();
+        ALIVE[3].fetch_sub(count, Ordering::Relaxed);
+        ALIVE[4].fetch_sub(bytes, Ordering::Relaxed);
+        ALIVE[1].fetch_sub(count, Ordering::Relaxed);
+        ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
+        drop(gone);
+    }
 }
 
 /// Drops `object` once every submission running now has finished: at once

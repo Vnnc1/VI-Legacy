@@ -4686,6 +4686,21 @@ impl Host {
         }
     }
 
+    /// How many render target and depth views were made so far: a view
+    /// made at an earlier count is still as it was made while fewer than
+    /// the ring's size were made since ([`views_fresh`]).
+    pub(crate) fn view_ticks(&self) -> [u32; 2] {
+        [self.next_rtv.load(Ordering::Relaxed), self.next_dsv.load(Ordering::Relaxed)]
+    }
+
+    /// Whether views made at `ticks` ([`Host::view_ticks`]) still hold what
+    /// they were made with (half the ring left as a margin for the views
+    /// other threads make meanwhile).
+    pub(crate) fn views_fresh(&self, ticks: [u32; 2]) -> bool {
+        let now = self.view_ticks();
+        (0..2).all(|i| now[i].wrapping_sub(ticks[i]) < RTV_RING / 2)
+    }
+
     /// A host depth view of `resource`, valid until it is recorded.
     pub(crate) fn dsv(
         &self,
@@ -4988,6 +5003,45 @@ impl HostList {
             self.settle(plane, UNORDERED_ACCESS);
         }
         true
+    }
+
+    /// Before a draw or dispatch: the depth planes whose twins this list
+    /// wrote since the planes were last given them are given them now
+    /// (copied and drawn), rather than when the list closes
+    /// (`twins_to_depth`), so whatever the draw or dispatch reads or tests
+    /// of the plane is what the title wrote (the material identifiers a
+    /// lighting pass tests for equality, the depth a reduction reads).
+    /// shortcut: done before every draw or dispatch that follows such a
+    /// write, whether or not it uses the plane (which views a shader picks
+    /// from the heap is not known here). True if a pass was recorded: the
+    /// list then has our pipeline, root signature, heaps, target, viewport,
+    /// scissor and topology, which the caller sets back.
+    /// `VICTORY_PLANE_NOW=0` leaves the pass to the list's close, as before.
+    pub(crate) fn twin_planes_now(&self) -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_PLANE_NOW").is_none_or(|v| v != "0")) {
+            return false;
+        }
+        let mut twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        let pending: Vec<_> = twins
+            .values_mut()
+            .filter(|u| u.twin.plane.is_some() && (u.behind[0] == Some(true) || u.late))
+            .map(|u| {
+                let copy = u.behind[0] == Some(true);
+                u.behind[0] = Some(false);
+                u.late = false;
+                (u.depth.clone(), u.twin.clone(), copy)
+            })
+            .collect();
+        drop(twins);
+        for (depth, twin, copy) in &pending {
+            if *copy {
+                self.twin_copy(depth, twin, false);
+            }
+            self.pass_plane(depth, twin);
+            crate::resource::PLANES[3].fetch_add(1, Ordering::Relaxed);
+        }
+        !pending.is_empty()
     }
 
     /// Records the pass that draws the twin of the depth plane of `depth`
@@ -6552,12 +6606,13 @@ impl Meter {
                 du2 = crate::resource::DEPTH_UNORDERED[2].load(Ordering::Relaxed),
                 du3 = crate::resource::DEPTH_UNORDERED[3].load(Ordering::Relaxed),
                 refused = format!(
-                    "{}; depth twins: {} alive, {} depth textures left without one; twin copies per frame: {twin_to_depth:.1} into depth textures, {twin_to_colour:.1} into twins; depth planes: {planes:.1} drawn from their twins per frame, {} times not given back to a twin, {} times used before the pass",
+                    "{}; depth twins: {} alive, {} depth textures left without one; twin copies per frame: {twin_to_depth:.1} into depth textures, {twin_to_colour:.1} into twins; depth planes: {planes:.1} drawn from their twins per frame, {} times not given back to a twin, {} times used before the pass, {} drawn before the draw that tests them",
                     crate::descriptor::host::REFUSED_VIEWS.load(Ordering::Relaxed),
                     crate::resource::TWINS[0].load(Ordering::Relaxed),
                     crate::resource::TWINS[1].load(Ordering::Relaxed),
                     crate::resource::PLANES[1].load(Ordering::Relaxed),
-                    crate::resource::PLANES[2].load(Ordering::Relaxed)
+                    crate::resource::PLANES[2].load(Ordering::Relaxed),
+                    crate::resource::PLANES[3].load(Ordering::Relaxed)
                 ),
                 making = crate::pipeline::making(),
                 placed = crate::descriptor::host::PLACED_TEXTURE_SLOTS.load(Ordering::Relaxed),

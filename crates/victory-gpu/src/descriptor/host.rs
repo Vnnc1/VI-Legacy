@@ -2495,9 +2495,8 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
-                // shortcut: unordered access to a texture the title placed
-                // itself is not mirrored; give it a resource as shader
-                // views of such textures get when a dispatch writes one.
+                // A placed texture with no host copy to view (`placed_texture`
+                // found none, or its description has no unordered access).
                 once!(dimension = resource[0], "placed unordered texture view not mirrored");
                 return None;
             }
@@ -2542,16 +2541,54 @@ fn same_placed_texture(a: &View, b: &View) -> bool {
 /// of the resource made for that memory (on first use).
 pub(crate) fn placed_texture(view: &View) -> Option<View> {
     const BUFFER: u32 = 1;
-    let View::Placed(false, resource, desc) = view else {
+    let View::Placed(unordered, resource, desc) = view else {
         return None;
     };
     if resource[0] == BUFFER {
         return None;
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    if *unordered {
+        return placed_unordered(address, resource, desc);
+    }
     let texture = crate::resource::texture_at(address, resource)?;
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))
 }
+
+/// Unordered access to a texture the title placed itself: a view of the same
+/// texture its shader views get ([`crate::resource::texture_at`], keyed by
+/// the address and the description), so what a compute pass writes is what
+/// later passes read. Before, such a view was left null and the pass wrote
+/// nowhere (the 3D and 2D textures of the lighting passes among them, the
+/// log's `placed unordered texture view not mirrored`).
+/// The title's description is taken as it is: a texture it declares without
+/// unordered access keeps its host copy refreshed from title memory
+/// (`resource::fills`) and cannot take the view, which stays null as before
+/// (`VICTORY_PLACED_UAV=0` leaves every such view null).
+/// After ITzNomadic/VIctory `bf09de0` (GPL-3.0-or-later).
+fn placed_unordered(address: u64, resource: &[u32; 14], desc: &[u32; 16]) -> Option<View> {
+    const UNORDERED: u32 = 4;
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_UAV").is_none_or(|v| v != "0")) {
+        return None;
+    }
+    if resource[12] & UNORDERED == 0 {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            tracing::warn!(
+                dimension = resource[0],
+                "placed unordered texture view of a texture declared without unordered access: left null"
+            )
+        });
+        return None;
+    }
+    let texture = crate::resource::texture_at(address, resource)?;
+    PLACED_UAVS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(View::Unordered(texture as usize, 0, desc[..10].try_into().ok()))
+}
+
+/// Unordered views of placed textures mirrored since the start.
+pub(crate) static PLACED_UAVS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Compact descriptor class code (`KIND_*`) for `view`, used so `unmake` /
 /// `make_null` can emit a matching typed null descriptor even after the viewed

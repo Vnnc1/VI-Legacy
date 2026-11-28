@@ -248,6 +248,11 @@ pub(crate) struct State {
     blend: Option<[f32; 4]>,
     stencil: Option<u32>,
     depth_bounds: Option<[f32; 2]>,
+    /// The render target and depth views last set on the host list, and the
+    /// view counts when they were made ([`crate::host::Host::views_fresh`]):
+    /// set again after a pass of ours inside the title's list
+    /// ([`State::after_own_pass`]).
+    host_om: Option<(Vec<D3D12_CPU_DESCRIPTOR_HANDLE>, Option<D3D12_CPU_DESCRIPTOR_HANDLE>, [u32; 2])>,
     /// The indirect records clamped last, if later draws may still read
     /// them ([`windows`]).
     window: Option<Window>,
@@ -719,6 +724,64 @@ impl State {
                 dsv.as_ref().map(std::ptr::from_ref),
             )
         };
+        self.host_om = Some((rtvs, dsv, host.view_ticks()));
+    }
+
+    /// Before a draw or dispatch: depth planes are given what this list
+    /// wrote to their twins (`HostList::twin_planes_now`), and what the
+    /// title set is set again over our pass. Not done if the target views
+    /// could not be set again as they were (made too long ago): the planes
+    /// then wait for the list's close, as before.
+    fn plane_before_draw(&mut self, list: &HostList) {
+        let Some(host) = crate::host::host() else { return };
+        match &self.host_om {
+            Some(om) if !host.views_fresh(om.2) => return,
+            None if self.targets_set => return,
+            _ => {}
+        }
+        if list.twin_planes_now() {
+            self.after_own_pass(list);
+        }
+    }
+
+    /// A pass of ours was recorded inside the title's list: what the title
+    /// set that the pass changed is set again (the pipeline, the root
+    /// signatures and the heaps by the next `bind`).
+    fn after_own_pass(&mut self, list: &HostList) {
+        self.host_pipeline = 0;
+        self.host_roots = [0; 2];
+        self.host_heaps = [0; 2];
+        if self.topology_set {
+            self.set_topology(list, self.topology);
+        }
+        if !self.viewports.is_empty() {
+            crate::draw::viewports(list, &self.viewports);
+        }
+        if !self.scissors.is_empty() {
+            let rects = self.scissors.clone();
+            self.set_scissors(list, &rects);
+        }
+        if let Some(factor) = self.blend {
+            crate::draw::blend_factor(list, Some(&factor));
+        }
+        if let Some(reference) = self.stencil {
+            crate::draw::stencil_ref(list, reference);
+        }
+        if let Some([min, max]) = self.depth_bounds {
+            crate::draw::depth_bounds(list, min, max);
+        }
+        if let Some((rtvs, dsv, _)) = &self.host_om {
+            // SAFETY: an open list; the views are as they were made
+            // (`plane_before_draw` checked).
+            unsafe {
+                list.list.OMSetRenderTargets(
+                    rtvs.len() as u32,
+                    (!rtvs.is_empty()).then_some(rtvs.as_ptr()),
+                    false,
+                    dsv.as_ref().map(std::ptr::from_ref),
+                )
+            };
+        }
     }
 
     /// Viewports, scissors, the blend factor and the stencil reference: set
@@ -933,6 +996,7 @@ impl State {
             // Its geometry stage would turn each triangle into a rectangle.
             once!("a rectangle pipeline drawn with another topology");
         }
+        self.plane_before_draw(list);
         if !self.bind(list, p, false) {
             return false;
         }
@@ -1009,8 +1073,9 @@ impl State {
             // This group of mesh pixel programs writes the opaque base color to MRT0.
             // Later the forward HDR producer binds the same depth for this view.
             if crate::host::display::opaque_enabled() && self.depth != 0 && self.targets.len() >= 3
-                && ps_hash.is_some_and(|ps| material_fields(ps).is_some()
-                    || (crate::host::display::material_light() != 0 && world_fields(ps).is_some()))
+                && ((Self::all_surface_textures() && self.color0_srgb)
+                    || ps_hash.is_some_and(|ps| material_fields(ps).is_some()
+                        || (crate::host::display::material_light() != 0 && world_fields(ps).is_some())))
             {
                 list.opaque_surfaces(None, self.color0 as This, self.depth as This, self.color1 as This, self.color0_srgb);
             }
@@ -1063,6 +1128,7 @@ impl State {
         let Some(indexed_sig) = host_signature(1, 20) else {
             return false;
         };
+        self.plane_before_draw(list);
         crate::mesh_emul::begin_compute(list, scratch);
         // Compute pre-pass binds on the compute pipe (`pipe_compute = true`)
         // while reading the title's graphics root arguments (`roots_compute = false`).
@@ -1936,9 +2002,16 @@ impl State {
         }
     }
 
-    /// These deferred skin programs load their bindless indices from a byte
-    /// buffer (table 0 + 0xac0), starting at user s14 (root 4, dword 1).
-    /// The offsets differ even among pixel programs with the same debug name.
+    fn all_surface_textures() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_ALL_SURFACE_TEXTURES").is_some_and(|v| v == "1"))
+    }
+
+    /// These deferred skin and world programs load their bindless indices from a
+    /// byte buffer (table 0 + 0xac0), starting at user s14 (root 4, dword 1).
+    /// When `VICTORY_ALL_SURFACE_TEXTURES=1`, any G-buffer draw (`targets >= 3`)
+    /// outside the explicit hash tables also scans its 48-byte material header
+    /// once per frame so vehicles, clothes, roads and facades promote their textures.
     fn surface_textures(&self, list: &HostList, p: &HostPipeline) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_SURFACE_TEXTURES").is_some_and(|v| v == "1")) {
@@ -1947,12 +2020,16 @@ impl State {
         let Some(ps) = p.stages.iter().find(|s| s.shader.stage == "pixel") else { return };
         static WORLD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let world = *WORLD.get_or_init(|| std::env::var_os("VICTORY_WORLD_TEXTURES").is_some_and(|v| v == "1"));
+        const ALL_FIELDS: &[usize] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+        let gbuffer_draw = self.depth != 0 && self.targets.len() >= 3 && Self::all_surface_textures();
         let (fields, ped, environment) = match material_fields(&ps.shader.hash) {
             Some((fields, ped)) => (fields, ped, false),
             None if world => match world_fields(&ps.shader.hash) {
                 Some(fields) => (fields, false, true),
+                None if gbuffer_draw => (ALL_FIELDS, false, true),
                 None => return,
             },
+            None if gbuffer_draw => (ALL_FIELDS, false, true),
             None => return,
         };
         static PED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1962,6 +2039,32 @@ impl State {
         let roots = self.roots_ref(false);
         let Some(Root::Constants(constants)) = roots.get(4) else { return };
         let Some(&offset) = constants.get(1) else { return };
+        let frame_now = crate::frame::current();
+        if environment {
+            let Some(Root::Table(t0)) = roots.first() else { return };
+            let record_key = t0.wrapping_add(u64::from(offset) << 16);
+            thread_local! {
+                static SEEN: std::cell::RefCell<(u64, Vec<u64>)> =
+                    const { std::cell::RefCell::new((u64::MAX, Vec::new())) };
+            }
+            let already = SEEN.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                if guard.0 != frame_now {
+                    guard.0 = frame_now;
+                    guard.1.clear();
+                }
+                if guard.1.contains(&record_key) {
+                    return true;
+                }
+                if guard.1.len() < 768 {
+                    guard.1.push(record_key);
+                }
+                false
+            });
+            if already {
+                return;
+            }
+        }
         let entry = |slot: usize, byte_offset: u64| {
             let Root::Table(base) = roots.get(slot)? else { return None };
             crate::descriptor::view(base.checked_add(byte_offset)?)
@@ -2632,6 +2735,7 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        self.plane_before_draw(list);
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
@@ -3575,7 +3679,10 @@ impl State {
         let ran = match kind {
             DRAW | INDEXED => self.prepare_for(list, p, kind == INDEXED, false),
             MESH => self.prepare_for(list, p, false, true),
-            DISPATCH => self.bind(list, p, true),
+            DISPATCH => {
+                self.plane_before_draw(list);
+                self.bind(list, p, true)
+            }
             _ => false,
         };
         if !ran {

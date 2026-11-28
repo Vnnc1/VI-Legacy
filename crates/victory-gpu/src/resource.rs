@@ -376,10 +376,11 @@ pub(crate) static TWINS: [std::sync::atomic::AtomicU64; 4] =
 /// frame-rate line; and since the start, how often a depth plane's twin
 /// lacked what was written to the plane (not given to it), and how often a
 /// depth plane was used in the list that had written its twin, before the
-/// pass (which runs when the list closes).
+/// pass (which runs when the list closes); and how often the pass ran
+/// before a draw or dispatch (`HostList::twin_planes_now`).
 #[cfg(windows)]
-pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 3] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+pub(crate) static PLANES: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// The colour twin of title texture `this`, if it has one.
 #[cfg(windows)]
@@ -1360,10 +1361,26 @@ fn drop_levels(desc: &ResourceDesc) -> u32 {
     }
     let mut n = if always > 0 && width.min(height) >= 512 { always } else { 0 };
     static CAP: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    let cap = *CAP.get_or_init(|| std::env::var("VICTORY_BC_MAX_SIDE").ok()
-        .and_then(|v| v.trim().parse::<u64>().ok()).filter(|&v| (128..=8192).contains(&v)).unwrap_or(0));
+    static CAP_AUX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let cap = *CAP.get_or_init(|| {
+        std::env::var("VICTORY_BC_MAX_SIDE")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| (128..=8192).contains(&v))
+            .unwrap_or(0)
+    });
+    let cap_aux = *CAP_AUX.get_or_init(|| {
+        std::env::var("VICTORY_BC_MAX_SIDE_AUX")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&v| (128..=8192).contains(&v))
+            .unwrap_or(0)
+    });
     if matches!(desc.format, 70..=84 | 94..=99) && cap != 0 {
         n = n.max(mips_above_cap(width.max(height), cap));
+    }
+    if matches!(desc.format, 79..=84) && cap_aux != 0 {
+        n = n.max(mips_above_cap(width.max(height), cap_aux));
     }
     if SHORT.get() {
         let side = short_side();

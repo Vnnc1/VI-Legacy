@@ -40,11 +40,20 @@ float3 materialNormal(int2 p) {
     xy += float2(xy.x >= 0 ? -1 : 1, xy.y >= 0 ? -1 : 1) * saturate(-z);
     return normalize(float3(xy,z));
 }
-float3 lightMaterial(float3 n, float3 color) {
-    float sky = 0.5 + 0.5*n.z;
-    float diffuse = saturate(dot(n, normalize(float3(-0.38,-0.52,0.76))));
-    float3 lit = color * (0.15 + 0.33*sky + 0.65*diffuse) + 0.028*(0.20+0.55*sky+diffuse*diffuse);
-    return map_srgb(lit,1.0,flags);
+float3 lightMaterial(float3 n, float3 color, float3 sceneHdr) {
+    float sky = saturate(0.5 + 0.5 * n.z);
+    float bounce = saturate(0.5 - 0.5 * n.z);
+    float3 lightDir = normalize(float3(-0.38, -0.52, 0.76));
+    float diffuse = saturate(dot(n, lightDir));
+    float wrap = saturate((dot(n, lightDir) + 0.35) / 1.35);
+    float3 hemi = lerp(float3(0.20, 0.17, 0.15), float3(0.42, 0.46, 0.54), sky)
+        + bounce * float3(0.08, 0.065, 0.055);
+    float3 sun = float3(0.72, 0.68, 0.63) * (0.65 * diffuse + 0.35 * wrap);
+    float sceneLuma = dot(sceneHdr, float3(0.2126, 0.7152, 0.0722));
+    float3 envTint = sceneHdr * smoothstep(0.08, 0.45, sceneLuma) * 0.45;
+    float spec = pow(saturate(dot(n, normalize(lightDir + float3(0.0, 0.0, 1.0)))), 28.0);
+    float3 lit = color * (hemi + sun + envTint) + 0.012 * spec;
+    return map_srgb(lit, 1.0, flags);
 }
 float3 materialTap(int2 p, float3 background) {
     float z = surfaceDepth.Load(int3(p,0));
@@ -58,7 +67,7 @@ float3 materialTap(int2 p, float3 background) {
         weight = 1.0;
     }
     if (weight == 0.0) return background;
-    return lerp(background, lightMaterial(materialNormal(p), color), weight);
+    return lerp(background, lightMaterial(materialNormal(p), color, background), weight);
 }
 float3 opaqueLight(float2 uv, int2 size, float3 background) {
     if ((flags & 32u) != 0u) {
@@ -81,7 +90,7 @@ float3 opaqueLight(float2 uv, int2 size, float3 background) {
         float missing = (flags & 16u) != 0u ? 1.0 - smoothstep(0.035, 0.15, peak) : 1.0;
         if (missing <= 0.0) return background;
         float3 color = surfaceColor.SampleLevel(linearClamp,uv,0).rgb;
-        return lerp(background, lightMaterial(materialNormal(p),color), missing * smoothstep(0.0002,0.0008,d));
+        return lerp(background, lightMaterial(materialNormal(p),color,background), missing * smoothstep(0.0002,0.0008,d));
     }
     float3 c = positionAt(p,size);
     float3 l = c-positionAt(p-int2(1,0),size), r = positionAt(p+int2(1,0),size)-c;

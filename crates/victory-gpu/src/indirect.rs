@@ -105,13 +105,17 @@ void main(uint3 id : SV_DispatchThreadID) {
         budget.InterlockedOr(0, 0, before);
         [allow_uav_condition]
         while (before < BUDGET) {
+            if (!REST && BUDGET - before < cost) {
+                over = true;
+                break;
+            }
             uint next = (BUDGET - before <= cost) ? BUDGET : (before + cost);
             uint prev;
             budget.InterlockedCompareExchange(0, before, next, prev);
             if (prev == before) break;
             before = prev;
         }
-        over = before >= BUDGET || BUDGET - before < cost;
+        over = over || before >= BUDGET || BUDGET - before < cost;
     }
     if (kind <= 1) {
         if (over) {
@@ -161,14 +165,20 @@ fn make() -> windows::core::Result<Clamp> {
     make_for(device)
 }
 
+fn rest_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_REST").is_some_and(|v| v == "1"))
+}
+
 fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
+    let source = format!("#define REST {}\n{SOURCE}", u8::from(rest_on()));
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
     let compiled = unsafe {
         D3DCompile(
-            SOURCE.as_ptr().cast(),
-            SOURCE.len(),
+            source.as_ptr().cast(),
+            source.len(),
             s!("clamp"),
             None,
             None,

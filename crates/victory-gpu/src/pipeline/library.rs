@@ -50,7 +50,7 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Mutex, MutexGuard, OnceLock, RwLock, TryLockError};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::{HSTRING, Interface, PCWSTR};
@@ -71,6 +71,7 @@ pub(super) fn folder() -> Option<&'static std::path::Path> {
 pub(crate) static MADE: AtomicU64 = AtomicU64::new(0);
 pub(crate) static LOADED: AtomicU64 = AtomicU64::new(0);
 pub(crate) static EARLY: AtomicU64 = AtomicU64::new(0);
+pub(crate) static NOT_STORED: AtomicU64 = AtomicU64::new(0);
 /// For the memory lines: the bytes of the library's file, kept in memory
 /// while the library lives, and the bytes the last save wrote (a buffer of
 /// that size is made, filled and written every time pipelines were added,
@@ -829,14 +830,91 @@ pub(crate) fn pipeline(
         )
     });
     let _all = one_call();
-    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
-    let _call = call("store", name);
-    // SAFETY: a live pipeline; a name already stored (a description that
-    // differs) is refused, which leaves the library as it was.
-    if unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), &pso) }.is_ok() {
-        library.added.fetch_add(1, Ordering::Relaxed);
+    if stores_later() {
+        let made = Later(wide, pso.clone());
+        store_or_defer(&library.saving, &LATER, made, |Later(wide, pso)| {
+            store(library, &wide, &pso);
+        });
+        return Ok(pso);
     }
+    let _stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+    store(library, &wide, &pso);
     Ok(pso)
+}
+
+fn store(library: &Library, wide: &HSTRING, pso: &ID3D12PipelineState) {
+    let _call = call("store", &wide.to_string_lossy());
+    // SAFETY: a live pipeline; a name already stored is refused without modifying the library.
+    match unsafe { library.library.StorePipeline(PCWSTR(wide.as_ptr()), pso) } {
+        Ok(()) => {
+            library.added.fetch_add(1, Ordering::Relaxed);
+        }
+        Err(e) if e.code() == windows::Win32::Foundation::E_INVALIDARG => {}
+        Err(e) => {
+            NOT_STORED.fetch_add(1, Ordering::Relaxed);
+            static SAID: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+            let name = wide.to_string_lossy();
+            if SAID
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get_or_insert_default()
+                .insert(name.clone())
+            {
+                let label = LABEL.with(|l| l.borrow().clone());
+                tracing::info!(
+                    pipeline = %label,
+                    name,
+                    error = %e,
+                    "pipeline library: store refused; made again by the next run"
+                );
+            }
+        }
+    }
+}
+
+/// Defer `StorePipeline` while a periodic `save()` holds `saving.write()`, handing
+/// the compiled PSO out immediately (`VICTORY_LIBRARY_STORE_LATER`, default ON unless `=0`).
+fn stores_later() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_STORE_LATER").is_none_or(|v| v != "0"))
+}
+
+struct Later(HSTRING, ID3D12PipelineState);
+// SAFETY: D3D12 pipeline state objects are free-threaded.
+unsafe impl Send for Later {}
+
+static LATER: Mutex<Vec<Later>> = Mutex::new(Vec::new());
+
+fn store_or_defer<T>(saving: &RwLock<()>, later: &Mutex<Vec<T>>, item: T, store_fn: impl FnOnce(T)) {
+    let _stores = match saving.try_read() {
+        Ok(stores) => stores,
+        Err(TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(TryLockError::WouldBlock) => {
+            later.lock().unwrap_or_else(|e| e.into_inner()).push(item);
+            return;
+        }
+    };
+    store_fn(item);
+}
+
+fn drain<T, G>(later: &Mutex<Vec<T>>, locks: impl FnOnce() -> G, mut store_fn: impl FnMut(T)) {
+    let items = std::mem::take(&mut *later.lock().unwrap_or_else(|e| e.into_inner()));
+    if items.is_empty() {
+        return;
+    }
+    let _locks = locks();
+    for item in items {
+        store_fn(item);
+    }
+}
+
+fn store_later(library: &Library) {
+    let locks = || {
+        let all = one_call();
+        let stores = library.saving.read().unwrap_or_else(|e| e.into_inner());
+        (all, stores)
+    };
+    drain(&LATER, locks, |Later(wide, pso)| store(library, &wide, &pso));
 }
 
 /// Writes the library and the early list if pipelines were added since the
@@ -852,6 +930,7 @@ pub(crate) fn save(now: bool) {
         }
         *last = Some(std::time::Instant::now());
     }
+    store_later(library);
     if let Err(e) = std::fs::create_dir_all(dir) {
         tracing::warn!(error = %e, "host pipeline library not saved");
         return;
@@ -885,7 +964,8 @@ pub(crate) fn save(now: bool) {
             size
         }
     };
-    let used: Vec<String> = USED.lock().unwrap_or_else(|e| e.into_inner()).iter().flatten().cloned().collect();
+    store_later(library);
+    let used: Vec<String> = used().iter().flatten().cloned().collect();
     let library_written = if bytes > 0 { replace_library(dir, &tmp) } else { Ok(()) };
     if bytes > 0 && library_written.is_ok() {
         // In place unless the system refused and the new one waits beside it.
@@ -909,6 +989,7 @@ pub(crate) fn save(now: bool) {
             early = used.len(),
             made = MADE.load(Ordering::Relaxed),
             loaded = LOADED.load(Ordering::Relaxed),
+            not_stored = NOT_STORED.load(Ordering::Relaxed),
             started_early = EARLY.load(Ordering::Relaxed),
             "host pipeline library saved"
         ),
@@ -946,11 +1027,21 @@ fn replace_library(dir: &std::path::Path, tmp: &std::path::Path) -> std::io::Res
 }
 
 /// Writes `bytes` to a temporary file beside `path`, then renames it over
-/// `path`: a reader never sees a part.
+/// `path`: a reader never sees a part. Serialised so concurrent worker and
+/// shutdown saves do not race on the same staging file or target rename.
 fn write_atomically(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    std::fs::write(&tmp, bytes)?;
-    std::fs::rename(&tmp, path)
+    static WRITING: Mutex<()> = Mutex::new(());
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let _guard = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".tmp-{}-{n}", std::process::id()));
+    let tmp = path.with_file_name(name);
+    let res = std::fs::write(&tmp, bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
 }
 
 /// Title pipeline keys requested by draws or dispatches (this run and the last).
@@ -988,6 +1079,25 @@ pub(crate) fn note_used(key: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn store_or_defer_queues_while_saving_and_drains_after() {
+        let saving = RwLock::new(());
+        let later = Mutex::new(Vec::<u32>::new());
+        let stored = Mutex::new(Vec::<u32>::new());
+        store_or_defer(&saving, &later, 1, |v| stored.lock().unwrap().push(v));
+        assert_eq!(*stored.lock().unwrap(), [1]);
+        {
+            let _write = saving.write().unwrap();
+            store_or_defer(&saving, &later, 2, |v| stored.lock().unwrap().push(v));
+            store_or_defer(&saving, &later, 3, |v| stored.lock().unwrap().push(v));
+            assert_eq!(*stored.lock().unwrap(), [1]);
+            assert_eq!(*later.lock().unwrap(), [2, 3]);
+        }
+        drain(&later, || saving.read().unwrap(), |v| stored.lock().unwrap().push(v));
+        assert_eq!(*stored.lock().unwrap(), [1, 2, 3]);
+        assert!(later.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn names_change_with_what_goes_into_the_pipeline() {

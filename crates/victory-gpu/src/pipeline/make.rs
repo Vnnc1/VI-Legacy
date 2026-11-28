@@ -33,10 +33,82 @@ pub(crate) struct Pending {
     waited_ms: AtomicU64,
     /// True once a non-screen pipeline missed half a frame's wait budget (`KLBF_PIPELINE_NOBLOCK=1`).
     missed_wait: AtomicBool,
+    /// Screen pass or confirmed first-scene / bake producer prioritized ahead of world shaders.
+    screen: bool,
+    /// Confirmed first-scene / bake producer queued at creation even on a cold cache.
+    scene_input: bool,
+    /// One-shot persistent data initialization that must finish before its first dispatch.
+    required_initialization: bool,
+    /// Reason this pipeline is skipped without compiling (e.g. RT resolve without BVH).
+    left_out: Option<&'static str>,
     /// What identifies it across runs (shader containers and state), and
     /// whether a draw or dispatch has requested it yet.
     key: String,
     used: AtomicBool,
+}
+
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3)
+    })
+}
+
+fn has_compute_tag(shaders: &[Arc<Shader>], (len, hash, start): (usize, u64, &[u8; 3])) -> bool {
+    shaders.iter().any(|s| {
+        s.stage == "compute"
+            && s.container
+                .windows(len)
+                .any(|w| w.starts_with(start) && fnv(w) == hash)
+    })
+}
+
+const BLENDSHAPE_INIT: (usize, u64, &[u8; 3]) = (28, 0x2d97_c88f_4893_abe2, b"CS_");
+const RT_RESOLVE: (usize, u64, &[u8; 3]) = (20, 0x6854_1240_ea05_c84a, b"CS_");
+
+fn required_initialization(shaders: &[Arc<Shader>]) -> bool {
+    has_compute_tag(shaders, BLENDSHAPE_INIT)
+}
+
+fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
+    static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
+    let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
+        if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") {
+            return false;
+        }
+        std::env::var_os("VICTORY_RT_RESOLVE").is_none_or(|v| v == "0")
+    });
+    if skip_rt && has_compute_tag(shaders, RT_RESOLVE) {
+        return Some("shades ray-tracing hits without BVH, left out");
+    }
+    static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
+    let skip_activate = *SKIP_ACTIVATE_RAYS.get_or_init(|| {
+        if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") {
+            return std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "0");
+        }
+        std::env::var_os("VICTORY_ACTIVATE_RAYS").is_none_or(|v| v == "0")
+    });
+    if skip_activate
+        && shaders
+            .iter()
+            .any(|s| s.stage == "compute" && crate::ambient::activates_rays(&s.container))
+    {
+        return Some("ray activation shader without BVH, left out");
+    }
+    None
+}
+
+fn scene_input(shaders: &[Arc<Shader>]) -> bool {
+    shaders.iter().any(|s| {
+        matches!(
+            s.hash.as_str(),
+            "970c4fbb3b017c0e"
+                | "068c90badc86f1fd"
+                | "e4a7e088c7780ce8"
+                | "ebe4e53f031f5249"
+                | "2cc4c197ee29e291"
+                | "369cbe906ea72764"
+        )
+    })
 }
 
 // SAFETY: D3D12 objects are free-threaded; the graphics state (whose input
@@ -53,13 +125,27 @@ impl Pending {
             key.update(s.hash.as_bytes());
         }
         key.update(graphics.as_ref().map(|g| g.describe()).unwrap_or_default().as_bytes());
+        let required_initialization = required_initialization(&shaders);
+        let scene_input = required_initialization || scene_input(&shaders);
+        let screen = (graphics.as_ref().is_some_and(|g| g.screen_pass())
+            && shaders.iter().all(|s| s.stage != "mesh"))
+            || scene_input;
+        let left_out = left_out(&shaders);
+        let made = OnceLock::new();
+        if left_out.is_some() {
+            let _ = made.set(None);
+        }
         Pending {
             shaders,
             graphics,
             queue_state: AtomicU8::new(NOT_QUEUED),
-            made: OnceLock::new(),
+            made,
             waited_ms: AtomicU64::new(0),
             missed_wait: AtomicBool::new(false),
+            screen,
+            scene_input,
+            required_initialization,
+            left_out,
             key: key.finalize().to_hex()[..32].to_owned(),
             used: AtomicBool::new(false),
         }
@@ -92,8 +178,11 @@ impl Pending {
 pub(crate) fn missing(p: &Pending) -> Option<String> {
     match p.made.get() {
         Some(Some(_)) => None,
-        None => Some("being made".into()),
+        None => Some(p.left_out.unwrap_or("being made").into()),
         Some(None) => {
+            if let Some(reason) = p.left_out {
+                return Some(reason.into());
+            }
             let failed: Vec<String> = p
                 .shaders
                 .iter()
@@ -145,6 +234,18 @@ fn wait_budget() -> Duration {
     })
 }
 
+/// As [`wait_budget`], for screen/bake passes and one-shot initialization (`VICTORY_SCREEN_WAIT_MS`, 10 s).
+fn screen_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_SCREEN_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(10_000);
+        Duration::from_millis(millis)
+    })
+}
+
 /// Pipelines queued and not made yet.
 static WAITING: AtomicU64 = AtomicU64::new(0);
 
@@ -156,6 +257,9 @@ pub(crate) fn waiting() -> u64 {
 /// The host pipeline if it is made (or is made within the frame's budget);
 /// queues it on first use.
 pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
+    if p.left_out.is_some() {
+        return None;
+    }
     // A still-pending pipeline was requested by the title too. Prewarm it
     // on the next launch, even if this run never got to use it.
     if !p.used.load(Ordering::Relaxed) && !p.used.swap(true, Ordering::Relaxed) {
@@ -171,14 +275,21 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
 /// Makes `p` on this thread if it is not made yet (waiting for a worker
 /// that is making it); whether it has a host pipeline.
 pub(crate) fn now(p: &Arc<Pending>) -> bool {
+    if p.left_out.is_some() {
+        return false;
+    }
     p.make();
     p.made.get().is_some_and(|made| made.is_some())
 }
 
 /// At the title's creation of a pipeline: starts it at once if an earlier
-/// run drew with it (during loading, so the world's first frames find it).
+/// run drew with it (during loading, so the world's first frames find it),
+/// or if it is a confirmed first-scene / initialization producer.
 pub(crate) fn early(p: &Arc<Pending>) {
-    if !p.shaders.is_empty() && super::library::wanted_early(&p.key) {
+    if p.left_out.is_some() || p.shaders.is_empty() {
+        return;
+    }
+    if p.scene_input || super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
         start(p, EARLY);
     }
@@ -199,14 +310,19 @@ fn shared_budget() -> bool {
 
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
-    let budget = wait_budget();
+    let priority_pass = p.required_initialization || p.screen;
+    let budget = if priority_pass {
+        screen_budget()
+    } else {
+        wait_budget()
+    };
     if budget.is_zero() {
         return;
     }
-    if p.waited_ms.load(Ordering::Relaxed) >= wait_cap_ms() {
+    if !priority_pass && p.waited_ms.load(Ordering::Relaxed) >= wait_cap_ms() {
         return;
     }
-    let noblock = no_block();
+    let noblock = !priority_pass && no_block();
     if noblock && p.missed_wait.load(Ordering::Relaxed) {
         return;
     }
@@ -214,7 +330,9 @@ fn wait(p: &Pending, frame: u64) {
     // taken by a thread waiting now).
     static SPENT: Mutex<(u64, Duration)> = Mutex::new((u64::MAX, Duration::ZERO));
     let shared = shared_budget();
-    let left = {
+    let left = if priority_pass {
+        budget
+    } else {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         if spent.0 != frame {
             *spent = (frame, Duration::ZERO);
@@ -244,7 +362,7 @@ fn wait(p: &Pending, frame: u64) {
     if noblock && p.made.get().is_none() && waited * 2 >= budget {
         p.missed_wait.store(true, Ordering::Relaxed);
     }
-    {
+    if !priority_pass {
         let mut spent = SPENT.lock().unwrap_or_else(|e| e.into_inner());
         // A frame that began meanwhile has its own budget.
         if spent.0 == frame {
@@ -289,7 +407,13 @@ impl Queue {
         }
         p.queue_state.store(priority, Ordering::Relaxed);
         if priority == REQUESTED {
-            self.requested.push_back(p.clone());
+            if p.required_initialization || p.screen {
+                self.requested.push_front(p.clone());
+            } else {
+                self.requested.push_back(p.clone());
+            }
+        } else if p.required_initialization || p.scene_input {
+            self.early.push_front(p.clone());
         } else {
             self.early.push_back(p.clone());
         }
@@ -370,6 +494,7 @@ pub(super) fn worker_lost(id: u32) {
 fn spawn_worker(i: usize) -> bool {
     let spawned = std::thread::Builder::new()
         .name(format!("victory-pipelines-{i}"))
+        .stack_size(16 << 20)
         .spawn(|| {
             // Below the title's own threads (loading, recording).
             // SAFETY: plain calls on our own thread.

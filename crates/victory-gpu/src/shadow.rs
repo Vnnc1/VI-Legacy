@@ -134,6 +134,8 @@ struct Card {
     sent: Mutex<Vec<(usize, usize, u64)>>,
     /// The buffers' bytes (the title buffer's, rounded up to 64 KiB).
     size: u64,
+    /// Bytes charged to the large-buffer reserve, returned on drop.
+    reserved_bytes: u64,
 }
 
 /// Whether the host copies of big title buffers are in the card's own
@@ -201,6 +203,35 @@ fn card_limits() -> &'static CardLimits {
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static CARD_RESERVED: AtomicU64 = AtomicU64::new(0);
+static CARD_ADMISSION: Mutex<()> = Mutex::new(());
+
+/// Keep at most one eighth of the card buffer quota (up to 64 MiB on 8 GB cards)
+/// for large (`>= 16 MiB`) scratch/compute buffers created after early loading.
+fn card_reserve(most: u64) -> u64 {
+    let bytes = (most / 8).min(64 << 20) / 65536 * 65536;
+    if bytes >= 16 << 20 { bytes } else { 0 }
+}
+
+/// How many bytes of this copy must draw from the large-buffer reserve, or `None`
+/// if ordinary room is exhausted and the buffer does not qualify for the reserve.
+fn card_reserved_bytes(size: u64, len: u64, used: u64, reserved: u64, most: u64) -> Option<u64> {
+    if size > most.saturating_sub(used) {
+        return None;
+    }
+    let ordinary_used = used.saturating_sub(reserved);
+    let ordinary_free = most.saturating_sub(card_reserve(most)).saturating_sub(ordinary_used);
+    let needed = size.saturating_sub(ordinary_free);
+    (needed == 0 || len >= 16 << 20).then_some(needed)
+}
+
+fn card_release(size: u64, reserved_bytes: u64) {
+    let _admission = CARD_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+    CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+    if reserved_bytes != 0 {
+        CARD_RESERVED.fetch_sub(reserved_bytes, Ordering::Relaxed);
+    }
+}
 
 /// The copies in the card's memory.
 static CARDED: Mutex<Vec<std::sync::Weak<Shadow>>> = Mutex::new(Vec::new());
@@ -240,7 +271,7 @@ pub(crate) fn card_hash_extent(len: u64, allocation: u64) -> u64 {
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<ID3D12Resource> {
+fn card_for(size: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
     if size >= 1 << 30 {
         return None;
     }
@@ -259,15 +290,26 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     {
         return None;
     }
-    if CARD_BYTES[0].fetch_add(size, Ordering::Relaxed) + size > card_limits().budget {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
-        return None;
-    }
+    let most = card_limits().budget;
+    let reserved_bytes = {
+        let _admission = CARD_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
+        let live = CARD_BYTES[0].load(Ordering::Relaxed);
+        let kept = CARD_RESERVED.load(Ordering::Relaxed);
+        let Some(reserved_bytes) = card_reserved_bytes(size, len, live, kept, most) else {
+            return None;
+        };
+        CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
+        if reserved_bytes != 0 {
+            CARD_RESERVED.fetch_add(reserved_bytes, Ordering::Relaxed);
+        }
+        reserved_bytes
+    };
+    // Admission lock is released before calling into D3D12.
     let buffer = host.uav_buffer(size);
     if buffer.is_none() {
-        CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
+        card_release(size, reserved_bytes);
     }
-    buffer
+    buffer.map(|b| (b, reserved_bytes))
 }
 
 /// The most bytes of windows outside buffers whose copies go to the card's
@@ -449,6 +491,25 @@ mod card_tests {
         assert_eq!(super::card_hash_extent(1, 65_536), 16);
         assert_eq!(super::card_hash_extent(288, 65_536), 288);
         assert_eq!(super::card_hash_extent(65_535, 65_536), 65_536);
+    }
+
+    #[test]
+    fn card_reserve_keeps_room_for_late_large_buffers() {
+        let most = 512 << 20;
+        assert_eq!(super::card_reserve(most), 64 << 20);
+        // Ordinary 448 MiB pool is full (`used = 448 MiB`, `reserved = 0`).
+        // A small 1 MiB buffer is refused so the 64 MiB reserve stays free.
+        assert_eq!(super::card_reserved_bytes(1 << 20, 1 << 20, 448 << 20, 0, most), None);
+        // A late 20 MiB compute scratch buffer qualifies (`len >= 16 MiB`) and draws 20 MiB from reserve.
+        assert_eq!(
+            super::card_reserved_bytes(20 << 20, 20 << 20, 448 << 20, 0, most),
+            Some(20 << 20)
+        );
+        // If 10 MiB of ordinary room is still free, a 24 MiB buffer only charges 14 MiB to reserve.
+        assert_eq!(
+            super::card_reserved_bytes(24 << 20, 24 << 20, 438 << 20, 0, most),
+            Some(14 << 20)
+        );
     }
 
     /// Joined runs hold every piece of the runs given, once, and no other.
@@ -1469,7 +1530,7 @@ impl Drop for Shadow {
             if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
             } else {
-                CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
+                card_release(card.size, card.reserved_bytes);
             }
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
                 CARD_BYTES[1].fetch_sub(card_hash_bytes(card.size), Ordering::Relaxed);
@@ -2921,13 +2982,14 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
-        let on_card = if big { card_for(size) } else { None };
+        let on_card = if big { card_for(size, len) } else { None };
         let (buffer, card) = match on_card {
-            Some(on_card) => {
+            Some((on_card, reserved_bytes)) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
                     start = format_args!("{:#x}", key.0),
                     len,
+                    reserved_kb = reserved_bytes >> 10,
                     "a buffer's host copy is in the card's memory"
                 );
                 let card = Card {
@@ -2936,6 +2998,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     dirty: Mutex::default(),
                     sent: Mutex::default(),
                     size,
+                    reserved_bytes,
                 };
                 (on_card, Some(card))
             }
@@ -3170,6 +3233,7 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
                 dirty: Mutex::default(),
                 sent: Mutex::default(),
                 size: len,
+                reserved_bytes: 0,
             };
             (on_card, Some(card))
         }

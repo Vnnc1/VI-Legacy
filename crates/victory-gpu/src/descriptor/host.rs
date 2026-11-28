@@ -1745,30 +1745,60 @@ fn cpu_raw_stage(device: &ID3D12Device) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
 }
 
 /// Advances an AMD raw buffer CPU descriptor (`SQ_BUF_RSRC_WORD0..3`) by `by`
-/// bytes (`1..16`) after verifying the first three dwords match `start` (48-bit
-/// GPU VA) and `bytes`. Safely returns `false` on non-matching / software adapters.
+/// bytes (`1..16`) after verifying its 48-bit GPU VA and byte/dword extent match
+/// `start` and `bytes`, preserving upper bits of `WORD1` (`STRIDE` / swizzle flags
+/// on GCN4 Polaris as well as RDNA). Safely returns `false` on software adapters.
 fn move_raw(at: D3D12_CPU_DESCRIPTOR_HANDLE, start: u64, bytes: u32, by: u32) -> bool {
-    if by == 0 || by >= bytes {
+    if by == 0 || by >= bytes || start >> 48 != 0 {
         return false;
     }
-    let mut words = [0u8; 16];
-    if !crate::host::read_into(at.ptr as *const u8, &mut words) {
+    let mut raw_bytes = [0u8; 32];
+    let slice = if crate::host::read_into(at.ptr as *const u8, &mut raw_bytes) {
+        &raw_bytes[..]
+    } else if crate::host::read_into(at.ptr as *const u8, &mut raw_bytes[..16]) {
+        &raw_bytes[..16]
+    } else {
         return false;
-    }
-    let word = |i: usize| u32::from_le_bytes([words[4 * i], words[4 * i + 1], words[4 * i + 2], words[4 * i + 3]]);
-    let address = u64::from(word(0)) | u64::from(word(1)) << 32;
-    if address != start || word(2) != bytes || start >> 48 != 0 {
-        return false;
-    }
+    };
     let moved = start + u64::from(by);
-    // SAFETY: thread-local CPU staging descriptor slot verified above.
-    unsafe {
-        let ptr = at.ptr as *mut u32;
-        ptr.write(moved as u32);
-        ptr.add(1).write((moved >> 32) as u32);
-        ptr.add(2).write(bytes - by);
+    if moved >> 48 != 0 {
+        return false;
     }
-    true
+    // Check offset 0 first (standard AMD 4-dword SRD), then +8/+16 in case of a driver header.
+    for base in [0usize, 8, 16] {
+        if base + 16 > slice.len() {
+            break;
+        }
+        let word = |i: usize| {
+            let off = base + 4 * i;
+            u32::from_le_bytes([slice[off], slice[off + 1], slice[off + 2], slice[off + 3]])
+        };
+        let w0 = word(0);
+        let w1 = word(1);
+        let w2 = word(2);
+        let address = u64::from(w0) | (u64::from(w1 & 0xffff) << 32);
+        if address != start {
+            continue;
+        }
+        let upper = w1 & !0xffff;
+        let stride = (w1 >> 16) & 0x3fff;
+        let new_w2 = if (stride == 0 || stride == 1) && w2 == bytes {
+            bytes - by
+        } else if stride == 4 && by.is_multiple_of(4) && w2 == bytes / 4 {
+            (bytes - by) / 4
+        } else {
+            continue;
+        };
+        // SAFETY: thread-local CPU staging descriptor slot verified above.
+        unsafe {
+            let ptr = (at.ptr + base) as *mut u32;
+            ptr.write(moved as u32);
+            ptr.add(1).write(((moved >> 32) as u32 & 0xffff) | upper);
+            ptr.add(2).write(new_w2);
+        }
+        return true;
+    }
+    false
 }
 
 fn raw_window(offset: u64, first: u64, count: u32, stride: u32) -> Option<(u64, u32)> {
@@ -2667,6 +2697,54 @@ mod tests {
         null_for(&view, heap.cpu(0));
         // SAFETY: a plain device query.
         assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+
+    #[test]
+    fn raw_buffer_view_shift_preserves_polaris_and_rdna_srd_fields() {
+        // Synthetic GCN4 Polaris SRD (`STRIDE = 4` in bits 29:16, `NUM_RECORDS = dwords`, `DATA_FORMAT` in word 3)
+        let start: u64 = 0x0001_2345_6780;
+        let bytes: u32 = 128; // 32 dwords
+        let mut slot = [
+            start as u32,
+            ((start >> 32) as u32 & 0xffff) | (4 << 16) | (1 << 30),
+            bytes / 4,
+            0x0002_7004,
+        ];
+        let handle = D3D12_CPU_DESCRIPTOR_HANDLE {
+            ptr: slot.as_mut_ptr() as usize,
+        };
+        assert!(move_raw(handle, start, bytes, 8));
+        assert_eq!(slot[0], (start + 8) as u32);
+        assert_eq!(slot[1], (((start + 8) >> 32) as u32 & 0xffff) | (4 << 16) | (1 << 30));
+        assert_eq!(slot[2], (bytes - 8) / 4);
+        assert_eq!(slot[3], 0x0002_7004);
+
+        if let Some(host) = host()
+            && let Some(buf) = host.uav_buffer(65536)
+            && let Some(stage_slot) = cpu_raw_stage(&host.device)
+        {
+            let raw_desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_TYPELESS,
+                ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Buffer: D3D12_BUFFER_SRV {
+                        FirstElement: 0,
+                        NumElements: 64,
+                        StructureByteStride: 0,
+                        Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+                    },
+                },
+            };
+            // SAFETY: live buffer and thread-local CPU staging descriptor slot.
+            let gpu_va = unsafe {
+                host.device.CreateShaderResourceView(&buf, Some(&raw_desc), stage_slot);
+                buf.GetGPUVirtualAddress()
+            };
+            let _ = move_raw(stage_slot, gpu_va, 256, 8);
+            // SAFETY: plain device health query.
+            assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+        }
     }
 
     /// Dynamic slots stay taken until given back, and runs do not wrap.

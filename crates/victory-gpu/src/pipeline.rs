@@ -312,6 +312,26 @@ pub(crate) fn idle_without_rays(this: This) -> bool {
         && !*RUN.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_WITH_RAYS").is_some_and(|v| v == "1"))
 }
 
+/// Whether `this` builds the title's occlusion pyramid and
+/// `VICTORY_OCCLUSION_OFF=1` asks for it not to be built. The pyramid is
+/// the scene's depth reduced to its nearest value per tile (a 256x256
+/// first pass, then a pass for the smaller levels); the title's culling
+/// leaves out what lies behind it. Built here it comes out too near in
+/// some frames (cross-lane reductions of a 64-lane wave), and visible
+/// things were left out: a character's torso, the yard seen through a
+/// window. Left unbuilt, the pyramid keeps the zeros it was made with (the
+/// far plane under the title's reversed depth), so nothing is left out,
+/// at the cost of drawing what is hidden.
+#[cfg(windows)]
+pub(crate) fn builds_occlusion(this: This) -> bool {
+    /// The two programs that write the pyramid (container hashes).
+    const PYRAMID: [&str; 2] = ["422b8982321f5205", "82849f7a614208eb"];
+    static OFF: OnceLock<bool> = OnceLock::new();
+    *OFF.get_or_init(|| std::env::var_os("VICTORY_OCCLUSION_OFF").is_some_and(|v| v == "1"))
+        && !this.is_null()
+        && pipeline(this).shaders.iter().any(|s| PYRAMID.contains(&s.hash.as_str()))
+}
+
 /// A stage of the builder was dropped after all: none runs from here on.
 #[cfg(windows)]
 pub(crate) fn builder_off(why: &'static str) {

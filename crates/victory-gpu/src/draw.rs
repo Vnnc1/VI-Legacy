@@ -2702,6 +2702,12 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
+        // `VICTORY_OCCLUSION_OFF=1`: the occlusion pyramid is not built, so
+        // the title's culling leaves nothing out.
+        if crate::pipeline::builds_occlusion(self.pipeline as This) {
+            once!("the occlusion pyramid is not built (VICTORY_OCCLUSION_OFF=1): nothing is culled by it");
+            return;
+        }
         // A program that serves rays which do not run is left out.
         if crate::pipeline::idle_without_rays(self.pipeline as This) {
             once!("the program that activates the screen probes' rays is left out: no rays run");

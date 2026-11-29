@@ -15,6 +15,7 @@ sem mesh shaders nem baricêntricas), Xeon E5-2666 v3, 16 GB de RAM.
 | Roupa explodindo em triângulos gigantes, torso sumindo | `arrange()` (com `VICTORY_PORT_CONSTANTS=1`) trocava páginas físicas que já tinham conteúdo; o jogo lia zeros (UV = 0, posições lixo) | **Corrigido** (`Section::filled`; 0 desenhos explodidos em 421 contra 1 em 435) |
 | Dados de malha/textura velhos depois de carregar | Gravações do DirectStorage em páginas físicas não avisavam a GPU | **Corrigido** (`section_will_write` antes, `section_written` depois; sem custo de FPS) |
 | Tomadas inteiras pretas ou cinza depois de cortes de câmera | A escolha automática do produtor da cena HDR pegava passes intermediários | **Corrigido** (`VICTORY_SPATIAL_SCENE_AUTO` agora desligado por padrão; 13 de 60 quadros mortos → 0 de 55) |
+| Torso da protagonista sumindo e exterior pela janela virando mancha escura (cena jogável) | A pirâmide de oclusão do jogo (profundidade reduzida ao valor mais próximo por bloco, com reduções entre lanes de uma onda de 64) sai perto demais em alguns quadros, e o descarte do jogo joga fora coisas visíveis | **Corrigido por contorno** (`VICTORY_OCCLUSION_OFF=1`: a pirâmide não é construída e nada é descartado; custa desenhar o que está escondido). O conserto definitivo é achar o erro da redução no tradutor |
 | Pele/objetos pretos onde a textura ainda não chegou | Slot de textura sem textura no host lê zeros | **Portado, opcional** (`VICTORY_NEUTRAL_NULL_VIEWS=1` = cinza; `VICTORY_DEBUG_NULL_VIEWS=1` = xadrez magenta). Testado: mais de 8 mil slots cobertos, mas o topo do cabelo da protagonista fica cinza-claro; fora do lançador padrão até a causa (textura do cabelo que não chega) ser resolvida |
 | Cabelo pontilhado, piscadas, branco estourado, cena "lavada" | A cena era apresentada **antes** do anti-aliasing temporal e do pós-processamento do jogo (o caminho FSR de 11 passes não funciona aqui) | **Corrigido** (`VICTORY_UPSCALER=6` + `VICTORY_SPATIAL_SCENE_PS=off`): o jogo apresenta a própria imagem final, com TAA, gradação de cor, exposição e profundidade de campo — ver §3.1 |
 | Fundo estourado em algumas tomadas, mãos pretas | Não investigado ainda | Pendente |
@@ -77,10 +78,9 @@ O único TDR desta fase aconteceu com o atalho desligado **e o FSR ainda
 ativo** (o patch do upscaler não tinha sido aplicado por diferença de
 hash, já corrigida). Com o TAA do jogo, três execuções seguidas sem TDR.
 
-Pendências vistas na imagem final: em cena jogável, partes do torso da
-protagonista e o exterior visto pela janela aparecem errados em alguns
-quadros (provavelmente vetores de movimento ou histórico do TAA); uma
-tomada clara demais no começo do flashback.
+Pendência vista na imagem final: uma tomada clara demais no começo do
+flashback. O torso e a janela errados não eram do TAA: a cena antes dele
+já vinha assim; a causa era a pirâmide de oclusão (ver tabela).
 
 ### 3.2 Luz indireta sem ray tracing
 O jogo calcula luz indireta e reflexos com ray tracing; aqui o construtor

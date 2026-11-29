@@ -149,6 +149,13 @@ fn install() {
             let gone = (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
                 || r.ExceptionCode == EXCEPTION_IN_PAGE_ERROR)
                 && read;
+            if r.ExceptionCode == EXCEPTION_GUARD_PAGE
+                && r.NumberParameters >= 2
+                && crate::copystat::touch::claim(r.ExceptionInformation[1], context)
+            {
+                // The readback trace's guard: the copy runs on.
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
             if gone || r.ExceptionCode == EXCEPTION_GUARD_PAGE {
                 context.Rip = (&raw const victory_copy_guarded_fault) as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
@@ -158,6 +165,13 @@ fn install() {
             let gone = (r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
                 || r.ExceptionCode == EXCEPTION_IN_PAGE_ERROR)
                 && write;
+            if r.ExceptionCode == EXCEPTION_GUARD_PAGE
+                && r.NumberParameters >= 2
+                && crate::copystat::touch::claim(r.ExceptionInformation[1], context)
+            {
+                // The readback trace's guard: the copy runs on.
+                return EXCEPTION_CONTINUE_EXECUTION;
+            }
             if gone || r.ExceptionCode == EXCEPTION_GUARD_PAGE {
                 context.Rip = (&raw const victory_write_guarded_fault) as u64;
                 return EXCEPTION_CONTINUE_EXECUTION;
@@ -173,6 +187,18 @@ fn install() {
 
 #[cfg(not(target_arch = "x86_64"))]
 fn install() {}
+
+/// The instructions of the in-place copies that touch title memory (read,
+/// write), for telling the runtime's touches from the title's.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn guarded_sites() -> [usize; 2] {
+    [(&raw const victory_copy_guarded_at) as usize, (&raw const victory_write_guarded_at) as usize]
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub(crate) fn guarded_sites() -> [usize; 2] {
+    [usize::MAX; 2]
+}
 
 #[cfg(target_arch = "x86_64")]
 fn guarded(to: *mut u8, from: *const u8, len: usize) -> bool {
@@ -209,6 +235,7 @@ pub(crate) fn copy(to: *mut u8, from: *const u8, len: usize) -> bool {
         return false;
     }
     let whole = guarded(to, from, len);
+    crate::copystat::touch::rearm();
     if whole {
         COUNT[0].fetch_add(1, Relaxed);
         COUNT[1].fetch_add(len as u64, Relaxed);
@@ -228,6 +255,7 @@ pub(crate) fn write(to: *mut u8, from: *const u8, len: usize) -> bool {
         return false;
     }
     let whole = guarded_write(to, from, len);
+    crate::copystat::touch::rearm();
     if whole {
         WCOUNT[0].fetch_add(1, Relaxed);
         WCOUNT[1].fetch_add(len as u64, Relaxed);

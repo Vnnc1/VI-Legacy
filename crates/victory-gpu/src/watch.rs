@@ -618,6 +618,17 @@ pub(crate) fn serialized<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
+/// [`serialized`] if the lock is free now (`None` if this or another thread
+/// holds it).
+pub(crate) fn try_serialized<R>(f: impl FnOnce() -> R) -> Option<R> {
+    let _g = match GUARDS.try_lock() {
+        Ok(g) => g,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => return None,
+    };
+    Some(f())
+}
+
 /// Held shared by a read of title memory in place, and alone by the runtime
 /// while it changes what title memory shows.
 ///

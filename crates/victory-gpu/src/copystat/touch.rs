@@ -4,9 +4,15 @@
 //! After a `RelayFetch` / `CardFetch` merge changes title memory, its 4 KiB
 //! pages get `PAGE_GUARD` on top of their protection. The first access by
 //! any thread raises a guard exception, which the system clears before our
-//! vectored handler sees it; the handler notes the copy and the faulting
-//! instruction and lets the access run. Copies whose landed pages are never
-//! touched by the title's code are the candidates for staying in VRAM.
+//! vectored handler sees it; the handler notes the copy and a few frames of
+//! the faulting stack and lets the access run. Copies whose landed pages are
+//! never touched by the title's code are the candidates for staying in VRAM.
+//!
+//! The runtime's own copies of title memory (`plaincopy`) touch these pages
+//! too (to send them to the card again, or to merge the next fetch). Those
+//! touches are noted apart, with their callers, and the page is guarded
+//! again once the copy is done, so they do not hide a later read by the
+//! title.
 //!
 //! A page whose guard is cleared by something else (the write guard in
 //! `watch.rs`, a remap, the title's own `VirtualProtect`) counts as lost, not
@@ -15,7 +21,7 @@
 //! disarm first (`watch::opening`), and the title's are not expected on GPU
 //! output buffers. Opt in for measurement runs only.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 
 use windows_sys::Win32::System::Memory::{
@@ -23,15 +29,28 @@ use windows_sys::Win32::System::Memory::{
 };
 
 const KPAGE: usize = 4096;
+/// Frames kept per touch: the faulting instruction and its callers.
+const FRAMES: usize = 6;
+type Stack = [usize; FRAMES];
+
+/// Per copy: pages armed, first touched by the title, first touched by the
+/// runtime, lost.
+const ARMED: usize = 0;
+const BY_TITLE: usize = 1;
+const BY_RUNTIME: usize = 2;
+const LOST: usize = 3;
 
 #[derive(Default)]
 struct Trace {
     /// Kernel page number → copy id, for pages guarded and not yet touched.
     armed: BTreeMap<usize, u64>,
-    /// (copy id, faulting instruction) → touches since the last line.
-    touches: HashMap<(u64, usize), u64>,
-    /// Copy id → [pages armed, touched, lost] since the last line.
-    pages: HashMap<u64, [u64; 3]>,
+    /// (copy id, whether the runtime's copy touched, stack) → touches since
+    /// the last line.
+    touches: HashMap<(u64, bool, Stack), u64>,
+    /// Copy id → counts by `ARMED`, `BY_TITLE`, `BY_RUNTIME`, `LOST`.
+    pages: HashMap<u64, [u64; 4]>,
+    /// Pages the runtime's copies touched, to guard again after the copy.
+    rearm: Vec<(usize, u64)>,
 }
 
 static TRACE: LazyLock<Option<Mutex<Trace>>> = LazyLock::new(|| {
@@ -77,26 +96,60 @@ fn set(from: usize, to: usize, protect: u32) -> bool {
     unsafe { VirtualProtect((from * KPAGE) as *const _, (to - from) * KPAGE, protect, &mut old) != 0 }
 }
 
-/// Guards the pages of `[at, at + len)` for copy `id`. The caller holds the
-/// write guard's lock (`watch::serialized`), so no protection it relies on
-/// changes underneath.
-pub(crate) fn arm(id: u64, at: usize, len: usize) {
-    let Some(mut t) = trace() else { return };
-    install();
-    let (first, last) = (at / KPAGE, at.saturating_add(len).div_ceil(KPAGE));
+fn guardable(protect: u32) -> bool {
+    protect != 0 && protect & (PAGE_GUARD | PAGE_NOACCESS) == 0
+}
+
+/// Guards `[first, last)` for copy `id`; the pages guarded.
+fn guard(t: &mut Trace, id: u64, first: usize, last: usize) -> u64 {
     let mut armed = 0;
     regions(first, last, |from, to, protect| {
-        if protect & (PAGE_GUARD | PAGE_NOACCESS) != 0 || protect == 0 {
-            return;
-        }
-        if set(from, to, protect | PAGE_GUARD) {
+        if guardable(protect) && set(from, to, protect | PAGE_GUARD) {
             for page in from..to {
                 t.armed.insert(page, id);
             }
             armed += (to - from) as u64;
         }
     });
-    t.pages.entry(id).or_default()[0] += armed;
+    armed
+}
+
+/// Guards again the pages the runtime's copies touched. The caller holds the
+/// write guard's lock.
+fn rearm_locked(t: &mut Trace) {
+    let pending = std::mem::take(&mut t.rearm);
+    for (page, id) in pending {
+        if !t.armed.contains_key(&page) {
+            guard(t, id, page, page + 1);
+        }
+    }
+}
+
+/// Guards the pages of `[at, at + len)` for copy `id`. The caller holds the
+/// write guard's lock (`watch::serialized`), so no protection it relies on
+/// changes underneath.
+pub(crate) fn arm(id: u64, at: usize, len: usize) {
+    let Some(mut t) = trace() else { return };
+    install();
+    rearm_locked(&mut t);
+    let (first, last) = (at / KPAGE, at.saturating_add(len).div_ceil(KPAGE));
+    let armed = guard(&mut t, id, first, last);
+    t.pages.entry(id).or_default()[ARMED] += armed;
+}
+
+/// After a runtime copy of title memory: guards again what it touched, if
+/// the write guard's lock can be had now (else the next [`arm`] does).
+pub(crate) fn rearm() {
+    if !on() {
+        return;
+    }
+    crate::watch::try_serialized(|| {
+        if let Some(mut t) = trace()
+            && !t.rearm.is_empty()
+        {
+            rearm_locked(&mut t);
+        }
+    });
 }
 
 /// Before the runtime's kernel write into `[at, at + len)`: takes the guard
@@ -104,6 +157,7 @@ pub(crate) fn arm(id: u64, at: usize, len: usize) {
 pub(crate) fn disarm(at: usize, len: usize) {
     let Some(mut t) = trace() else { return };
     let (first, last) = (at / KPAGE, at.saturating_add(len).div_ceil(KPAGE));
+    t.rearm.retain(|&(page, _)| page < first || page >= last);
     let pages: Vec<usize> = t.armed.range(first..last).map(|(&p, _)| p).collect();
     if pages.is_empty() {
         return;
@@ -122,10 +176,84 @@ pub(crate) fn disarm(at: usize, len: usize) {
 pub(crate) fn forget(at: usize, len: usize) {
     let Some(mut t) = trace() else { return };
     let (first, last) = (at / KPAGE, at.saturating_add(len).div_ceil(KPAGE));
+    t.rearm.retain(|&(page, _)| page < first || page >= last);
     let pages: Vec<usize> = t.armed.range(first..last).map(|(&p, _)| p).collect();
     for page in pages {
         t.armed.remove(&page);
     }
+}
+
+#[repr(C, align(16))]
+struct Aligned16(windows_sys::Win32::System::Diagnostics::Debug::CONTEXT);
+
+/// The faulting instruction and its first callers, from the fault's context.
+fn stack(context: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> Stack {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        RtlLookupFunctionEntry, RtlVirtualUnwind, UNW_FLAG_NHANDLER,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentThreadStackLimits;
+    let (mut low, mut high) = (0usize, 0usize);
+    // SAFETY: out pointers of the right size.
+    unsafe { GetCurrentThreadStackLimits(&mut low, &mut high) };
+    // `RtlVirtualUnwind` stores the context 16-byte aligned (see crash.rs).
+    let mut aligned = Aligned16(*context);
+    let c = &mut aligned.0;
+    let mut frames = [0usize; FRAMES];
+    frames[0] = c.Rip as usize;
+    for frame in frames.iter_mut().skip(1) {
+        let rsp = c.Rsp as usize;
+        if rsp < low || rsp + 8 > high {
+            break;
+        }
+        let mut image = 0;
+        // SAFETY: looks up the function table entry covering `Rip`, if any.
+        let entry = unsafe { RtlLookupFunctionEntry(c.Rip, &mut image, std::ptr::null_mut()) };
+        if entry.is_null() {
+            // A leaf (the copy routines are): the return address is on top.
+            // SAFETY: `rsp` is inside this thread's stack.
+            c.Rip = unsafe { (rsp as *const u64).read() };
+            c.Rsp += 8;
+        } else {
+            let (mut data, mut establisher) = (std::ptr::null_mut(), 0);
+            // SAFETY: `entry` belongs to `image`; the context is our copy.
+            unsafe {
+                RtlVirtualUnwind(
+                    UNW_FLAG_NHANDLER,
+                    image,
+                    c.Rip,
+                    entry,
+                    c,
+                    &mut data,
+                    &mut establisher,
+                    std::ptr::null_mut(),
+                )
+            };
+        }
+        if c.Rip == 0 {
+            break;
+        }
+        *frame = c.Rip as usize;
+    }
+    frames
+}
+
+/// A guard exception at `at`: if the page is one we armed, notes the touch
+/// and returns true (the system already took the guard off, so the access
+/// passes when run again). Also asked by `plaincopy`'s handler, which may
+/// stand before ours.
+pub(crate) fn claim(at: usize, context: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> bool {
+    let page = at / KPAGE;
+    let Some(mut t) = trace() else { return false };
+    let Some(id) = t.armed.remove(&page) else {
+        return false;
+    };
+    let runtime = crate::plaincopy::guarded_sites().contains(&(context.Rip as usize));
+    if runtime {
+        t.rearm.push((page, id));
+    }
+    *t.touches.entry((id, runtime, stack(context))).or_default() += 1;
+    t.pages.entry(id).or_default()[if runtime { BY_RUNTIME } else { BY_TITLE }] += 1;
+    true
 }
 
 fn install() {
@@ -136,22 +264,16 @@ fn install() {
     };
     unsafe extern "system" fn on_guard(info: *mut EXCEPTION_POINTERS) -> i32 {
         // SAFETY: the system passes the exception being dispatched.
-        let r = unsafe { &*(*info).ExceptionRecord };
+        let (r, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
         if r.ExceptionCode != EXCEPTION_GUARD_PAGE || r.NumberParameters < 2 {
             return EXCEPTION_CONTINUE_SEARCH;
         }
-        let (at, rip) = (r.ExceptionInformation[1], r.ExceptionAddress as usize);
-        let Some(mut t) = trace() else {
-            return EXCEPTION_CONTINUE_SEARCH;
-        };
         // Not ours: the title's own guard pages go to its handlers.
-        let Some(id) = t.armed.remove(&(at / KPAGE)) else {
-            return EXCEPTION_CONTINUE_SEARCH;
-        };
-        *t.touches.entry((id, rip)).or_default() += 1;
-        t.pages.entry(id).or_default()[1] += 1;
-        // The system took the guard off: the access runs again and passes.
-        EXCEPTION_CONTINUE_EXECUTION
+        if claim(r.ExceptionInformation[1], context) {
+            EXCEPTION_CONTINUE_EXECUTION
+        } else {
+            EXCEPTION_CONTINUE_SEARCH
+        }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
     // SAFETY: the handler only touches the trace's state.
@@ -160,10 +282,9 @@ fn install() {
     });
 }
 
-/// The module holding `rip` and its offset in it: a listed module by file
-/// name, else the allocation it lies in (the title's mapped image: the
-/// offset is then its RVA).
-fn code_at(rip: usize) -> (String, usize) {
+/// `module+offset` for a code address: a listed module by file name, else
+/// the allocation it lies in (the offset is then the RVA of a mapped image).
+fn code_at(rip: usize) -> String {
     use windows_sys::Win32::Foundation::HMODULE;
     use windows_sys::Win32::System::LibraryLoader::{
         GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
@@ -183,14 +304,14 @@ fn code_at(rip: usize) -> (String, usize) {
         // SAFETY: a sized buffer.
         let n = unsafe { GetModuleFileNameW(module, name.as_mut_ptr(), name.len() as u32) } as usize;
         let path = String::from_utf16_lossy(&name[..n]);
-        let file = path.rsplit(['\\', '/']).next().unwrap_or(&path).to_owned();
-        return (file, rip - module as usize);
+        let file = path.rsplit(['\\', '/']).next().unwrap_or(&path);
+        return format!("{file}+{:#x}", rip - module as usize);
     }
     match query(rip) {
         Some(info) if !info.AllocationBase.is_null() => {
-            ("unlisted".to_owned(), rip - info.AllocationBase as usize)
+            format!("unlisted+{:#x}", rip - info.AllocationBase as usize)
         }
-        _ => ("unknown".to_owned(), rip),
+        _ => format!("{rip:#x}"),
     }
 }
 
@@ -219,38 +340,52 @@ pub(super) fn log(frames: f64) {
         }
         for (page, id) in lost {
             t.armed.remove(&page);
-            t.pages.entry(id).or_default()[2] += 1;
+            t.pages.entry(id).or_default()[LOST] += 1;
         }
-        let pending = t.armed.len();
+        tracing::info!(
+            "readback touch pending_pages={} rearm_pending={}",
+            t.armed.len(),
+            t.rearm.len()
+        );
         let touches: Vec<_> = std::mem::take(&mut t.touches).into_iter().collect();
         let pages: Vec<_> = std::mem::take(&mut t.pages).into_iter().collect();
-        tracing::info!("readback touch pending_pages={pending}");
         (touches, pages)
     };
     let mut pages = pages;
-    pages.sort_unstable_by_key(|&(id, [armed, ..])| (std::cmp::Reverse(armed), id));
-    for &(id, [armed, touched, lost]) in pages.iter().take(12) {
+    pages.sort_unstable_by_key(|&(id, counts)| (std::cmp::Reverse(counts[ARMED]), id));
+    for &(id, counts) in pages.iter().take(16) {
         tracing::info!(
-            "readback touch id={id} armed_pages/frame={:.1} touched_pages/frame={:.1} lost_pages/frame={:.1}",
-            armed as f64 / frames,
-            touched as f64 / frames,
-            lost as f64 / frames,
+            "readback touch id={id} armed_pages/frame={:.1} title_touched_pages/frame={:.1} runtime_touched_pages/frame={:.1} lost_pages/frame={:.1}",
+            counts[ARMED] as f64 / frames,
+            counts[BY_TITLE] as f64 / frames,
+            counts[BY_RUNTIME] as f64 / frames,
+            counts[LOST] as f64 / frames,
         );
     }
-    // Resolved after the trace's lock is let go: module lookups take the
-    // loader's.
-    let mut by_code: BTreeMap<(String, usize, u64), u64> = BTreeMap::new();
-    for ((id, rip), n) in touches {
-        let (module, offset) = code_at(rip);
-        *by_code.entry((module, offset, id)).or_default() += n;
+    // Grouped by stack across copies; resolved after the trace's lock is
+    // let go (module lookups take the loader's).
+    let mut by_stack: HashMap<(bool, Stack), (u64, HashSet<u64>)> = HashMap::new();
+    for ((id, runtime, stack), n) in touches {
+        let entry = by_stack.entry((runtime, stack)).or_default();
+        entry.0 += n;
+        entry.1.insert(id);
     }
-    let mut rows: Vec<_> = by_code.into_iter().collect();
-    rows.sort_unstable_by_key(|&(ref key, n)| (std::cmp::Reverse(n), key.clone()));
-    for ((module, offset, id), n) in rows.into_iter().take(16) {
-        tracing::info!(
-            "readback toucher id={id} code={module}+{offset:#x} touches/frame={:.2}",
-            n as f64 / frames
-        );
+    let mut rows: Vec<_> = by_stack.into_iter().collect();
+    rows.sort_unstable_by_key(|&((runtime, stack), (n, _))| (runtime, std::cmp::Reverse(n), stack));
+    for runtime in [false, true] {
+        for ((_, stack), (n, ids)) in rows.iter().filter(|r| r.0.0 == runtime).take(12) {
+            let via: Vec<String> = stack[1..].iter().filter(|&&f| f != 0).map(|&f| code_at(f)).collect();
+            let mut ids: Vec<u64> = ids.iter().copied().collect();
+            ids.sort_unstable();
+            ids.truncate(6);
+            tracing::info!(
+                "readback toucher by={} code={} via={} ids={ids:?} touches/frame={:.2}",
+                if runtime { "runtime" } else { "title" },
+                code_at(stack[0]),
+                via.join(","),
+                *n as f64 / frames
+            );
+        }
     }
 }
 
@@ -280,6 +415,47 @@ mod tests {
                 (2, 4, PAGE_READWRITE)
             ]
         );
+        // SAFETY: the allocation above.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn title_reads_are_seen_after_the_runtime_copy_rearms() {
+        // SAFETY: set before any test reads the trace's switch; no other
+        // test reads this variable.
+        unsafe { std::env::set_var("VICTORY_READBACK_TOUCH", "1") };
+        if !on() {
+            return; // The switch was read before this test set it.
+        }
+        // SAFETY: a fresh allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(std::ptr::null(), 2 * KPAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE)
+        } as usize;
+        assert_ne!(p, 0);
+        const ID: u64 = u64::MAX - 7;
+        let count = || trace().expect("on").pages[&ID];
+        crate::watch::serialized(|| arm(ID, p + 16, 8));
+        // The runtime's copy: noted apart, and the page is guarded again.
+        let mut into = [1u8; 64];
+        assert!(crate::plaincopy::copy(into.as_mut_ptr(), p as *const u8, into.len()));
+        assert_eq!(into, [0; 64]);
+        rearm();
+        assert_eq!(count(), [1, 0, 1, 0]);
+        assert_eq!(trace().expect("on").armed.get(&(p / KPAGE)), Some(&ID));
+        // SAFETY: committed pages of ours; the guard lets the read through.
+        let read = |at: usize| unsafe { std::ptr::read_volatile(at as *const u8) };
+        // A plain read stands for the title's.
+        assert_eq!(read(p + 16) + read(p + 20), 0);
+        // The second page was never armed.
+        assert_eq!(read(p + KPAGE), 0);
+        let [armed, by_title, ..] = count();
+        assert_eq!((armed, by_title), (1, 1));
+        assert!(!trace().expect("on").armed.contains_key(&(p / KPAGE)));
+        // Disarming takes the guard off without a touch.
+        crate::watch::serialized(|| arm(ID, p, 1));
+        crate::watch::opening(p, KPAGE);
+        assert_eq!(read(p), 0);
+        assert_eq!(count()[..2], [2, 1]);
         // SAFETY: the allocation above.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }

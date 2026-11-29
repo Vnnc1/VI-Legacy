@@ -131,10 +131,23 @@ Para ver quem lê o que a GPU devolveu, ligue também `VICTORY_READBACK_TOUCH=1`
 
 | Linha | Significado |
 | --- | --- |
-| `readback touch id=… armed_pages/frame touched_pages/frame lost_pages/frame` | Páginas armadas, tocadas e perdidas por cópia (`id` igual ao do `RelayFetch`). Perdida é a página cuja guarda foi removida por outra proteção ou remapeamento. |
-| `readback toucher id=… code=<módulo>+<offset>` | Instrução que tocou primeiro. Para a imagem do título (`unlisted`), o offset é a RVA, candidata a hook nativo. |
+| `readback touch id=… armed_pages/frame title_touched_pages/frame runtime_touched_pages/frame lost_pages/frame` | Páginas armadas por cópia (`id` igual ao do `RelayFetch`), quantas o código do jogo tocou primeiro, quantas as cópias do próprio runtime (`plaincopy`) leram, e quantas perderam a guarda por outra proteção ou remapeamento. Depois de uma leitura do runtime a guarda é rearmada, para não esconder uma leitura posterior do jogo. |
+| `readback toucher by=title\|runtime code=<módulo>+<offset> via=<chamadores>` | Instrução que tocou e até cinco chamadores. Na imagem do título o offset é a RVA, candidata a hook nativo. No runtime, resolva os offsets de `victory.exe` com o `victory.pdb` da mesma build. |
 
 Uma cópia com páginas armadas, nenhum toque do título e poucas perdidas ao longo de 60–90 s é candidata a ficar só na VRAM. Leituras do kernel não geram toque, e o mapa aumenta o tempo de quadro.
+
+#### Resultado da medição de 29/11 (`--preset low`, 90 s de cena, RX 580)
+
+Rodada com mapa e trace ligados: 1,8 FPS (o trace custa FPS), 5.900 draws/quadro, sem TDR. As buscas na VRAM somaram cerca de 28 MB/quadro, em dez cópias que respondem por quase todo o volume. Nenhuma delas foi tocada pelo código do jogo em 18 intervalos. Os toques do jogo ficaram em cópias pequenas, fora dessa lista.
+
+| Grupo | Cópias (tamanho do buffer) | Busca/quadro | O que acontece hoje |
+| --- | --- | --- | --- |
+| A — só GPU | 50 MiB, 25 MiB, 12 MiB, 1,2 MiB, 1 MiB | ~14 MB | Nem o jogo nem o runtime leem. De 1 a 9% das páginas perdem a guarda, então ainda pode existir leitura não vista. |
+| B — ida e volta | 45 MiB, 5,2 MiB, 8 MiB, 1,5 MiB, 0,64 MiB | ~11 MB | O jogo não lê. O runtime relê o que acabou de receber: `Shadow::update` → `update_free` (refresh para a GPU, em `Batch::update_parts`), `Shadow::card_merge_relay` (merge seguinte) e `Shadow::merge_under_writes` (`stale_under_flights` no `submit`). |
+
+O grupo B indica que o próprio merge do retorno suja as páginas no write-watch, e o refresh seguinte as lê de novo para enviá-las à GPU de onde vieram. Corrigir isso reduz `copying back` e `preparing: copies` ao mesmo tempo.
+
+Uma rodada cobre uma cena. Uma cópia lida raramente, por exemplo ao salvar ou trocar de área, pode não aparecer. Por isso o corte não deve ser um "nunca buscar": o retorno passa a ser sob demanda. A cópia fica na VRAM, a página do jogo fica guardada, e um toque do jogo dispara a busca antes de liberar o acesso.
 
 Compare endereços das dependências com os buffers mais buscados na mesma execução. O mapa observa os comandos que passam pelo runtime. Leituras diretas do código x86-64 do jogo ficam fora dessa observação, de modo que um buffer sem dependência registrada ainda pode precisar de sincronização. Compare FPS em rodadas separadas com o mapa desligado.
 

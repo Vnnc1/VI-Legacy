@@ -1,200 +1,234 @@
-# VItoriaBr
+# VI-Legacy
+
+![Licença](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)
+![Plataforma](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6)
+![Gráficos](https://img.shields.io/badge/Direct3D%2012-Shader%20Model%206.5%2B-ED1C24)
+![Alvo](https://img.shields.io/badge/hardware-RX%20580%20%7C%20Xeon%20%7C%20Ryzen%205%205500%20%7C%2016GB%20RAM-success)
+![Linguagem](https://img.shields.io/badge/language-Rust-DEA584)
 
 > 🇧🇷 **Português** | [🇺🇸 **English below**](#english)
 
-Camada nativa de execução em Windows para **um título Xbox Series X|S**, rodando diretamente a partir dos arquivos que o próprio usuário possui.
+Camada nativa de compatibilidade e tradução em Windows para executar **um título Xbox Series X|S** diretamente em **placas de vídeo antigas (Shader Model 6.5, sem Mesh Shaders e sem Ray Tracing)** e **PCs de entrada / intermediários da geração 2017–2022** — como **Radeon RX 580 8 GB**, **kits Xeon X99**, **Ryzen 5 5500 / 3600** e máquinas com **16 GB de RAM**.
 
-O código x86-64 original do título executa inalterado dentro do nosso processo; o **VItoriaBr** fornece a plataforma Xbox/GDK por baixo e traduz os dados e shaders do console (D3D12.X / GFX10 → D3D12 / DXIL). Veja [docs/architecture.md](docs/architecture.md).
+Enquanto a maioria dos esforços foca em GPUs modernas de última geração (SM 6.6+, Mesh Shaders nativos, 16 GB de VRAM e 32–64 GB de RAM), o **VI-Legacy** nasce com uma missão clara e aberta à comunidade: **provar até onde conseguimos levar o hardware acessível que a maioria das pessoas realmente tem em casa**, substituindo recursos exclusivos de última geração por emulação em software/compute, geometria inteligente e gerenciamento agressivo de VRAM e RAM.
 
-> **Base e licença:** Fork/continuação baseada no projeto open-source [Marvisak/VIctory](https://github.com/Marvisak/VIctory), com integração das melhorias GPL-3.0 de renderização do mundo 3D, iluminação, relay/VRAM e otimizador DXIL de [fxceless/victory-fork](https://github.com/fxceless/victory-fork), mantido sob a licença **GPL-3.0-or-later** ([LICENSE](LICENSE)). **Este repositório não contém nem distribui nenhum arquivo de jogo** — todos os caminhos de jogo, cache e dados devem ficar fora do repositório ([docs/asset-policy.md](docs/asset-policy.md)).
-
----
-
-## Status e Progresso (2026-11-24)
-
-**Atualização local da RX 580, 26/11/2026.** A abertura chega aos créditos animados e às legendas após o carregamento. A primeira cena 3D e a jogabilidade ainda aguardam confirmação. O perfil de execução, as capturas e os próximos ajustes estão no [guia de continuidade da RX 580](docs/continuidade-rx580.md).
-
-**Ainda não jogável no mundo 3D.** O título inicia, roda os menus e vídeos a 30 fps cravados, salva perfil/configurações e carrega o mundo 3D, onde ainda ocorrem descartes de shaders não traduzidos e timeouts (TDR) em submissões pesadas de `DispatchMesh`.
-
-### Testes reais em hardware (NVIDIA Blackwell)
-Testado em: **Windows 11 Pro (build 26300)** · **Ryzen 7 5700X** · **40 GB RAM** · **NVIDIA RTX 5060 Ti 16 GB** (SM 6.6 + Mesh Shaders, driver `621.24`), sobre dump local Xbox Series `1.0.2.1`.
-
-| Estágio | Estado |
-|---------|--------|
-| Boot, telas iniciais (acessibilidade, idioma PT-BR, configurações, legal) | ✅ Funciona — **30 fps** |
-| Vídeo de introdução com áudio | ✅ Funciona (render limpo) |
-| Tela inicial, seletor de conta, perfil e saves persistentes | ✅ Funciona |
-| Tela de loading entrando no mundo (~50 s) | ✅ Funciona |
-| Mundo 3D (cutscene de abertura e prólogo) | 🟡 **Renderizando ao vivo na RTX 5060 Ti (`~3 fps` no 1º run com `VICTORY_RELAY=2`, sem TDR)** — áreas na sombra ainda escuras (RT bounce light em progresso) |
-
-### Cobertura de Shaders & PSOs medida na RTX 5060 Ti (`1.0.2.1`)
-Medido com `victory translate --validate --pipelines` (`dxil.dll` Windows SDK `10.0.26100.0` + driver NVIDIA `621.24`):
-- **Containers analisados:** `26.599` (`26.148` programas traduzidos para IR e 100% estruturados — `40,6 milhões` de instruções IR).
-
-| Estágio | DXIL emitidos | Validados (`dxil.dll`) | PSOs aceitos (RTX 5060 Ti) | Taxa (PSOs / emitidos) |
-|---------|---------------|------------------------|----------------------------|------------------------|
-| **Vertex + Pixel** | `14.248 / 14.259` | `14.248` | **`14.248`** | **100,0%** |
-| **Mesh** | `8.765 / 8.765` | `8.694` | **`8.765`** | **100,0%** |
-| **Compute** | `2.728 / 2.734` | `2.728` | **`2.331`** | **85,4%** |
-| **Total** | **`25.741 / 25.758` (99,9%)** | **`25.670`** | **`25.344`** | **98,5%** |
-
-> Os únicos `397` PSOs recusados pela RTX 5060 Ti são compute shaders que exigem **wave64** (GPUs NVIDIA são wave32).
-
-### Melhorias já aplicadas no VItoriaBr
-- **Assinaturas e interpolação reconciliadas** (`c0b60a0`, `crates/victory-shader/src/emit/{shader,container}.rs`):
-  - `reconcile_row_interp` foi restaurada (o merge grande a havia removido): elementos empacotados na mesma row compartilham um único modo de interpolação; **~250 shaders** deixaram de falhar no `dxil.dll`.
-  - A ordem dos elementos de `ISG1`/`OSG1` agora é a do console (sem ordenar por registrador), fechando as **33 falhas de input signature** e **39 de output signature**.
-  - Resultado no v7: **`25.588` validados** (eram `25.413`).
-- **Descritores de tabela com índice calculado lidos como dado (SLOT_VIEWS)** (`b62bbc0`, `18df163`, `77ad907`, `crates/victory-shader/src/emit/lower.rs` + `crates/victory-gpu`):
-  - A nova root SRV `SLOT_VIEWS` (252) expõe, por slot do heap, o endereço/len/stride da view de buffer; o emissor usa essa tabela quando o console lê o **endereço de um descritor** cujo índice é calculado em runtime.
-  - `calculateLOD` de texturas array agora deixa a coordenada do slice `undef`, como o DXC exige; isso zerou os `3` `out of bound coord must be undef`.
-  - Resultado no v13: **`25.741 / 25.758` DXIL (99,9%)**, **`25.670` validados**, **`25.344` PSOs**; as categorias `descriptor read only as data` (40), `out of bound coord` (3) e `descriptor chosen by control flow` (40) foram **zeradas**.
-- **Dois samplers imediatos escolhidos por branch** (`67bb579`, `c248547`): o phi entre os dois samplers constantes virou um handle de **static sampler range** com índice dinâmico. O seletor é um **phi de caminho no join** (true vindo do segundo predecessor), não `reach[pred]` — este último definia o valor em um predecessor e não dominava o join, invalidando o bitcode. Os **40** shaders da categoria (`37 PS_TexturedLit` + `3 MST_DS`) agora emitem, validam e criam PSO.
-- **Rastreamento completo de estado de `Shadow` buffers no `HostList`** (`crates/victory-gpu/src/{shadow,host,indirect,draw}.rs`):
-  - Antes, `indirect::done()` deixava `title buffer` compartilhados presos em `D3D12_RESOURCE_STATE_UNORDERED_ACCESS`, causando erros de validação em `IASetVertexBuffers` e `id=527` no D3D12 Debug Layer.
-  - Agora cada `Shadow` buffer rastreia seu estado via `prelude()` e transições intra-lista (`GENERIC_READ` para VB/IB/CBV/SRV/Indirect `args`+`counter`, `UNORDERED_ACCESS` para UAV/clamp), **zerando os erros de barreira no D3D12 Debug Layer** e estendendo significativamente a execução dentro do mundo 3D na RTX 5060 Ti.
-- **Suporte a `MIMG` `a16` e operações LDS de byte/half** (`2471a62`, `crates/victory-shader/src/emit/lower.rs`):
-  - `image_sample_b`, `_cl`/`_o`, `image_gather4_l` e leitura/escrita thread-safe de bytes/halves em LDS (`ds_read_{u8,i8,u16,i16}`, `ds_write_{b8,b16}{,_d16_hi}`).
-- **Reconciliação de modos de interpolação DXIL por row da assinatura** (`5943771`, `crates/victory-shader/src/emit/shader.rs`):
-  - Elementos que compartilham a mesma row na assinatura passam a emitir o mesmo modo de interpolação, **zerando ~48 erros do validador `dxil.dll`**.
-- **Reciclagem imediata de slots dinâmicos do descriptor heap** (`a65d054`, `bd33acc`, `crates/victory-gpu/src/{descriptor/host,draw,list,queue}.rs`):
-  - Os slots voltam ao heap assim que o `host.execute` síncrono termina, e o `MIN_DYNAMIC` sobe para **`2^18` (262.144)** em heaps limitados (NVIDIA, limite de 1.000.000 views), **zerando os 16.384+ draws/dispatches descartados** no mundo 3D.
-- **Cubemap `image_sample_d_cl`** (`77b4b4c`, `crates/victory-shader/src/emit/lower.rs`):
-  - `deriv_dwords` ajustado para `grads = 2` em cubemaps (`kind == 5`), destravando +27 shaders.
-- **Estabilidade de Mesh Shaders, LDS e barreiras na NVIDIA Blackwell (wave32)** (`bd33acc`, `a13a719`, `1ece3a6`, `911267c`, `808a209`, `crates/victory-shader/src/emit/lower.rs`):
-  - `mesh_prologue` limita `setMeshOutputCounts` ao número de threads para não deixar primitivas não-inicializadas; `emitIndices`, `storeVertexOutput` e `storePrimitiveOutput` validam limites contra `max_vertices`/`max_primitives`.
-  - Todos os acessos a `LDS` (`ds_read`, `ds_write`, atomics) fazem bounds check fiel ao RDNA2 (OOB lê `0` e descarta escrita, evitando traps de SRAM na NVIDIA).
-  - `s_barrier` em blocos que não pós-dominam a entrada, dentro de loops ou após `abort_block` emite apenas memory fence (`TGSM_FENCE`/`UAV_FENCE`), prevenindo deadlocks de `BAR.SYNC` em wave32.
-- **Proteção anti-TDR em submissões e `ExecuteIndirect`** (`1ca533d`, `8a75883`, `6f99f75`, `crates/victory-gpu/src/{host,indirect}.rs`):
-  - `host::execute()` submete 1 command list por vez com fence wait (evitando acumular >2 s de TDR); `indirect.rs` zera argumentos `DispatchMesh` corrompidos e limita dispatches válidos (`4096` grupos, `BUDGET = 2^22`).
-  - `VICTORY_SHADER_LOOP_LIMIT` habilitado também em `release` (com padrão `4096`).
-
-> **Aviso de GPU (TDR):** entrar no mundo 3D em uma GPU real ainda pode disparar reset do driver de vídeo (TDR). Para inspecionar sem risco de travar o driver, use o perfil `diag` com `VICTORY_D3D12_WARP=1` (adaptador em software).
+> **Aviso Legal e Política Estrita de Arquivos ([docs/asset-policy.md](docs/asset-policy.md)):**
+> **Este repositório não contém, não aceita e não distribui nenhum arquivo, código, shader, textura, captura ou dado derivado de qualquer jogo.** Todo o processamento ocorre localmente na máquina do usuário a partir da sua própria cópia legalmente obtida. A política é auditada automaticamente por `cargo xtask policy`.
 
 ---
 
-## Como compilar e executar
+## Por que o VI-Legacy existe?
 
-**Requisitos:** Windows 10/11 x64, CPU com AVX2, GPU Direct3D 12 com Shader Model 6.6 + Mesh Shaders, Rust (`rust-toolchain.toml` — toolchain `x86_64-pc-windows-msvc`), VS 2022 MSVC e Windows SDK.
+Títulos nativos de Xbox Series X|S assumem uma APU RDNA 2 unificada com **16 GB/10 GB compartilhados**, **Mesh Shaders obrigatórios**, **Ray Tracing de hardware**, **heaps bindless SM 6.6**, **`SV_Barycentrics` nativo** e instruções de CPU **AMD Zen 2 (`CLZERO`, `MONITORX`, `MWAITX`, `SSE4A`)**.
 
-> O título exige vários GiB de memória commit livre no Windows. Se `crashes.log` reportar erro `1455`, feche outros programas ou aumente o arquivo de paginação.
+Em um PC popular de 2018–2022 (ex.: **RX 580 + Kit Xeon E5 v3/v4 ou Ryzen 5 5500 + 16 GB de RAM**), o jogo simplesmente não abriria por seis barreiras de hardware:
 
+| Barreira do Console | Limite no Hardware Legacy (Polaris / Pascal / Xeon / 16 GB) | Como o **VI-Legacy** Resolve |
+| :--- | :--- | :--- |
+| **Mesh Shaders (`ms_6_6`)** | Inexistente em RX 400/500, RX 5000 (RDNA 1) e GTX 1000 | Emulação em 2 estágios (`cs_6_5` compute pre-pass + `vs_6_5` passthrough indexado) com cache persistente em disco (`crates/victory-shader/src/emit/mesh_emul.rs`) |
+| **`SV_Barycentrics`** | `BarycentricsSupported = FALSE` na RX 580 / Polaris | Estágio de Geometry Shader gerado (`gs_6_5`, `emit/triangle.rs`) fornecendo pesos baricêntricos exatos e atributos flat por vértice (**zero aproximações** nos pipelines suportados) |
+| **Bindless SM 6.6 (`ResourceDescriptorHeap`)** | Polaris no Windows 10 trava no **Shader Model 6.5** | Rebaixamento automático de root signatures e acessos ao heap para tabelas de descritores SM 6.5 + ordenação determinística de static samplers (`sampler_order.rs`) |
+| **Atômicas 64-bit em Imagem & `RGB9E5` RTV** | Sem atômica tipada 64-bit no SM 6.5; `R9G9B9E5` recusado como RTV | Emulação em `R32G32_UINT` (`VICTORY_SM65_IMAGE_ATOMIC64=1`) e promoção transparente de alvos graváveis `RGB9E5` para `RGBA16_FLOAT` |
+| **Instruções Zen 2 (`CLZERO`, `SSE4A`, `MWAITX`)** | Ausentes em **Intel Xeon Haswell/Broadwell-EP** e Core mais antigos | Decodificação e emulação transparente de `CLZERO`, `CLWB`, `MONITORX`, `MWAITX`, `INSERTQ` e `EXTRQ` (`crates/victory-loader/src/console_insn.rs`) |
+| **8 GB VRAM + 16 GB RAM Física** | Estouro de VRAM/pagefile congela o Windows (`dwm.exe`) | Teto de 82% na GPU compartilhada WDDM (`NON_LOCAL`), heap zero-copy de constantes (`port.rs`), teto seletivo de mips `BC1..BC7`/`BC4..BC5`, `retire` seguro em voo e disjuntor anti-congelamento (`VICTORY_OOM_ABORT=1`) |
+
+---
+
+## Status Atual em Hardware Real (Novembro/2026)
+
+### Máquina de Referência Legacy
+- **GPU:** AMD Radeon RX 580 2048SP **8 GB GDDR5** (Polaris / GCN4 — Shader Model **6.5**, Wave64, **sem** Mesh Shaders, **sem** Ray Tracing, **sem** `SV_Barycentrics`)
+- **CPU:** Intel **Xeon E5-2666 v3** (X99 Haswell-EP, 10C/20T) *(arquitetura alvo equivalente a kits Xeon e setups com Ryzen 5 3600 / 5500 e Core i5-10400F)*
+- **Memória & SO:** **16 GB RAM** (~15,85 GiB utilizáveis + arquivo de paginação em SSD) · **Windows 10 22H2 (build 19045)**
+
+| Etapa de Execução | Estado na RX 580 8 GB + Xeon + 16 GB RAM |
+| :--- | :--- |
+| **Boot, configuração inicial, menus e legendas PT-BR** | ✅ Funcional a **30 FPS** |
+| **Vídeos de abertura e decodificação de áudio (Opus / XMA2)** | ✅ Funcional |
+| **Seletor de perfil e salvamento local persistente** | ✅ Funcional |
+| **Tradução offline + validação DXIL SM 6.5 (`26.599` containers)** | ✅ **`25.005` shaders em cache**, **`13.475` PSOs VS+PS** e **`2.728` PSOs Compute** aceitos pelo driver AMD |
+| **Emulação de Mesh Shaders + Baricêntricas Exatas ao vivo** | ✅ **`1.028+` PSOs de malha emulados** em cena sem recusas de assinatura (`0` aproximações baricêntricas) |
+| **Mundo 3D e abertura (cutscenes e transição em tempo real)** | 🟡 **Renderizando ao vivo na RX 580** (`~2,7–3,2 FPS` sustentados, **picos de `7,2–8,2 FPS`**, **`0` TDR / `0` crashes** em baterias contínuas) — iluminação nativa, streaming esparso e otimização de CPU em evolução ativa |
+
+---
+
+## Principais Frentes Técnicas Implementadas
+
+1. **Emulador de Mesh Shaders em SM 6.5 (`crates/victory-shader/src/emit/mesh_emul.rs` & `crates/victory-gpu/src/mesh_emul.rs`):**
+   - Converte shaders `HwStage::Ms` em um par `cs_6_5` + `vs_6_5` alimentado por buffers UAV internos (`SLOT_MESH_CTRL`, `SLOT_MESH_VTX`, `SLOT_MESH_IDX`) com cache atômico em disco (`VICTORY_MESH_PROGRAM_CACHE=1`).
+2. **Baricêntricas Exatas via Geometry Shader (`crates/victory-shader/src/emit/triangle.rs`):**
+   - Elimina o aspecto facetado ("chapado") em rostos, veículos e superfícies em placas sem `SV_Barycentrics`, realocando registradores do sistema (`SV_Position`) sem colidir com entradas geradas.
+3. **Proteção Anti-TDR para Drivers GCN4 / RDNA 1 (`crates/victory-gpu/src/descriptor/host.rs` & `host.rs`):**
+   - Cada slot do view heap preserva sua classe (`KIND_*`: Buffer SRV/UAV, CBV, Textura 1D/2D/3D SRV/UAV) ao ser anulado (`null_by_kind`), adiando limpezas visíveis por shader enquanto há command lists em voo (`flush_deferred_nulls`) e aposentando blocos de scratch via fence (`retire`).
+4. **Compositor Espacial HDR, sRGB Real + Normais Octaedrais de 12 bits (`crates/victory-gpu/src/host/display.rs` & `ambient.rs`):**
+   - Auto-exposição logarítmica na GPU com curva ACES Filmic, decodificação sRGB fiel + normal maps de 12 bits por pixel (`VICTORY_MATERIAL_LIGHT=coverage`), promoção universal de texturas de materiais do G-buffer (`VICTORY_ALL_SURFACE_TEXTURES=1`) e correção de reflexos sem RT (`KLBF_EYES_FIX=1`).
+5. **Kit de Sobrevivência para 16 GB de RAM & 8 GB de VRAM (`port.rs`, `shadow.rs`, `resource.rs`, `inplace.rs`):**
+   - Mapeamento zero-copy do heap 32-bit de constantes via `OpenExistingHeapFromFileMapping` (`VICTORY_PORT_CONSTANTS=1`), reserva dedicada em VRAM para buffers críticos (`VICTORY_CARD_BUFFERS_MIN_KB=64`), teto separado de mips para cor (`1024`) vs. mapas auxiliares `BC4/BC5` (`512`), e coleta emergencial sob pressão de commit (`KLBF_EMERGENCY_RECLAIM=1`).
+
+---
+
+## Como Compilar e Testar no Seu PC
+
+### Requisitos Mínimos para Testar e Contribuir
+- **SO:** Windows 10 (22H2+) ou Windows 11 x64
+- **GPU:** Qualquer GPU Direct3D 12 com **Shader Model 6.5+** e **6 GB–8 GB+ de VRAM** (ex.: Radeon RX 580 8 GB, RX 570 8 GB, RX 5500 XT / 5700 XT, GeForce GTX 1060 6 GB / 1070 / 1660 / RTX série 20+)
+- **CPU:** x86-64 com **AVX2** (ex.: Intel Xeon E5 v3/v4, Core i5 4ª ger.+, AMD Ryzen série 1000/2000/3000/5000 como **Ryzen 5 5500**)
+- **RAM:** **16 GB de RAM** *(em sistemas de 16 GB, configure **20–32 GB de arquivo de paginação / Virtual Memory em um SSD** no Windows para evitar erro de commit `1455`)*
+- **Ferramentas:** Rust (`rust-toolchain.toml` — `x86_64-pc-windows-msvc`), Visual Studio 2022 C++ Build Tools, Windows SDK e `dxil.dll` / `dxc.exe`
+
+### Passo a Passo
 ```powershell
-# 1. Configurar caminhos (sempre FORA do repositório)
+# 1. Copie o arquivo de exemplo e aponte para os SEUS diretórios (sempre FORA do repositório!)
 copy victory.example.toml victory.toml
-# Edite victory.toml com game_dir, cache_dir e data_dir
 
-# 2. Validar configuração e testes do workspace (não precisa de dados do jogo)
+# 2. Valide a configuração, os testes unitários e a política limpa do repositório
 cargo run -p victory -- config
 cargo test --workspace
+cargo xtask policy
 
-# 3. Compilar em release
-cargo build --release -p victory
-.\target\release\victory.exe run <pasta_do_jogo>\<executavel_do_titulo> --execute
+# 3. Compile em modo release (ou diag para telemetria detalhada)
+cargo build --release --locked -p victory
+
+# 4. (Recomendado na 1ª vez) Aqueça o cache de shaders SM 6.5 offline
+.\target\release\victory.exe translate --validate --pipelines --warm-cache
 ```
 
-### Build de diagnóstico (`diag`)
-```powershell
-cargo build --profile diag -p victory --features diagnostics
-```
-Principais variáveis de ambiente no `diag`:
-- `VICTORY_D3D12_WARP=1` — força adaptador WARP em software (lento, não causa TDR)
-- `VICTORY_D3D12_DRED=1` — grava breadcrumbs DRED em `crashes.log` se ocorrer `DEVICE_HUNG`
-- `VICTORY_D3D12_DEBUG=1` / `VICTORY_D3D12_GBV=1` — D3D12 Debug Layer e GPU-Based Validation
-- `VICTORY_CAPTURE=<pasta>` / `VICTORY_CAPTURE_FRAMES=<lista>` / `VICTORY_DUMP_TARGETS=1` — salva frames PNG e render targets
-- `VICTORY_CAPTURE_FULL=1` — grava os PNGs na resolução de origem, preservando cada pixel
-- `VICTORY_SHADER_LOOP_LIMIT=<n>` — limita iterações de loops em shaders traduzidos
-- `VICTORY_SKIP_PIPELINES=<hash>,...` — pula draws/dispatches de hashes específicos
+### Preset Recomendado para GPUs de 8 GB + 16 GB de RAM (RX 580 / Xeon / Ryzen 5 5500)
 
-### Controles (teclado quando não há controle XInput conectado)
-| Teclas | Controle |
-|--------|----------|
+Crie um arquivo `.cmd` **fora do repositório** (ex.: na sua pasta de trabalho) ajustando os caminhos iniciais:
+
+```bat
+@echo off
+setlocal EnableExtensions
+
+set "VICTORY_CONFIG=D:\victory-data\victory.toml"
+set "VICTORY_DISPLAY_MODE=1280x720"
+set "VICTORY_COMPOSE_HEIGHT=720"
+set "VICTORY_SCENE_HEIGHT=540"
+set "VICTORY_LOG=info"
+
+rem --- Emulacao SM 6.5, Geometria, Exposicao e Materiais ---
+set "VICTORY_MESH_EMUL=1"
+set "VICTORY_MESH_PROGRAM_CACHE=1"
+set "VICTORY_SM65_IMAGE_ATOMIC64=1"
+set "VICTORY_AUTO_EXPOSURE=1"
+set "VICTORY_SHARPEN=0.65"
+set "VICTORY_PAD_SMALL_DSV=1"
+set "VICTORY_AMBIENT_SKY=1"
+set "VICTORY_AMBIENT_REFLECT=1"
+set "VICTORY_OPAQUE_LIGHT=1"
+set "VICTORY_MATERIAL_LIGHT=coverage"
+set "KLBF_EYES_FIX=1"
+
+rem --- Texturas, Streaming e Protecao de 8 GB VRAM + 16 GB RAM ---
+set "VICTORY_SURFACE_TEXTURES=1"
+set "VICTORY_PED_TEXTURES=1"
+set "VICTORY_WORLD_TEXTURES=1"
+set "VICTORY_ALL_SURFACE_TEXTURES=1"
+set "VICTORY_TEXTURE_DROP_MIPS=1"
+set "VICTORY_BC_MAX_SIDE=1024"
+set "VICTORY_BC_MAX_SIDE_AUX=512"
+set "VICTORY_TEXTURE_STAGE_MB=160"
+set "VICTORY_TEXTURE_STAGE_MS=90"
+set "VICTORY_TEXTURE_CATCHUP=1"
+set "VICTORY_BAKE_TEXTURES_MS=1200"
+set "VICTORY_EARLY_TEXTURES_MS=20"
+set "VICTORY_RELEASE_SLOT_REFS=1"
+set "KLBF_EMERGENCY_RECLAIM=1"
+set "VICTORY_OOM_ABORT=1"
+
+rem --- Otimizacoes de CPU / Buffers / PSOs ---
+set "VICTORY_PIPELINE_WORKERS=4"
+set "VICTORY_PORT_CONSTANTS=1"
+set "VICTORY_PLACEMENT_HEAPS=1"
+set "VICTORY_COPY_PLAIN=1"
+set "VICTORY_WRITE_PLAIN=1"
+set "VICTORY_WIDE_REFRESH=1"
+set "VICTORY_REFRESH_COALESCE=1"
+set "VICTORY_CARD_HASH_GROUP=1"
+set "VICTORY_CARD_REHASH_RUNS=1"
+set "VICTORY_JOIN_COPIES=1"
+set "VICTORY_CARD_BUFFERS_MIN_KB=64"
+set "VICTORY_LIBRARY_STORE_LATER=1"
+set "KLBF_RAW_VIEW_FIX=1"
+set "KLBF_SAMPLER_ORDER=1"
+set "KLBF_PIPELINE_NOBLOCK=1"
+
+"D:\victory-data\victory.exe" run "D:\victory-data\game\<executavel_do_titulo>" --execute --console series-s
+```
+
+### Controles (Fallback de Teclado sem Controle XInput)
+| Teclas | Ação Equivalente |
+| :--- | :--- |
 | `W A S D` / `I J K L` | Analógico esquerdo / direito |
-| Setas | D-pad |
+| Setas | D-Pad |
 | `Enter`, `Backspace`, `X`, `Y` | A, B, X, Y |
-| `Q` / `E`, `Z` / `C` | LB/RB, LT/RT |
-| `F` / `H` | L3 / R3 |
-| `Esc`, `Tab` | Menu, View |
+| `Q` / `E`, `Z` / `C` | LB / RB, LT / RT |
+| `F` / `H` · `Esc` / `Tab` | L3 / R3 · Menu / View |
+
+---
+
+## Onde Precisamos da Sua Ajuda! (Roadmap Aberto à Comunidade)
+
+O **VI-Legacy** foi criado para ser construído a várias mãos. Veja o guia técnico detalhado em [docs/proximos-passos-rx580.md](docs/proximos-passos-rx580.md) e escolha uma frente para colaborar:
+
+1. **Texturas Esparsas Nativas (`TiledResourcesTier = 2`) para GPUs de 4 GB / 6 GB / 8 GB:**
+   - Placas antigas como a **RX 580** e a **GTX 1060** suportam `TiledResourcesTier = 2` em hardware! Alocar tiles de 64 KiB apenas para os mips realmente mapeados pelo jogo (`CreateReservedResource` + `UpdateTileMappings`) economizará **2 a 3 GB de VRAM**, permitindo texturas ainda mais nítidas sem estourar o orçamento local.
+2. **Aceleração de CPU para Kits Xeon e Ryzen 5 5500 (`copying back` & `preparing`):**
+   - Hoje a própria RX 580 gasta apenas `~43–76 ms` de GPU nos melhores trechos (potencial de **13–23 FPS**!), mas o barramento CPU↔GPU (`copying back` de escritas de shaders e sincronização de janelas de 4 MiB) consome `150–250 ms`. Paralelizar o merge de retorno em múltiplas threads e expandir o aliasing zero-copy com retenção por fence em `crates/victory-gpu/src/inplace.rs` trará o maior salto imediato de FPS!
+3. **Iluminação HDR Nativa & Descritores `Placed` UAV:**
+   - Espelhar vistas `View::Placed(true, ...)` para texturas UAV 2D/3D em `crates/victory-gpu/src/descriptor/host.rs`, destravar os últimos compute shaders pendentes (`descriptor-as-data` / `lane-mask`) e evoluir a iluminação indireta adaptativa em `crates/victory-gpu/src/ambient.rs`.
+4. **Testes e Perfis em Mais Placas Antigas e PCs de 16 GB:**
+   - Tem uma **RX 570 / 580 / 590**, **RX 5500 XT / 5600 XT / 5700 XT**, **GTX 1060 / 1070 / 1650 / 1660**, **Intel Arc**, **Kit Xeon X79/X99** ou **Ryzen 5 2600 / 3600 / 5500**? Teste, ajuste variáveis de orçamento e abra Issues/PRs relatando métricas (`FPS`, `VRAM`, `RAM`, logs de `DRED` sem anexar dados proprietários)!
+
+### Regras Rápidas para Contribuir (Pull Requests)
+1. Instale o hook de pré-commit: `cargo xtask install-hooks`
+2. **Regra nº 1 inegociável:** jamais inclua nomes internos literais de shaders/arquivos do jogo, binários, dumps ou capturas no código/commits (use hashes de container de 16 caracteres ou FNV-1a de 64 bits).
+3. Antes de abrir um PR, rode:
+   ```powershell
+   cargo test --workspace
+   cargo xtask policy
+   ```
+
+---
+
+## Créditos e Licença (GPL-3.0-or-later)
+
+O **VI-Legacy** é software livre distribuído sob a licença **GNU General Public License v3.0 or later** ([LICENSE](LICENSE)) e só é possível graças ao trabalho aberto da comunidade:
+
+- **[Marvisak/VIctory](https://github.com/Marvisak/VIctory)** — arquitetura original do runtime HLE Xbox Series X|S, loader x86-64, tradutor GFX10→DXIL e backend Direct3D 12.
+- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)** — fundações de renderização do mundo 3D, relay assíncrono, residência em VRAM e otimizador DXIL.
+- **[DanShag/deVIant](https://github.com/DanShag/deVIant)** & **[ITzNomadic/VIctory](https://github.com/ITzNomadic/VIctory)** — expansão portátil de baricêntricas por Geometry Shader, proteções de estabilidade RDNA 1 / WDDM `NON_LOCAL` para 16 GB de RAM e disjuntor OOM.
+- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**, **`klbf-lab`**, **`rodrion-vi`** & **`cool_fox`** — adaptações de iluminação substituta, heaps zero-copy de constantes, correções de SRD AMD Polaris/GCN4, ordenação determinística de samplers e reservas de VRAM.
 
 ---
 
 <a id="english"></a>
 
-## English
+## English — VI-Legacy
 
-### Overview
+**VI-Legacy** is an open-source Windows compatibility and shader-translation layer that runs **an Xbox Series X|S title** natively on **older GPUs (Shader Model 6.5, no Mesh Shaders, no Ray Tracing)** and **budget / 2017–2022 mainstream PCs** — targeting hardware such as the **AMD Radeon RX 580 8 GB**, **Intel Xeon X99 kits**, **AMD Ryzen 5 5500 / 3600**, **GTX 1060 / 1660**, and **16 GB RAM** systems.
 
-**VItoriaBr** runs **an Xbox Series X|S title** natively on Windows from files the user supplies.
+> **Strict Clean-Room & Asset Policy ([docs/asset-policy.md](docs/asset-policy.md)):**
+> **Nothing from any game is stored, accepted, or distributed in this repository** (no assets, executables, shader dumps, proprietary strings, or screenshots). Everything runs locally from the user's own legally obtained files and is enforced by `cargo xtask policy`.
 
-The title's x86-64 code runs unchanged inside our process; **VItoriaBr** provides the underlying console platform and translates shaders/resources (D3D12.X / GFX10 → host D3D12 / DXIL). See [docs/architecture.md](docs/architecture.md).
+### What Makes VI-Legacy Different?
+- **Software Mesh Shader Emulation (`cs_6_5` + `vs_6_5`):** runs Xbox Series Mesh Shader pipelines on Polaris, Pascal, Turing, and RDNA 1 GPUs without hardware Mesh Shaders (`crates/victory-shader/src/emit/mesh_emul.rs`), backed by an atomic disk cache.
+- **Exact Barycentrics without `SV_Barycentrics` (`gs_6_5`):** generates a lightweight Geometry Shader stage (`crates/victory-shader/src/emit/triangle.rs`) so GPUs with `BarycentricsSupported = FALSE` interpolate perspective/linear weights and flat corner values with **zero approximations**.
+- **SM 6.5 Bindless & 64-bit Image Atomic Fallbacks:** lowers SM 6.6 heap indexing into SM 6.5 descriptor tables, preserves 48-bit Polaris GCN4 raw buffer SRDs, promotes writable `R9G9B9E5` targets to `RGBA16_FLOAT`, and emulates 64-bit `R32G32_UINT` image atomics (`VICTORY_SM65_IMAGE_ATOMIC64=1`).
+- **Zen 2 CPU Instruction Emulation for Xeon / Older CPUs:** emulates `CLZERO`, `CLWB`, `MONITORX`, `MWAITX`, and `SSE4A` (`INSERTQ`/`EXTRQ`) in `crates/victory-loader/src/console_insn.rs` so Haswell/Broadwell Xeon kits and older Intel CPUs run unmodified console x86-64 code.
+- **8 GB VRAM & 16 GB RAM Guardrails:** zero-copy 32-bit constant heaps (`OpenExistingHeapFromFileMapping`), selective BC mip caps (`1024` albedo / `512` `BC4/BC5` aux), universal G-buffer material texture promotion, flight-safe typed null descriptors (`flush_deferred_nulls`), WDDM Shared GPU (`NON_LOCAL < 82%`) caps, and an anti-freeze OOM circuit breaker (`VICTORY_OOM_ABORT=1`).
 
-> **Upstream & License:** Derived from [Marvisak/VIctory](https://github.com/Marvisak/VIctory) with GPL-3.0 world-rendering, lighting, relay/VRAM, and DXIL optimizer improvements integrated from [fxceless/victory-fork](https://github.com/fxceless/victory-fork), licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE)). **No game files or derived assets are shipped or allowed in this repository** ([docs/asset-policy.md](docs/asset-policy.md)).
+### Current Status on Radeon RX 580 8 GB + Xeon E5-2666 v3 + 16 GB RAM (Windows 10)
+- **Boot, UI, audio, intro videos, profile & saves:** working at **30 FPS**.
+- **Shader & PSO translation (`SM 6.5`):** **`25,005` cached shaders**, **`13,475` VS+PS PSOs**, **`2,728` Compute PSOs**, and **`1,028+` live emulated Mesh PSOs** accepted on RX 580 with **`0` barycentric approximations**.
+- **Live 3D World & Opening Cutscenes:** rendering live at **`~2.7–3.2 FPS` median (peaks of `7.2–8.2 FPS`)** with **`0` GPU TDRs / `0` crashes** across continuous test runs.
 
-### Status & Progress (2026-11-24)
+### Call for Contributors — Join Us!
+We actively welcome contributors with Rust, Direct3D 12, DXIL/HLSL, or low-spec PC optimization experience:
+1. **`TiledResourcesTier = 2` On-Demand Sparse Mips** (supported natively by RX 580 / GTX 1060 — saves 2–3 GB VRAM).
+2. **Multi-threaded CPU Copy-Back & Fence-Retained Section Aliasing** (`crates/victory-gpu/src/inplace.rs`, `shadow.rs`) to cut CPU frame overhead on Xeon and Ryzen 5 5500 CPUs and unlock **10–20+ FPS** (the RX 580 GPU time itself is already down to `43–76 ms` in many scenes!).
+3. **Native Deferred Lighting, `Placed` 2D/3D UAV Mirrors & Adaptive Ambient GI** (`descriptor/host.rs`, `ambient.rs`).
+4. **4 GB / 6 GB / 8 GB GPU & 16 GB RAM Hardware Testing** (Polaris, RDNA 1, Pascal, Turing, Arc, Xeon X99, Ryzen 5).
 
-**Not playable in the 3D world yet.** Boot, menus, intro video with audio, profile/saves, and loading into the world work smoothly at 30 fps; inside the 3D world, untranslated shaders are still dropped and heavy `DispatchMesh` submissions can trigger a GPU TDR on real hardware.
-
-#### Real Hardware Test Results (NVIDIA Blackwell)
-Tested on: **Windows 11 Pro (build 26300)** · **Ryzen 7 5700X** · **40 GB RAM** · **NVIDIA RTX 5060 Ti 16 GB** (SM 6.6 + Mesh Shaders, driver `621.24`), Xbox Series build `1.0.2.1`.
-
-| Stage | Status |
-|-------|--------|
-| Boot & first-boot screens (accessibility, language, settings, legal) | ✅ Works — **30 fps** |
-| Intro video with audio | ✅ Works |
-| Start screen, account selector, profile & persistent saves | ✅ Works |
-| Loading into the world (~50 s) | ✅ Works |
-| 3D world (opening cutscene & prologue) | 🟡 **Rendering live on RTX 5060 Ti (`~3 fps` on first run with `VICTORY_RELAY=2`, zero TDR)** — shadowed areas still dark (RT bounce light WIP) |
-
-#### Measured Shader & PSO Coverage on RTX 5060 Ti (`1.0.2.1`)
-Measured via `victory translate --validate --pipelines` (`dxil.dll` Windows SDK `10.0.26100.0` + NVIDIA driver `621.24`):
-- **Containers scanned:** `26,599` (`26,148` programs translated & 100% structured — `40.6M` IR instructions).
-
-| Stage | DXIL Emitted | Validated (`dxil.dll`) | Host PSOs (RTX 5060 Ti) | PSO Rate |
-|-------|--------------|------------------------|-------------------------|----------|
-| **Vertex + Pixel** | `14,248 / 14,259` | `14,248` | **`14,248`** | **100.0%** |
-| **Mesh** | `8,765 / 8,765` | `8,694` | **`8,765`** | **100.0%** |
-| **Compute** | `2,728 / 2,734` | `2,728` | **`2,331`** | **85.4%** |
-| **Total** | **`25,741 / 25,758` (99.9%)** | **`25,670`** | **`25,344`** | **98.5%** |
-
-> The `397` refused Compute PSOs are wave64-only shaders (NVIDIA GPUs run wave32).
-
-#### VItoriaBr Improvements
-- **Full `Shadow` buffer D3D12 resource state tracking in `HostList`** (`crates/victory-gpu/src/{shadow,host,indirect,draw}.rs`):
-  - Previously, `indirect::done()` left shared title buffers stuck in `D3D12_RESOURCE_STATE_UNORDERED_ACCESS`, causing `IASetVertexBuffers` and barrier mismatch (`id=527`) errors in the D3D12 Debug Layer.
-  - Each `Shadow` buffer now tracks its state across lists via `prelude()` and intra-list barriers (`GENERIC_READ` for VB/IB/CBV/SRV/indirect `args`+`counter`, `UNORDERED_ACCESS` for UAV/clamp), **eliminating all buffer state errors in the D3D12 Debug Layer** and significantly extending 3D world execution on the RTX 5060 Ti.
-- **`MIMG` `a16` support and LDS byte/half operations** (`2471a62`, `crates/victory-shader/src/emit/lower.rs`):
-  - `image_sample_b`, `_cl`/`_o`, `image_gather4_l`, plus thread-safe byte/half reads and writes in LDS (`ds_read_{u8,i8,u16,i16}`, `ds_write_{b8,b16}{,_d16_hi}`).
-- **Per-row DXIL interpolation mode reconciliation on the signature** (`5943771`, `crates/victory-shader/src/emit/shader.rs`):
-  - Elements sharing the same signature row now emit the same interpolation mode, **clearing ~48 `dxil.dll` validator errors**.
-- **Immediate recycling of dynamic descriptor-heap slots** (`a65d054`, `bd33acc`, `crates/victory-gpu/src/{descriptor/host,draw,list,queue}.rs`):
-  - Slots return to the heap as soon as the synchronous `host.execute` completes, and `MIN_DYNAMIC` rises to **`2^18` (262,144)** on capped heaps (NVIDIA, 1,000,000-view limit), **eliminating the 16,384+ dropped draws/dispatches** in the 3D world.
-- **Cubemap `image_sample_d_cl`** (`77b4b4c`, `crates/victory-shader/src/emit/lower.rs`):
-  - Uses `grads = 2` for `deriv_dwords` on cubemaps (`kind == 5`), unblocking +27 shaders.
-- **Mesh Shader, LDS, and barrier safety on NVIDIA Blackwell (wave32)** (`bd33acc`, `a13a719`, `1ece3a6`, `911267c`, `808a209`, `crates/victory-shader/src/emit/lower.rs`):
-  - `mesh_prologue` caps `setMeshOutputCounts` to thread count so no uninitialized primitives are left; `emitIndices`, `storeVertexOutput`, and `storePrimitiveOutput` enforce `max_vertices`/`max_primitives` bounds.
-  - All `LDS` reads, writes, and atomics enforce RDNA2-accurate OOB semantics (read `0`, drop writes) to prevent NVIDIA shared-memory traps.
-  - `s_barrier` in non-post-dominating, loop, or post-`abort_block` blocks emits a memory-only fence (`TGSM_FENCE`/`UAV_FENCE`), preventing `BAR.SYNC` deadlocks on wave32.
-- **Anti-TDR submission chunking & indirect bounds** (`1ca533d`, `8a75883`, `6f99f75`, `crates/victory-gpu/src/{host,indirect}.rs`):
-  - `host::execute()` submits one command list per fence wait; `indirect.rs` zeroes out-of-range `DispatchMesh` arguments and caps valid dispatches (`4096` groups, `BUDGET = 2^22`).
-  - `VICTORY_SHADER_LOOP_LIMIT` enabled in `release` builds as well (default `4096`).
-
-> **Warning:** Entering the 3D world on a real GPU can still trigger a display driver reset (TDR). Use a `diag` build with `VICTORY_D3D12_WARP=1` to inspect safely on the software adapter.
-
-### Quick Start
-
-```powershell
-copy victory.example.toml victory.toml   # set paths outside the repository
-cargo run -p victory -- config
-cargo test --workspace
-cargo build --release -p victory
-.\target\release\victory.exe run <game_dir>\<title_exe> --execute
-```
-
-Diagnostics build:
-```powershell
-cargo build --profile diag -p victory --features diagnostics
-```
-
-## License
-
-GPL-3.0-or-later. See [LICENSE](LICENSE).
+Run `cargo xtask install-hooks`, `cargo test --workspace`, and `cargo xtask policy` before submitting PRs. Licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE)).

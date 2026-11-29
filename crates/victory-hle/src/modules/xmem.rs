@@ -352,6 +352,11 @@ struct Section {
     handle: HANDLE,
     size: usize,
     committed: Box<[AtomicU64]>,
+    /// Pages that ever held anything: mapped in a view of the title's (it
+    /// may have written them) or written by the runtime (DirectStorage).
+    /// Physical pages keep what they hold when they are unmapped, so
+    /// `arrange` must not give these another page's place.
+    filled: Box<[AtomicU64]>,
 }
 
 impl Section {
@@ -360,6 +365,21 @@ impl Section {
             handle,
             size: pages * PAGE,
             committed: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            filled: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+        }
+    }
+
+    fn any_filled(&self, index: usize) -> bool {
+        self.filled
+            .get(index / 64)
+            .is_some_and(|w| w.load(Ordering::Relaxed) & (1 << (index % 64)) != 0)
+    }
+
+    fn note_filled(&self, first: usize, n: usize) {
+        for i in first..first + n {
+            if let Some(w) = self.filled.get(i / 64) {
+                w.fetch_or(1 << (i % 64), Ordering::Relaxed);
+            }
         }
     }
 
@@ -644,6 +664,7 @@ pub(crate) fn writing_physical(pages: &[usize], offset: usize, len: usize, done:
     let (mut within, mut sent) = (offset % PAGE, 0);
     for (slice, n) in &runs {
         let k = (n * PAGE - within).min(len - sent);
+        slice.section.note_filled(slice.index, *n);
         let (section, at) = (slice.section.handle as usize, (slice.index * PAGE + within) as u64);
         if done {
             victory_gpu::section_written(section, at, k);
@@ -756,7 +777,15 @@ fn arrange(physical: &mut Physical, base: usize, pages: &[usize]) {
         let Some(have) = physical.pages.get(number).map(|s| s.index) else {
             continue;
         };
-        if have == want || mapped_in_section(physical, have) || mapped_in_section(physical, want) {
+        // A page that holds something keeps its place: moving it would show
+        // another page's contents (zeros) where the title put a model or a
+        // texture (`Section::filled`).
+        if have == want
+            || mapped_in_section(physical, have)
+            || mapped_in_section(physical, want)
+            || section.any_filled(have)
+            || section.any_filled(want)
+        {
             continue;
         }
         if let Some(other) = owner.get(&want).copied() {
@@ -964,6 +993,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
             slice.note_committed(pages);
         }
     }
+    slice.section.note_filled(slice.index, len.div_ceil(PAGE));
     // New contents, read-write: the GPU side's copies no longer guard it.
     victory_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.

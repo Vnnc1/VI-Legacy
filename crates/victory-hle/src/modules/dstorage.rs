@@ -1034,6 +1034,9 @@ fn into_destination(
             (offset + len).div_ceil(PAGE),
         )
     };
+    // Written through views of our own, which the title's views do not
+    // see: the GPU side is told first, as for a kernel write.
+    super::xmem::will_write_physical(pages, offset, len);
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {

@@ -422,7 +422,7 @@ pub(crate) fn decoration_input(list: &crate::host::HostList, name: String, addre
 
 /// Snapshot the first 256 bytes of the requested range of a bound GPU buffer.
 pub(crate) fn draw_buffer(list: &crate::host::HostList, name: String, source: &ID3D12Resource, offset: u64, len: u64) {
-    let len = len.min(256);
+    let len = len.min(1024 * 1024);
     // SAFETY: a live buffer in a readable state and a bounds-checked range.
     if len == 0 || offset.saturating_add(len) > unsafe { source.GetDesc() }.Width {
         return;

@@ -290,6 +290,38 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     views().views.insert(at, (len, section, offset));
 }
 
+/// The runtime is about to write `len` bytes of `section` from `offset`
+/// through a view of its own (DirectStorage decoding into physical pages):
+/// the title's views of those bytes are told, as for a write through the
+/// kernel ([`crate::kernel_will_write`]). Neither the guards nor the write
+/// history of the title's views see a write through another view, so
+/// without this the host copies of buffers and textures loaded that way
+/// stay as they were (vertices and textures of an earlier load).
+/// `VICTORY_SECTION_WRITES=0` leaves them untold, as before.
+pub fn section_will_write(section: usize, offset: u64, len: usize) {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SECTION_WRITES").is_none_or(|v| v != "0")) {
+        return;
+    }
+    let end = offset.saturating_add(len as u64);
+    let hits: Vec<(usize, usize)> = {
+        let v = views();
+        v.views
+            .iter()
+            .filter_map(|(&at, &(bytes, s, off))| {
+                if s != section {
+                    return None;
+                }
+                let (lo, hi) = (offset.max(off), end.min(off.saturating_add(bytes as u64)));
+                (lo < hi).then(|| (at + (lo - off) as usize, (hi - lo) as usize))
+            })
+            .collect()
+    };
+    for (at, n) in hits {
+        crate::watch::writing(at, n);
+    }
+}
+
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).

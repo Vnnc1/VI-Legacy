@@ -592,6 +592,21 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    opening(at, len);
+    // A placed texture there changes with no descriptor written.
+    crate::descriptor::host::remapped(at, len);
+}
+
+/// [`writing`] without the textures: the guarded blocks of `[at, at + len)`
+/// are opened and noted written, before a write through another view
+/// (`crate::inplace::section_will_write`); its textures are told once the
+/// write is done (`crate::inplace::section_written`).
+pub(crate) fn opening(at: usize, len: usize) {
+    open(&mut guards(), at, at.saturating_add(len));
+}
+
+#[allow(dead_code)]
+fn writing_was(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     open(&mut guards(), at, at.saturating_add(len));
     // A placed texture there changes with no descriptor written.

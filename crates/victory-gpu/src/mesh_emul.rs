@@ -198,8 +198,24 @@ pub(crate) fn capture_output(
     } else {
         if !*ENABLED.get_or_init(|| std::env::var_os("VICTORY_MESH_OUTPUT_PROBE").is_some_and(|v| v == "1"))
             || !crate::capture::target_frame(frame) { return; }
+        // `VICTORY_MESH_PROBE_ONLY=<hash>,...`: only the draws of pipelines
+        // that name one of these shaders.
+        static ONLY: OnceLock<Vec<String>> = OnceLock::new();
+        let only = ONLY.get_or_init(|| std::env::var("VICTORY_MESH_PROBE_ONLY").unwrap_or_default()
+            .split(',').map(|h| h.trim().to_ascii_lowercase()).filter(|h| !h.is_empty()).collect());
+        if !only.is_empty() && !only.iter().any(|h| pipeline.contains(h.as_str())) {
+            return;
+        }
+        static MAX: OnceLock<usize> = OnceLock::new();
+        let max = *MAX.get_or_init(|| std::env::var("VICTORY_MESH_PROBE_MAX").ok()
+            .and_then(|v| v.parse().ok()).unwrap_or(32));
+        // Counted per frame, so several listed frames each get samples.
+        static AT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if AT.swap(frame, Ordering::Relaxed) != frame {
+            COUNT.store(0, Ordering::Relaxed);
+        }
         let n = COUNT.fetch_add(1, Ordering::Relaxed);
-        if n >= 32 { return; }
+        if n >= max { return; }
         (format!("mesh-{frame}-{n:02}"), n)
     };
     tracing::info!(frame, sample = n, pipeline, "capturing emulated mesh output");
@@ -214,8 +230,8 @@ pub(crate) fn capture_output(
     }
     for (kind, source, len) in [
         ("args", &s.ctrl_buf, 36),
-        ("indices", &s.idx_buf, 256),
-        ("vertices", &s.vtx_buf, 256),
+        ("indices", &s.idx_buf, 256 * 1024),
+        ("vertices", &s.vtx_buf, 1024 * 1024),
     ] {
         let common = D3D12_RESOURCE_STATE_COMMON;
         let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;

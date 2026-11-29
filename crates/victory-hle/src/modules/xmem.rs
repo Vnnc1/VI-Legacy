@@ -632,6 +632,25 @@ pub(crate) fn pages_known(pages: &[usize], offset: usize, len: usize) -> bool {
     runs(pages, offset, len).is_some()
 }
 
+/// Before the runtime writes bytes `[offset, offset + len)` of physical
+/// pages through a view of its own: the GPU side is told of each title
+/// view of them ([`victory_gpu::section_will_write`]).
+pub(crate) fn will_write_physical(pages: &[usize], offset: usize, len: usize) {
+    let Some(runs) = runs(pages, offset, len) else {
+        return;
+    };
+    let (mut within, mut done) = (offset % PAGE, 0);
+    for (slice, n) in &runs {
+        let k = (n * PAGE - within).min(len - done);
+        victory_gpu::section_will_write(
+            slice.section.handle as usize,
+            (slice.index * PAGE + within) as u64,
+            k,
+        );
+        (within, done) = (0, done + k);
+    }
+}
+
 /// Copies `data` into physical pages, from `offset` bytes into the first,
 /// whether or not they are mapped anywhere (DirectStorage destinations).
 /// One view per run of consecutive pages, not one per page: each view

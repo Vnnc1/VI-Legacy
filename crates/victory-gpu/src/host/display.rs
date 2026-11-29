@@ -41,12 +41,16 @@ pub(crate) fn spatial_source() -> Option<&'static [String]> {
 }
 
 /// Fallback detection for camera cuts that render the sub-1080p RGBA16F scene
-/// with a pixel shader variant outside the explicit list.
+/// with a pixel shader variant outside the explicit list. Off unless
+/// `VICTORY_SPATIAL_SCENE_AUTO=1`: any full-viewport draw into such a target
+/// qualifies, and the last one of a list wins, which in the opening cutscene
+/// picked intermediate passes after camera cuts (13 of 60 presented frames
+/// black or flat grey, RX 580; none with it off).
 pub(crate) fn spatial_auto() -> bool {
     static AUTO: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *AUTO.get_or_init(|| {
         spatial_enabled()
-            && std::env::var_os("VICTORY_SPATIAL_SCENE_AUTO").is_none_or(|v| v != "0")
+            && std::env::var_os("VICTORY_SPATIAL_SCENE_AUTO").is_some_and(|v| v == "1")
     })
 }
 

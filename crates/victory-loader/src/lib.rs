@@ -35,6 +35,8 @@ mod thunks;
 #[cfg(windows)]
 mod tls;
 #[cfg(windows)]
+pub mod upscaler;
+#[cfg(windows)]
 pub mod watchdog;
 #[cfg(windows)]
 mod windows;

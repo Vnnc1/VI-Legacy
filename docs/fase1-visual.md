@@ -1,0 +1,106 @@
+# Fase 1 — mundo visual funcional (RX 580)
+
+Objetivo: a cutscene de abertura e o começo do jogo com mundo, personagens,
+texturas, luz e sombra completos e sem piscadas, independente do FPS (o FPS
+fica para uma fase seguinte).
+
+Máquina de referência: Radeon RX 580 2048SP 8 GB (Polaris, SM 6.5, wave64,
+sem mesh shaders nem baricêntricas), Xeon E5-2666 v3, 16 GB de RAM.
+
+## 1. Onde estamos (medido)
+
+| Sintoma | Causa encontrada | Estado |
+|---|---|---|
+| Paredes, chão e partes de objetos escuros ou sumindo | IDs de material escritos no "gêmeo" da profundidade só chegavam à profundidade no fim da lista; desenhos que testam igualdade de profundidade liam o valor antigo | **Corrigido** (`HostList::twin_planes_now`, `VICTORY_PLANE_NOW=0` desliga) |
+| Roupa explodindo em triângulos gigantes, torso sumindo | `arrange()` (com `VICTORY_PORT_CONSTANTS=1`) trocava páginas físicas que já tinham conteúdo; o jogo lia zeros (UV = 0, posições lixo) | **Corrigido** (`Section::filled`; 0 desenhos explodidos em 421 contra 1 em 435) |
+| Dados de malha/textura velhos depois de carregar | Gravações do DirectStorage em páginas físicas não avisavam a GPU | **Corrigido** (`section_will_write` antes, `section_written` depois; sem custo de FPS) |
+| Tomadas inteiras pretas ou cinza depois de cortes de câmera | A escolha automática do produtor da cena HDR pegava passes intermediários | **Corrigido** (`VICTORY_SPATIAL_SCENE_AUTO` agora desligado por padrão; 13 de 60 quadros mortos → 0 de 55) |
+| Pele/objetos pretos onde a textura ainda não chegou | Slot de textura sem textura no host lê zeros | **Portado, opcional** (`VICTORY_NEUTRAL_NULL_VIEWS=1` = cinza; `VICTORY_DEBUG_NULL_VIEWS=1` = xadrez magenta). Testado: mais de 8 mil slots cobertos, mas o topo do cabelo da protagonista fica cinza-claro; fora do lançador padrão até a causa (textura do cabelo que não chega) ser resolvida |
+| Cabelo pontilhado, piscadas, branco estourado, cena "lavada" | A cena era apresentada **antes** do anti-aliasing temporal e do pós-processamento do jogo (o caminho FSR de 11 passes não funciona aqui) | **Corrigido** (`VICTORY_UPSCALER=6` + `VICTORY_SPATIAL_SCENE_PS=off`): o jogo apresenta a própria imagem final, com TAA, gradação de cor, exposição e profundidade de campo — ver §3.1 |
+| Fundo estourado em algumas tomadas, mãos pretas | Não investigado ainda | Pendente |
+
+## 2. Repositórios investigados
+
+Comparação feita por variáveis de ambiente introduzidas em cada commit
+visual (os assuntos dos commits divergem entre forks).
+
+**victory-rx580, branch `simo-rx580`** — malhas esticadas perto de NPCs vinham
+das cópias de constantes feitas na GPU (`VICTORY_CARD_STEPS`); corrigido lá
+com `VICTORY_FILL_TITLE=1`. O VI-Legacy não tem esse caminho; nossa causa
+de malha esticada era outra (`arrange`, acima).
+
+**rodrion-vi, branch `motor3-v1`** — o achado mais importante: o jogo escolhe
+o upscaler numa função pequena (7 = FSR, padrão no Series S; 6 = o TAA e
+upscaler do próprio jogo). Forçar 6 elimina o FSR de 11 passes e devolve o
+anti-aliasing temporal. Portado como `crates/victory-loader/src/upscaler.rs`,
+verificando a função por hash FNV-1a (nenhum byte do jogo no repositório).
+Também traz orçamento de residência RAM/VRAM e luz ambiente direcional
+(`VICTORY_AMBIENT_AIR`, `VICTORY_RESIDENCY*`), não portados.
+
+**victory-ka1qux, branch `main`** — texturas substitutas (portado), e ainda:
+- `VICTORY_BAKE_SOURCES` (08bb7e6): as texturas de um "bake" de decoração
+  (pele, roupa) sobem antes dele; corrigiu pele preta no mundo aberto. ~600
+  linhas. **Próximo candidato.**
+- `VICTORY_FAULT_SAY`/`VICTORY_SWEEP_SAY` (e1bafc2): o log diz o que deixou
+  uma textura preta. Pequeno; útil para diagnóstico.
+- `VICTORY_TEXTURE_VIEW_SWEEP` (2e439e1): visões que a fila perdeu são
+  encontradas e repostas.
+- `VICTORY_FILL_WAIT` (34ee902): preenchimentos esperam voos (uma mancha
+  borrada ficava na tela).
+- `VICTORY_GUARD_ALIASES` (3f0c244, grande): texturas cuja memória é escrita
+  por outros caminhos do host são atualizadas.
+- `VICTORY_CASCADE_EXACT` (sombras em cascata exatas em hosts de 32 lanes):
+  não se aplica à RX 580 (64 lanes).
+
+**VIctory-Belobug-AMD, branch `main`** — a luz ambiente que segue o céu, o
+sombreamento por profundidade (`VICTORY_AMBIENT_SHADE`), a tinta e o
+arquivo de ajuste, os gêmeos de profundidade e a luz indireta mínima sem
+ray tracing **já estão no VI-Legacy**. Faltam: `VICTORY_TEXTURES=keep|always`
+(reenvio quando o streaming reescreve), `VICTORY_LOD_CLAMP` e
+`VICTORY_HAIR`.
+
+## 3. Refatorações grandes (para decidir)
+
+### 3.1 Apresentação pelo caminho do próprio jogo (feito)
+Antes a imagem vinha de um atalho: o alvo HDR da cena era capturado antes do
+pós-processamento e convertido para SDR pelo nosso compositor
+(`VICTORY_SPATIAL_SCENE_PS`). Faltavam TAA, gradação de cor, exposição e
+profundidade de campo, e o cabelo ficava pontilhado.
+
+Com `VICTORY_UPSCALER=6` o jogo usa o próprio TAA no lugar do FSR, e a
+imagem final dele sai correta. Com `VICTORY_SPATIAL_SCENE_PS=off` ela é a
+que vai para a tela. Medido na cutscene de abertura (RX 580, 6 min, sem
+TDR): close com luz e profundidade de campo do jogo, pátio e cela com a
+exposição certa, cabelo liso.
+
+O único TDR desta fase aconteceu com o atalho desligado **e o FSR ainda
+ativo** (o patch do upscaler não tinha sido aplicado por diferença de
+hash, já corrigida). Com o TAA do jogo, três execuções seguidas sem TDR.
+
+Pendências vistas na imagem final: em cena jogável, partes do torso da
+protagonista e o exterior visto pela janela aparecem errados em alguns
+quadros (provavelmente vetores de movimento ou histórico do TAA); uma
+tomada clara demais no começo do flashback.
+
+### 3.2 Luz indireta sem ray tracing
+O jogo calcula luz indireta e reflexos com ray tracing; aqui o construtor
+de BVH está desligado e a luz indireta é substituída por uma constante
+(luz ambiente). Interiores e sombras de contato ficam planos. Fazer o BVH
+funcionar na RX 580 é um projeto grande à parte; o caminho curto é ajustar
+a luz ambiente (já existente) por cena.
+
+### 3.3 Streaming de texturas
+Durante a cutscene ~20 mil slots de textura esperam a memória ser escrita.
+O cinza neutro esconde o preto; o conserto real é a prioridade de subida
+(`VICTORY_BAKE_SOURCES` e a varredura de visões perdidas do ka1qux).
+
+## 4. Ferramentas de diagnóstico desta fase
+
+- `VICTORY_CAPTURE` + `VICTORY_CAPTURE_WORLD=1`: quadros apresentados a cada
+  8 a partir do primeiro quadro 3D; `VICTORY_DUMP_TARGETS` salva os alvos
+  (albedo, normais, profundidade).
+- `VICTORY_MESH_OUTPUT_PROBE=1` com `VICTORY_MESH_PROBE_ONLY=<hash>` e
+  `VICTORY_MESH_PROBE_MAX=<n>`: vértices e índices dos desenhos de mesh
+  emulados, para achar geometria explodida.
+- `VICTORY_DEBUG_NULL_VIEWS=1`: slots de textura vazios em xadrez magenta.
+- `VICTORY_SCENE_TRACE=1`: qual fonte foi apresentada em cada quadro.

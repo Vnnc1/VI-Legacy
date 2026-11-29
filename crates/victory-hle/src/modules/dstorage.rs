@@ -1036,11 +1036,14 @@ fn into_destination(
     };
     // Written through views of our own, which the title's views do not
     // see: the GPU side is told first, as for a kernel write.
-    super::xmem::will_write_physical(pages, offset, len);
+    super::xmem::writing_physical(pages, offset, len, false);
     // Consecutive pages of one allocation (the usual case): written in
     // place through one view.
     if let Some(mut window) = super::xmem::page_window(pages, offset, len) {
-        return fill(window.bytes()).map(drop);
+        let filled = fill(window.bytes()).map(drop);
+        drop(window);
+        super::xmem::writing_physical(pages, offset, len, true);
+        return filled;
     }
     let mut data = vec![0; len];
     let n = fill(&mut data)?;
@@ -1060,6 +1063,7 @@ fn into_destination(
         written = super::xmem::write_physical(pages, offset, &data[..n]);
     }
     if written {
+        super::xmem::writing_physical(pages, offset, len, true);
         if tries > 0 {
             tracing::info!(offset, len, tries, "dstorage: a destination's physical pages written after a retry");
         }

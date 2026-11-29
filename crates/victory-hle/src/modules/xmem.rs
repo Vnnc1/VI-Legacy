@@ -632,22 +632,25 @@ pub(crate) fn pages_known(pages: &[usize], offset: usize, len: usize) -> bool {
     runs(pages, offset, len).is_some()
 }
 
-/// Before the runtime writes bytes `[offset, offset + len)` of physical
+/// Around the runtime's write of bytes `[offset, offset + len)` of physical
 /// pages through a view of its own: the GPU side is told of each title
-/// view of them ([`victory_gpu::section_will_write`]).
-pub(crate) fn will_write_physical(pages: &[usize], offset: usize, len: usize) {
+/// view of them, before the write (`done` false:
+/// [`victory_gpu::section_will_write`]) and after it (`done` true:
+/// [`victory_gpu::section_written`]).
+pub(crate) fn writing_physical(pages: &[usize], offset: usize, len: usize, done: bool) {
     let Some(runs) = runs(pages, offset, len) else {
         return;
     };
-    let (mut within, mut done) = (offset % PAGE, 0);
+    let (mut within, mut sent) = (offset % PAGE, 0);
     for (slice, n) in &runs {
-        let k = (n * PAGE - within).min(len - done);
-        victory_gpu::section_will_write(
-            slice.section.handle as usize,
-            (slice.index * PAGE + within) as u64,
-            k,
-        );
-        (within, done) = (0, done + k);
+        let k = (n * PAGE - within).min(len - sent);
+        let (section, at) = (slice.section.handle as usize, (slice.index * PAGE + within) as u64);
+        if done {
+            victory_gpu::section_written(section, at, k);
+        } else {
+            victory_gpu::section_will_write(section, at, k);
+        }
+        (within, sent) = (0, sent + k);
     }
 }
 

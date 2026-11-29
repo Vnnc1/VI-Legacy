@@ -290,35 +290,54 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     views().views.insert(at, (len, section, offset));
 }
 
-/// The runtime is about to write `len` bytes of `section` from `offset`
-/// through a view of its own (DirectStorage decoding into physical pages):
-/// the title's views of those bytes are told, as for a write through the
-/// kernel ([`crate::kernel_will_write`]). Neither the guards nor the write
-/// history of the title's views see a write through another view, so
-/// without this the host copies of buffers and textures loaded that way
-/// stay as they were (vertices and textures of an earlier load).
-/// `VICTORY_SECTION_WRITES=0` leaves them untold, as before.
-pub fn section_will_write(section: usize, offset: u64, len: usize) {
+/// The title's views of bytes `[offset, offset + len)` of `section`, as
+/// (address, bytes).
+fn section_views(section: usize, offset: u64, len: usize) -> Vec<(usize, usize)> {
+    let end = offset.saturating_add(len as u64);
+    views()
+        .views
+        .iter()
+        .filter_map(|(&at, &(bytes, s, off))| {
+            if s != section {
+                return None;
+            }
+            let (lo, hi) = (offset.max(off), end.min(off.saturating_add(bytes as u64)));
+            (lo < hi).then(|| (at + (lo - off) as usize, (hi - lo) as usize))
+        })
+        .collect()
+}
+
+fn section_writes() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SECTION_WRITES").is_none_or(|v| v != "0")) {
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SECTION_WRITES").is_none_or(|v| v != "0"))
+}
+
+/// The runtime is about to write `len` bytes of `section` from `offset`
+/// through a view of its own (DirectStorage decoding into physical pages).
+/// Neither the guards nor the write history of the title's views see a
+/// write through another view: without this the host copies of buffers
+/// loaded that way stay as they were (vertices of an earlier load). The
+/// guarded blocks of the title's views are opened here, before the write;
+/// their textures are told after it ([`section_written`]), so no texture
+/// pass uploads one half written. `VICTORY_SECTION_WRITES=0` leaves both
+/// untold, as before.
+pub fn section_will_write(section: usize, offset: u64, len: usize) {
+    if !section_writes() {
         return;
     }
-    let end = offset.saturating_add(len as u64);
-    let hits: Vec<(usize, usize)> = {
-        let v = views();
-        v.views
-            .iter()
-            .filter_map(|(&at, &(bytes, s, off))| {
-                if s != section {
-                    return None;
-                }
-                let (lo, hi) = (offset.max(off), end.min(off.saturating_add(bytes as u64)));
-                (lo < hi).then(|| (at + (lo - off) as usize, (hi - lo) as usize))
-            })
-            .collect()
-    };
-    for (at, n) in hits {
-        crate::watch::writing(at, n);
+    for (at, n) in section_views(section, offset, len) {
+        crate::watch::opening(at, n);
+    }
+}
+
+/// The runtime's write of [`section_will_write`] is done: the placed
+/// textures of the title's views of it are looked at again.
+pub fn section_written(section: usize, offset: u64, len: usize) {
+    if !section_writes() {
+        return;
+    }
+    for (at, n) in section_views(section, offset, len) {
+        crate::descriptor::host::remapped(at, n);
     }
 }
 

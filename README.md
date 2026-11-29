@@ -1,101 +1,101 @@
 # VI-Legacy
 
-![Licença](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)
-![Plataforma](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6)
-![Gráficos](https://img.shields.io/badge/Direct3D%2012-Shader%20Model%206.5%2B-ED1C24)
-![Alvo](https://img.shields.io/badge/hardware-RX%20580%20%7C%20Xeon%20%7C%20Ryzen%205%205500%20%7C%2016GB%20RAM-success)
-![Linguagem](https://img.shields.io/badge/language-Rust-DEA584)
+![License](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)
+![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6)
+![Graphics](https://img.shields.io/badge/Direct3D%2012-Shader%20Model%206.5%2B-ED1C24)
+![Target](https://img.shields.io/badge/hardware-RX%20580%20%7C%20Xeon%20%7C%20Ryzen%205%205500%20%7C%2016GB%20RAM-success)
+![Language](https://img.shields.io/badge/language-Rust-DEA584)
 
-> 🇧🇷 **Português** | [🇺🇸 **English below**](#english)
+> 🇺🇸 **English** | [🇧🇷 **Português abaixo**](#portugues)
 
-Camada nativa de compatibilidade e tradução em Windows para executar **um título Xbox Series X|S** diretamente em **placas de vídeo antigas (Shader Model 6.5, sem Mesh Shaders e sem Ray Tracing)** e **PCs de entrada / intermediários da geração 2017–2022** — como **Radeon RX 580 8 GB**, **kits Xeon X99**, **Ryzen 5 5500 / 3600** e máquinas com **16 GB de RAM**.
+**VI-Legacy** is an open-source Windows compatibility and shader-translation layer built to run **an Xbox Series X|S title** natively on **older GPUs (Shader Model 6.5, no Mesh Shaders, no Ray Tracing)** and **budget / 2017–2022 mainstream PCs** — led by hardware like the **AMD Radeon RX 580 8 GB**, **Intel Xeon X99 kits**, **AMD Ryzen 5 5500 / 3600**, **GTX 1060 / 1660**, and **16 GB RAM** systems.
 
-Enquanto a maioria dos esforços foca em GPUs modernas de última geração (SM 6.6+, Mesh Shaders nativos, 16 GB de VRAM e 32–64 GB de RAM), o **VI-Legacy** nasce com uma missão clara e aberta à comunidade: **provar até onde conseguimos levar o hardware acessível que a maioria das pessoas realmente tem em casa**, substituindo recursos exclusivos de última geração por emulação em software/compute, geometria inteligente e gerenciamento agressivo de VRAM e RAM.
+While most efforts target modern high-end GPUs (Shader Model 6.6+, hardware Mesh Shaders, 16 GB VRAM, and 32–64 GB RAM), **VI-Legacy** has a clear community-driven mission: **push accessible, legacy hardware as far as engineering allows** by replacing next-gen hardware requirements with compute/geometry emulation, zero-copy memory bridges, and strict VRAM/RAM residency guardrails.
 
-> **Aviso Legal e Política Estrita de Arquivos ([docs/asset-policy.md](docs/asset-policy.md)):**
-> **Este repositório não contém, não aceita e não distribui nenhum arquivo, código, shader, textura, captura ou dado derivado de qualquer jogo.** Todo o processamento ocorre localmente na máquina do usuário a partir da sua própria cópia legalmente obtida. A política é auditada automaticamente por `cargo xtask policy`.
+> **Strict Clean-Room & Asset Policy ([docs/asset-policy.md](docs/asset-policy.md)):**
+> **Nothing from any game is stored, accepted, or distributed in this repository** — zero assets, executables, shader dumps, proprietary strings, or screenshots. Everything runs locally from the user's own legally obtained files and is automatically enforced by `cargo xtask policy`.
 
 ---
 
-## Por que o VI-Legacy existe?
+## Why VI-Legacy Exists
 
-Títulos nativos de Xbox Series X|S assumem uma APU RDNA 2 unificada com **16 GB/10 GB compartilhados**, **Mesh Shaders obrigatórios**, **Ray Tracing de hardware**, **heaps bindless SM 6.6**, **`SV_Barycentrics` nativo** e instruções de CPU **AMD Zen 2 (`CLZERO`, `MONITORX`, `MWAITX`, `SSE4A`)**.
+Native Xbox Series X|S titles assume a unified RDNA 2 APU with **16 GB / 10 GB shared memory**, **mandatory Mesh Shaders**, **hardware Ray Tracing**, **SM 6.6 bindless descriptor heaps**, **native `SV_Barycentrics`**, and **AMD Zen 2 CPU instructions (`CLZERO`, `MONITORX`, `MWAITX`, `SSE4A`)**.
 
-Em um PC popular de 2018–2022 (ex.: **RX 580 + Kit Xeon E5 v3/v4 ou Ryzen 5 5500 + 16 GB de RAM**), o jogo simplesmente não abriria por seis barreiras de hardware:
+On a popular 2017–2022 budget PC (e.g., **RX 580 + Xeon E5 v3/v4 kit or Ryzen 5 5500 + 16 GB RAM**), the title hits six hard hardware walls out of the box. Here is how **VI-Legacy** breaks through each one:
 
-| Barreira do Console | Limite no Hardware Legacy (Polaris / Pascal / Xeon / 16 GB) | Como o **VI-Legacy** Resolve |
+| Console Requirement | Legacy PC Limitation (Polaris / Pascal / Xeon / 16 GB) | How **VI-Legacy** Solves It |
 | :--- | :--- | :--- |
-| **Mesh Shaders (`ms_6_6`)** | Inexistente em RX 400/500, RX 5000 (RDNA 1) e GTX 1000 | Emulação em 2 estágios (`cs_6_5` compute pre-pass + `vs_6_5` passthrough indexado) com cache persistente em disco (`crates/victory-shader/src/emit/mesh_emul.rs`) |
-| **`SV_Barycentrics`** | `BarycentricsSupported = FALSE` na RX 580 / Polaris | Estágio de Geometry Shader gerado (`gs_6_5`, `emit/triangle.rs`) fornecendo pesos baricêntricos exatos e atributos flat por vértice (**zero aproximações** nos pipelines suportados) |
-| **Bindless SM 6.6 (`ResourceDescriptorHeap`)** | Polaris no Windows 10 trava no **Shader Model 6.5** | Rebaixamento automático de root signatures e acessos ao heap para tabelas de descritores SM 6.5 + ordenação determinística de static samplers (`sampler_order.rs`) |
-| **Atômicas 64-bit em Imagem & `RGB9E5` RTV** | Sem atômica tipada 64-bit no SM 6.5; `R9G9B9E5` recusado como RTV | Emulação em `R32G32_UINT` (`VICTORY_SM65_IMAGE_ATOMIC64=1`) e promoção transparente de alvos graváveis `RGB9E5` para `RGBA16_FLOAT` |
-| **Instruções Zen 2 (`CLZERO`, `SSE4A`, `MWAITX`)** | Ausentes em **Intel Xeon Haswell/Broadwell-EP** e Core mais antigos | Decodificação e emulação transparente de `CLZERO`, `CLWB`, `MONITORX`, `MWAITX`, `INSERTQ` e `EXTRQ` (`crates/victory-loader/src/console_insn.rs`) |
-| **8 GB VRAM + 16 GB RAM Física** | Estouro de VRAM/pagefile congela o Windows (`dwm.exe`) | Teto de 82% na GPU compartilhada WDDM (`NON_LOCAL`), heap zero-copy de constantes (`port.rs`), teto seletivo de mips `BC1..BC7`/`BC4..BC5`, `retire` seguro em voo e disjuntor anti-congelamento (`VICTORY_OOM_ABORT=1`) |
+| **Mesh Shaders (`ms_6_6`)** | Missing on RX 400/500, RX 5000 (RDNA 1), and GTX 1000/1600 | 2-stage software emulation (`cs_6_5` compute pre-pass + `vs_6_5` indexed vertex passthrough) backed by an atomic disk cache (`crates/victory-shader/src/emit/mesh_emul.rs`) |
+| **`SV_Barycentrics`** | `BarycentricsSupported = FALSE` on RX 580 / Polaris | Generated Geometry Shader stage (`gs_6_5`, `emit/triangle.rs`) delivering exact perspective/linear weights and flat corner values (**zero approximations** on supported pipelines) |
+| **SM 6.6 Bindless (`ResourceDescriptorHeap`)** | Polaris on Windows 10 caps at **Shader Model 6.5** | Automatic root-signature and heap-access lowering into SM 6.5 descriptor tables + deterministic static-sampler ordering (`sampler_order.rs`) |
+| **64-bit Image Atomics & `RGB9E5` RTVs** | No 64-bit typed UAV atomics on SM 6.5; `R9G9B9E5` refused as RTV | `R32G32_UINT` read-modify-write fallback (`VICTORY_SM65_IMAGE_ATOMIC64=1`) + transparent promotion of writable `RGB9E5` render targets to `RGBA16_FLOAT` |
+| **Zen 2 Instructions (`CLZERO`, `SSE4A`, `MWAITX`)** | Missing on **Intel Xeon Haswell/Broadwell-EP** and older Intel CPUs | Seamless trap-and-emulate + binary patching for `CLZERO`, `CLWB`, `MONITORX`, `MWAITX`, `INSERTQ`, and `EXTRQ` (`crates/victory-loader/src/console_insn.rs`) |
+| **8 GB VRAM + 16 GB System RAM** | VRAM spillover & commit spikes freeze Windows (`dwm.exe`) | 82% WDDM Shared GPU (`NON_LOCAL`) cap, zero-copy 32-bit constant heaps (`port.rs`), split `BC1..BC7` / `BC4..BC5` mip caps, flight-safe `retire`, and an anti-freeze OOM circuit breaker (`VICTORY_OOM_ABORT=1`) |
 
 ---
 
-## Status Atual em Hardware Real (Novembro/2026)
+## Current Status on Real Legacy Hardware (November 2026)
 
-### Máquina de Referência Legacy
-- **GPU:** AMD Radeon RX 580 2048SP **8 GB GDDR5** (Polaris / GCN4 — Shader Model **6.5**, Wave64, **sem** Mesh Shaders, **sem** Ray Tracing, **sem** `SV_Barycentrics`)
-- **CPU:** Intel **Xeon E5-2666 v3** (X99 Haswell-EP, 10C/20T) *(arquitetura alvo equivalente a kits Xeon e setups com Ryzen 5 3600 / 5500 e Core i5-10400F)*
-- **Memória & SO:** **16 GB RAM** (~15,85 GiB utilizáveis + arquivo de paginação em SSD) · **Windows 10 22H2 (build 19045)**
+### Reference Low-Spec Test Rig
+- **GPU:** AMD Radeon RX 580 2048SP **8 GB GDDR5** (Polaris / GCN4 — Shader Model **6.5**, Wave64, **no** Mesh Shaders, **no** Ray Tracing, **no** `SV_Barycentrics`)
+- **CPU:** Intel **Xeon E5-2666 v3** (X99 Haswell-EP, 10C/20T) *(targeting the same budget class as Xeon kits, Ryzen 5 3600 / 5500, and Core i5-10400F builds)*
+- **Memory & OS:** **16 GB RAM** (~15.85 GiB usable + SSD pagefile) · **Windows 10 22H2 (build 19045)**
 
-| Etapa de Execução | Estado na RX 580 8 GB + Xeon + 16 GB RAM |
+| Execution Stage | Status on RX 580 8 GB + Xeon + 16 GB RAM |
 | :--- | :--- |
-| **Boot, configuração inicial, menus e legendas PT-BR** | ✅ Funcional a **30 FPS** |
-| **Vídeos de abertura e decodificação de áudio (Opus / XMA2)** | ✅ Funcional |
-| **Seletor de perfil e salvamento local persistente** | ✅ Funcional |
-| **Tradução offline + validação DXIL SM 6.5 (`26.599` containers)** | ✅ **`25.005` shaders em cache**, **`13.475` PSOs VS+PS** e **`2.728` PSOs Compute** aceitos pelo driver AMD |
-| **Emulação de Mesh Shaders + Baricêntricas Exatas ao vivo** | ✅ **`1.028+` PSOs de malha emulados** em cena sem recusas de assinatura (`0` aproximações baricêntricas) |
-| **Mundo 3D e abertura (cutscenes e transição em tempo real)** | 🟡 **Renderizando ao vivo na RX 580** (`~2,7–3,2 FPS` sustentados, **picos de `7,2–8,2 FPS`**, **`0` TDR / `0` crashes** em baterias contínuas) — iluminação nativa, streaming esparso e otimização de CPU em evolução ativa |
+| **Boot, initial setup, menus, and localized UI/subtitles** | ✅ Working at **30 FPS** |
+| **Intro videos & audio decoding (Opus / XMA2)** | ✅ Working |
+| **Account selector & persistent local saves** | ✅ Working |
+| **Offline SM 6.5 DXIL translation & validation (`26,599` containers)** | ✅ **`25,005` cached shaders**, **`13,475` VS+PS PSOs**, and **`2,728` Compute PSOs** accepted by the AMD driver |
+| **Live Emulated Mesh Shaders + Exact Barycentrics** | ✅ **`1,028+` live emulated Mesh PSOs** built in-scene with zero GS signature refusals (`0` barycentric approximations) |
+| **Live 3D World & Opening Cutscenes** | 🟡 **Rendering live on RX 580** (`~2.7–3.2 FPS` sustained median, **peaks of `7.2–8.2 FPS`**, **`0` GPU TDRs / `0` crashes** across continuous test runs) — native deferred lighting, sparse mips, and CPU copy-back optimization in active development |
 
 ---
 
-## Principais Frentes Técnicas Implementadas
+## Core Engineering Pillars
 
-1. **Emulador de Mesh Shaders em SM 6.5 (`crates/victory-shader/src/emit/mesh_emul.rs` & `crates/victory-gpu/src/mesh_emul.rs`):**
-   - Converte shaders `HwStage::Ms` em um par `cs_6_5` + `vs_6_5` alimentado por buffers UAV internos (`SLOT_MESH_CTRL`, `SLOT_MESH_VTX`, `SLOT_MESH_IDX`) com cache atômico em disco (`VICTORY_MESH_PROGRAM_CACHE=1`).
-2. **Baricêntricas Exatas via Geometry Shader (`crates/victory-shader/src/emit/triangle.rs`):**
-   - Elimina o aspecto facetado ("chapado") em rostos, veículos e superfícies em placas sem `SV_Barycentrics`, realocando registradores do sistema (`SV_Position`) sem colidir com entradas geradas.
-3. **Proteção Anti-TDR para Drivers GCN4 / RDNA 1 (`crates/victory-gpu/src/descriptor/host.rs` & `host.rs`):**
-   - Cada slot do view heap preserva sua classe (`KIND_*`: Buffer SRV/UAV, CBV, Textura 1D/2D/3D SRV/UAV) ao ser anulado (`null_by_kind`), adiando limpezas visíveis por shader enquanto há command lists em voo (`flush_deferred_nulls`) e aposentando blocos de scratch via fence (`retire`).
-4. **Compositor Espacial HDR, sRGB Real + Normais Octaedrais de 12 bits (`crates/victory-gpu/src/host/display.rs` & `ambient.rs`):**
-   - Auto-exposição logarítmica na GPU com curva ACES Filmic, decodificação sRGB fiel + normal maps de 12 bits por pixel (`VICTORY_MATERIAL_LIGHT=coverage`), promoção universal de texturas de materiais do G-buffer (`VICTORY_ALL_SURFACE_TEXTURES=1`) e correção de reflexos sem RT (`KLBF_EYES_FIX=1`).
-5. **Kit de Sobrevivência para 16 GB de RAM & 8 GB de VRAM (`port.rs`, `shadow.rs`, `resource.rs`, `inplace.rs`):**
-   - Mapeamento zero-copy do heap 32-bit de constantes via `OpenExistingHeapFromFileMapping` (`VICTORY_PORT_CONSTANTS=1`), reserva dedicada em VRAM para buffers críticos (`VICTORY_CARD_BUFFERS_MIN_KB=64`), teto separado de mips para cor (`1024`) vs. mapas auxiliares `BC4/BC5` (`512`), e coleta emergencial sob pressão de commit (`KLBF_EMERGENCY_RECLAIM=1`).
+1. **SM 6.5 Software Mesh Shader Emulation (`crates/victory-shader/src/emit/mesh_emul.rs` & `crates/victory-gpu/src/mesh_emul.rs`):**
+   - Lowers console `HwStage::Ms` shaders into a `cs_6_5` compute pre-pass writing exported vertex/primitive attributes and non-culled triangle indices into internal root UAVs (`SLOT_MESH_CTRL`, `SLOT_MESH_VTX`, `SLOT_MESH_IDX`), consumed by an indexed `vs_6_5` passthrough stage and cached atomically on disk (`VICTORY_MESH_PROGRAM_CACHE=1`).
+2. **Exact Barycentrics via Geometry Shader (`crates/victory-shader/src/emit/triangle.rs`):**
+   - Eliminates faceted/"flat" shading on faces, vehicles, and curved surfaces on GPUs without `SV_Barycentrics`, dynamically relocating system-value rows (`SV_Position`) and sorting `OSG1` registers to satisfy DXIL Validator 1.6 (with automatic fallback when all 32 PS input rows are full).
+3. **GCN4 / RDNA 1 Anti-TDR Descriptor Safety (`crates/victory-gpu/src/descriptor/host.rs` & `host.rs`):**
+   - Tracks descriptor classes per view-heap slot (`KIND_*`: Buffer SRV/UAV, CBV, 1D/2D/3D Texture SRV/UAV) so nulling a released slot always writes a matching typed null descriptor (`null_by_kind`), deferring shader-visible null writes while GPU submissions are in flight (`flush_deferred_nulls`) and retiring scratch buffers behind submission fences (`retire`).
+4. **Spatial HDR Compositor, True sRGB + 12-bit Octahedral Normals (`crates/victory-gpu/src/host/display.rs` & `ambient.rs`):**
+   - GPU log-average auto-exposure + ACES Filmic tonemapping, accurate sRGB material decoding + per-pixel 2×12-bit octahedral normal maps (`VICTORY_MATERIAL_LIGHT=coverage`), universal G-buffer material texture promotion (`VICTORY_ALL_SURFACE_TEXTURES=1`), and non-RT reflection clamping (`KLBF_EYES_FIX=1`).
+5. **16 GB RAM & 8 GB VRAM Survival Kit (`port.rs`, `shadow.rs`, `resource.rs`, `inplace.rs`):**
+   - Zero-copy 32-bit constant buffer heap via `OpenExistingHeapFromFileMapping` (`VICTORY_PORT_CONSTANTS=1`), dedicated VRAM reservation for critical buffers (`VICTORY_CARD_BUFFERS_MIN_KB=64`), split mip caps for color/albedo (`1024`) vs. `BC4/BC5` normal/mask maps (`512`), and emergency commit reclamation (`KLBF_EMERGENCY_RECLAIM=1`).
 
 ---
 
-## Como Compilar e Testar no Seu PC
+## Quick Start & Building from Source
 
-### Requisitos Mínimos para Testar e Contribuir
-- **SO:** Windows 10 (22H2+) ou Windows 11 x64
-- **GPU:** Qualquer GPU Direct3D 12 com **Shader Model 6.5+** e **6 GB–8 GB+ de VRAM** (ex.: Radeon RX 580 8 GB, RX 570 8 GB, RX 5500 XT / 5700 XT, GeForce GTX 1060 6 GB / 1070 / 1660 / RTX série 20+)
-- **CPU:** x86-64 com **AVX2** (ex.: Intel Xeon E5 v3/v4, Core i5 4ª ger.+, AMD Ryzen série 1000/2000/3000/5000 como **Ryzen 5 5500**)
-- **RAM:** **16 GB de RAM** *(em sistemas de 16 GB, configure **20–32 GB de arquivo de paginação / Virtual Memory em um SSD** no Windows para evitar erro de commit `1455`)*
-- **Ferramentas:** Rust (`rust-toolchain.toml` — `x86_64-pc-windows-msvc`), Visual Studio 2022 C++ Build Tools, Windows SDK e `dxil.dll` / `dxc.exe`
+### Minimum Requirements for Testing & Development
+- **OS:** Windows 10 (22H2+) or Windows 11 x64
+- **GPU:** Direct3D 12 GPU with **Shader Model 6.5+** and **6 GB–8 GB+ VRAM** (e.g., Radeon RX 580 8 GB, RX 570 8 GB, RX 5500 XT / 5700 XT, GeForce GTX 1060 6 GB / 1070 / 1660 / RTX 20+ series)
+- **CPU:** x86-64 with **AVX2** (e.g., Intel Xeon E5 v3/v4, 4th-gen+ Core i5/i7, AMD Ryzen 1000–5000 series such as **Ryzen 5 5500**)
+- **RAM:** **16 GB RAM** *(on 16 GB hosts, configure a **20–32 GB Windows pagefile on an SSD** in System Properties → Virtual Memory to prevent Windows commit error `1455`)*
+- **Toolchain:** Rust (`rust-toolchain.toml` — `x86_64-pc-windows-msvc`), Visual Studio 2022 C++ Build Tools, Windows SDK, and `dxil.dll` / `dxc.exe`
 
-### Passo a Passo
+### Build Steps
 ```powershell
-# 1. Copie o arquivo de exemplo e aponte para os SEUS diretórios (sempre FORA do repositório!)
+# 1. Copy the example config and point it at YOUR directories (always OUTSIDE the repo!)
 copy victory.example.toml victory.toml
 
-# 2. Valide a configuração, os testes unitários e a política limpa do repositório
+# 2. Verify configuration, unit tests, and clean-room repository policy
 cargo run -p victory -- config
 cargo test --workspace
 cargo xtask policy
 
-# 3. Compile em modo release (ou diag para telemetria detalhada)
+# 3. Build the release binary (or --profile diag --features diagnostics for profiling)
 cargo build --release --locked -p victory
 
-# 4. (Recomendado na 1ª vez) Aqueça o cache de shaders SM 6.5 offline
+# 4. (Recommended on first run) Pre-warm the SM 6.5 shader & PSO cache offline
 .\target\release\victory.exe translate --validate --pipelines --warm-cache
 ```
 
-### Preset Recomendado para GPUs de 8 GB + 16 GB de RAM (RX 580 / Xeon / Ryzen 5 5500)
+### Recommended Preset for 8 GB VRAM + 16 GB RAM (`RX 580 / Xeon / Ryzen 5 5500`)
 
-Crie um arquivo `.cmd` **fora do repositório** (ex.: na sua pasta de trabalho) ajustando os caminhos iniciais:
+Create a `.cmd` launcher **outside the repository** and adjust the paths at the top and bottom:
 
 ```bat
 @echo off
@@ -107,7 +107,7 @@ set "VICTORY_COMPOSE_HEIGHT=720"
 set "VICTORY_SCENE_HEIGHT=540"
 set "VICTORY_LOG=info"
 
-rem --- Emulacao SM 6.5, Geometria, Exposicao e Materiais ---
+rem --- SM 6.5 Emulation, Geometry, Exposure & Materials ---
 set "VICTORY_MESH_EMUL=1"
 set "VICTORY_MESH_PROGRAM_CACHE=1"
 set "VICTORY_SM65_IMAGE_ATOMIC64=1"
@@ -120,7 +120,7 @@ set "VICTORY_OPAQUE_LIGHT=1"
 set "VICTORY_MATERIAL_LIGHT=coverage"
 set "KLBF_EYES_FIX=1"
 
-rem --- Texturas, Streaming e Protecao de 8 GB VRAM + 16 GB RAM ---
+rem --- Textures, Streaming & 8 GB VRAM / 16 GB RAM Guardrails ---
 set "VICTORY_SURFACE_TEXTURES=1"
 set "VICTORY_PED_TEXTURES=1"
 set "VICTORY_WORLD_TEXTURES=1"
@@ -137,7 +137,7 @@ set "VICTORY_RELEASE_SLOT_REFS=1"
 set "KLBF_EMERGENCY_RECLAIM=1"
 set "VICTORY_OOM_ABORT=1"
 
-rem --- Otimizacoes de CPU / Buffers / PSOs ---
+rem --- CPU / Buffer / Pipeline Optimizations ---
 set "VICTORY_PIPELINE_WORKERS=4"
 set "VICTORY_PORT_CONSTANTS=1"
 set "VICTORY_PLACEMENT_HEAPS=1"
@@ -154,37 +154,37 @@ set "KLBF_RAW_VIEW_FIX=1"
 set "KLBF_SAMPLER_ORDER=1"
 set "KLBF_PIPELINE_NOBLOCK=1"
 
-"D:\victory-data\victory.exe" run "D:\victory-data\game\<executavel_do_titulo>" --execute --console series-s
+"D:\victory-data\victory.exe" run "D:\victory-data\game\<title_executable>" --execute --console series-s
 ```
 
-### Controles (Fallback de Teclado sem Controle XInput)
-| Teclas | Ação Equivalente |
+### Controls (Keyboard Fallback when No XInput Controller is Connected)
+| Keys | Controller Mapping |
 | :--- | :--- |
-| `W A S D` / `I J K L` | Analógico esquerdo / direito |
-| Setas | D-Pad |
+| `W A S D` / `I J K L` | Left / Right Stick |
+| Arrow Keys | D-Pad |
 | `Enter`, `Backspace`, `X`, `Y` | A, B, X, Y |
 | `Q` / `E`, `Z` / `C` | LB / RB, LT / RT |
 | `F` / `H` · `Esc` / `Tab` | L3 / R3 · Menu / View |
 
 ---
 
-## Onde Precisamos da Sua Ajuda! (Roadmap Aberto à Comunidade)
+## Help Wanted! Open Community Roadmap
 
-O **VI-Legacy** foi criado para ser construído a várias mãos. Veja o guia técnico detalhado em [docs/proximos-passos-rx580.md](docs/proximos-passos-rx580.md) e escolha uma frente para colaborar:
+**VI-Legacy** is built openly so developers and low-spec hardware enthusiasts can collaborate directly. Check our technical deep-dive in [docs/proximos-passos-rx580.md](docs/proximos-passos-rx580.md) and jump into any of these high-impact tracks:
 
-1. **Texturas Esparsas Nativas (`TiledResourcesTier = 2`) para GPUs de 4 GB / 6 GB / 8 GB:**
-   - Placas antigas como a **RX 580** e a **GTX 1060** suportam `TiledResourcesTier = 2` em hardware! Alocar tiles de 64 KiB apenas para os mips realmente mapeados pelo jogo (`CreateReservedResource` + `UpdateTileMappings`) economizará **2 a 3 GB de VRAM**, permitindo texturas ainda mais nítidas sem estourar o orçamento local.
-2. **Aceleração de CPU para Kits Xeon e Ryzen 5 5500 (`copying back` & `preparing`):**
-   - Hoje a própria RX 580 gasta apenas `~43–76 ms` de GPU nos melhores trechos (potencial de **13–23 FPS**!), mas o barramento CPU↔GPU (`copying back` de escritas de shaders e sincronização de janelas de 4 MiB) consome `150–250 ms`. Paralelizar o merge de retorno em múltiplas threads e expandir o aliasing zero-copy com retenção por fence em `crates/victory-gpu/src/inplace.rs` trará o maior salto imediato de FPS!
-3. **Iluminação HDR Nativa & Descritores `Placed` UAV:**
-   - Espelhar vistas `View::Placed(true, ...)` para texturas UAV 2D/3D em `crates/victory-gpu/src/descriptor/host.rs`, destravar os últimos compute shaders pendentes (`descriptor-as-data` / `lane-mask`) e evoluir a iluminação indireta adaptativa em `crates/victory-gpu/src/ambient.rs`.
-4. **Testes e Perfis em Mais Placas Antigas e PCs de 16 GB:**
-   - Tem uma **RX 570 / 580 / 590**, **RX 5500 XT / 5600 XT / 5700 XT**, **GTX 1060 / 1070 / 1650 / 1660**, **Intel Arc**, **Kit Xeon X79/X99** ou **Ryzen 5 2600 / 3600 / 5500**? Teste, ajuste variáveis de orçamento e abra Issues/PRs relatando métricas (`FPS`, `VRAM`, `RAM`, logs de `DRED` sem anexar dados proprietários)!
+1. **`TiledResourcesTier = 2` On-Demand Sparse Textures (Huge Win for 4 GB / 6 GB / 8 GB GPUs):**
+   - Older GPUs like the **RX 580** and **GTX 1060** natively support `TiledResourcesTier = 2`! Backing streamed 2D textures with `CreateReservedResource` + 64 KiB `UpdateTileMappings` only for resident mip levels will save **2–3 GB of VRAM**, unlocking sharper close-up textures without exceeding 6–8 GB budgets.
+2. **CPU Copy-Back Parallelism & Fence-Safe Section Aliasing (Xeon & Ryzen 5 5500 Speedup):**
+   - On stabilized frames, the RX 580 GPU itself already spends only **`43–76 ms` (`13–23 FPS` potential!)**, while single-threaded CPU `copying back` (`150–210 ms`) and `preparing: copies` (`80–140 ms`) dominate frame times. Adding multi-threaded 32-byte block merging and fence-retained section aliasing in `crates/victory-gpu/src/inplace.rs` is our biggest immediate FPS unlock!
+3. **Native Deferred HDR Lighting & `Placed` 2D/3D UAV Mirrors:**
+   - Mirror `View::Placed(true, ...)` unordered texture views in `crates/victory-gpu/src/descriptor/host.rs`, unlock the remaining compute shaders (`descriptor-as-data` / `lane-mask`), and expand screen-space 64×36 radiance bounce in `crates/victory-gpu/src/ambient.rs`.
+4. **Legacy GPU & 16 GB RAM Hardware Matrix Testing:**
+   - Own an **RX 570 / 580 / 590**, **RX 5500 XT / 5600 XT / 5700 XT**, **GTX 1060 / 1070 / 1650 / 1660**, **Intel Arc**, **Xeon X79/X99 kit**, or **Ryzen 5 2600 / 3600 / 5500**? Test presets, tune memory budgets, and open Issues/PRs with telemetry (`FPS`, `VRAM`, `RAM`, `DRED` breadcrumbs — never attach proprietary game data or screenshots to the repo).
 
-### Regras Rápidas para Contribuir (Pull Requests)
-1. Instale o hook de pré-commit: `cargo xtask install-hooks`
-2. **Regra nº 1 inegociável:** jamais inclua nomes internos literais de shaders/arquivos do jogo, binários, dumps ou capturas no código/commits (use hashes de container de 16 caracteres ou FNV-1a de 64 bits).
-3. Antes de abrir um PR, rode:
+### Contributing Guidelines (Pull Requests)
+1. Install the repository pre-commit hook: `cargo xtask install-hooks`
+2. **Rule #1 (non-negotiable):** never include literal internal game shader/file names, binaries, dumps, or screenshots in code or commits (always use 16-char BLAKE3 container hashes or 64-bit FNV-1a tuples).
+3. Verify before opening a PR:
    ```powershell
    cargo test --workspace
    cargo xtask policy
@@ -192,43 +192,36 @@ O **VI-Legacy** foi criado para ser construído a várias mãos. Veja o guia té
 
 ---
 
-## Créditos e Licença (GPL-3.0-or-later)
+## Credits & License (GPL-3.0-or-later)
 
-O **VI-Legacy** é software livre distribuído sob a licença **GNU General Public License v3.0 or later** ([LICENSE](LICENSE)) e só é possível graças ao trabalho aberto da comunidade:
+**VI-Legacy** is free software distributed under the **GNU General Public License v3.0 or later** ([LICENSE](LICENSE)) and stands on the shoulders of open-source community work:
 
-- **[Marvisak/VIctory](https://github.com/Marvisak/VIctory)** — arquitetura original do runtime HLE Xbox Series X|S, loader x86-64, tradutor GFX10→DXIL e backend Direct3D 12.
-- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)** — fundações de renderização do mundo 3D, relay assíncrono, residência em VRAM e otimizador DXIL.
-- **[DanShag/deVIant](https://github.com/DanShag/deVIant)** & **[ITzNomadic/VIctory](https://github.com/ITzNomadic/VIctory)** — expansão portátil de baricêntricas por Geometry Shader, proteções de estabilidade RDNA 1 / WDDM `NON_LOCAL` para 16 GB de RAM e disjuntor OOM.
-- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**, **`klbf-lab`**, **`rodrion-vi`** & **`cool_fox`** — adaptações de iluminação substituta, heaps zero-copy de constantes, correções de SRD AMD Polaris/GCN4, ordenação determinística de samplers e reservas de VRAM.
+- **[Marvisak/VIctory](https://github.com/Marvisak/VIctory)** — original Xbox Series X|S HLE runtime, x86-64 loader, GFX10→DXIL compiler, and Direct3D 12 backend.
+- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)** — 3D world rendering foundations, async relay, VRAM residency, and DXIL optimizer passes.
+- **[DanShag/deVIant](https://github.com/DanShag/deVIant)** & **[ITzNomadic/VIctory](https://github.com/ITzNomadic/VIctory)** — portable Geometry Shader barycentrics, RDNA 1 / WDDM `NON_LOCAL` 16 GB RAM guardrails, and OOM circuit breaker.
+- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**, **`klbf-lab`**, **`rodrion-vi`** & **`cool_fox`** — stand-in GI research, zero-copy constant heaps, AMD Polaris/GCN4 SRD fixes, deterministic sampler ordering, and VRAM buffer reservations.
 
 ---
 
-<a id="english"></a>
+<a id="portugues"></a>
 
-## English — VI-Legacy
+## 🇧🇷 Português — VI-Legacy
 
-**VI-Legacy** is an open-source Windows compatibility and shader-translation layer that runs **an Xbox Series X|S title** natively on **older GPUs (Shader Model 6.5, no Mesh Shaders, no Ray Tracing)** and **budget / 2017–2022 mainstream PCs** — targeting hardware such as the **AMD Radeon RX 580 8 GB**, **Intel Xeon X99 kits**, **AMD Ryzen 5 5500 / 3600**, **GTX 1060 / 1660**, and **16 GB RAM** systems.
+O **VI-Legacy** é uma camada open-source de compatibilidade e tradução de shaders em Windows criada para executar **um título Xbox Series X|S** nativamente em **placas de vídeo antigas (Shader Model 6.5, sem Mesh Shaders e sem Ray Tracing)** e **PCs acessíveis da geração 2017–2022** — como **Radeon RX 580 8 GB**, **kits Xeon X99**, **Ryzen 5 5500 / 3600**, **GTX 1060 / 1660** e sistemas com **16 GB de RAM**.
 
-> **Strict Clean-Room & Asset Policy ([docs/asset-policy.md](docs/asset-policy.md)):**
-> **Nothing from any game is stored, accepted, or distributed in this repository** (no assets, executables, shader dumps, proprietary strings, or screenshots). Everything runs locally from the user's own legally obtained files and is enforced by `cargo xtask policy`.
+> **Política Estrita de Arquivos ([docs/asset-policy.md](docs/asset-policy.md)):**
+> **Nenhum arquivo, asset, executável, dump de shader, string interna ou captura de jogo é armazenado, aceito ou distribuído neste repositório.** Tudo roda localmente a partir da cópia legal do próprio usuário e é verificado por `cargo xtask policy`.
 
-### What Makes VI-Legacy Different?
-- **Software Mesh Shader Emulation (`cs_6_5` + `vs_6_5`):** runs Xbox Series Mesh Shader pipelines on Polaris, Pascal, Turing, and RDNA 1 GPUs without hardware Mesh Shaders (`crates/victory-shader/src/emit/mesh_emul.rs`), backed by an atomic disk cache.
-- **Exact Barycentrics without `SV_Barycentrics` (`gs_6_5`):** generates a lightweight Geometry Shader stage (`crates/victory-shader/src/emit/triangle.rs`) so GPUs with `BarycentricsSupported = FALSE` interpolate perspective/linear weights and flat corner values with **zero approximations**.
-- **SM 6.5 Bindless & 64-bit Image Atomic Fallbacks:** lowers SM 6.6 heap indexing into SM 6.5 descriptor tables, preserves 48-bit Polaris GCN4 raw buffer SRDs, promotes writable `R9G9B9E5` targets to `RGBA16_FLOAT`, and emulates 64-bit `R32G32_UINT` image atomics (`VICTORY_SM65_IMAGE_ATOMIC64=1`).
-- **Zen 2 CPU Instruction Emulation for Xeon / Older CPUs:** emulates `CLZERO`, `CLWB`, `MONITORX`, `MWAITX`, and `SSE4A` (`INSERTQ`/`EXTRQ`) in `crates/victory-loader/src/console_insn.rs` so Haswell/Broadwell Xeon kits and older Intel CPUs run unmodified console x86-64 code.
-- **8 GB VRAM & 16 GB RAM Guardrails:** zero-copy 32-bit constant heaps (`OpenExistingHeapFromFileMapping`), selective BC mip caps (`1024` albedo / `512` `BC4/BC5` aux), universal G-buffer material texture promotion, flight-safe typed null descriptors (`flush_deferred_nulls`), WDDM Shared GPU (`NON_LOCAL < 82%`) caps, and an anti-freeze OOM circuit breaker (`VICTORY_OOM_ABORT=1`).
+### O Que o VI-Legacy Já Faz em Hardware Antigo
+- **Emulação de Mesh Shaders em SM 6.5 (`cs_6_5` + `vs_6_5`):** executa pipelines de Mesh Shader em GPUs Polaris, Pascal, Turing e RDNA 1 sem suporte de hardware (`crates/victory-shader/src/emit/mesh_emul.rs`), com cache persistente em disco.
+- **Baricêntricas Exatas sem `SV_Barycentrics` (`gs_6_5`):** estágio de Geometry Shader gerado (`crates/victory-shader/src/emit/triangle.rs`) entregando interpolação exata e valores flat por vértice (**zero aproximações**).
+- **Fallbacks SM 6.5 & Emulação de CPU para Kits Xeon:** rebaixamento automático de heaps bindless SM 6.6 para tabelas SM 6.5, emulação de atômicas de imagem de 64 bits (`VICTORY_SM65_IMAGE_ATOMIC64=1`), promoção `RGB9E5` → `RGBA16_FLOAT`, e emulação das instruções Zen 2 (`CLZERO`, `CLWB`, `MONITORX`, `MWAITX`, `SSE4A`) em `crates/victory-loader/src/console_insn.rs`.
+- **Proteções para 8 GB de VRAM e 16 GB de RAM:** heap 32-bit zero-copy (`OpenExistingHeapFromFileMapping`), tetos separados de mips (`1024` cor / `512` `BC4/BC5` auxiliares), promoção prioritária universal de texturas do G-buffer, descritores nulos tipados seguros em voo (`flush_deferred_nulls`), limite de 82% na GPU compartilhada WDDM (`NON_LOCAL`) e disjuntor anti-congelamento (`VICTORY_OOM_ABORT=1`).
 
-### Current Status on Radeon RX 580 8 GB + Xeon E5-2666 v3 + 16 GB RAM (Windows 10)
-- **Boot, UI, audio, intro videos, profile & saves:** working at **30 FPS**.
-- **Shader & PSO translation (`SM 6.5`):** **`25,005` cached shaders**, **`13,475` VS+PS PSOs**, **`2,728` Compute PSOs**, and **`1,028+` live emulated Mesh PSOs** accepted on RX 580 with **`0` barycentric approximations**.
-- **Live 3D World & Opening Cutscenes:** rendering live at **`~2.7–3.2 FPS` median (peaks of `7.2–8.2 FPS`)** with **`0` GPU TDRs / `0` crashes** across continuous test runs.
+### Status Medido na Radeon RX 580 8 GB + Xeon E5-2666 v3 + 16 GB RAM (Windows 10)
+- **Boot, menus, vídeos, áudio e saves locais:** funcionando a **30 FPS**.
+- **Cobertura SM 6.5:** **`25.005` shaders em cache**, **`13.475` PSOs VS+PS**, **`2.728` PSOs Compute** e **`1.028+` PSOs de malha emulados ao vivo** aceitos na RX 580 com **`0` aproximações baricêntricas**.
+- **Mundo 3D e cutscenes em tempo real:** renderizando ao vivo a **`~2,7–3,2 FPS` de mediana (picos de `7,2–8,2 FPS`)**, com **`0` TDRs e `0` crashes** nas baterias contínuas.
 
-### Call for Contributors — Join Us!
-We actively welcome contributors with Rust, Direct3D 12, DXIL/HLSL, or low-spec PC optimization experience:
-1. **`TiledResourcesTier = 2` On-Demand Sparse Mips** (supported natively by RX 580 / GTX 1060 — saves 2–3 GB VRAM).
-2. **Multi-threaded CPU Copy-Back & Fence-Retained Section Aliasing** (`crates/victory-gpu/src/inplace.rs`, `shadow.rs`) to cut CPU frame overhead on Xeon and Ryzen 5 5500 CPUs and unlock **10–20+ FPS** (the RX 580 GPU time itself is already down to `43–76 ms` in many scenes!).
-3. **Native Deferred Lighting, `Placed` 2D/3D UAV Mirrors & Adaptive Ambient GI** (`descriptor/host.rs`, `ambient.rs`).
-4. **4 GB / 6 GB / 8 GB GPU & 16 GB RAM Hardware Testing** (Polaris, RDNA 1, Pascal, Turing, Arc, Xeon X99, Ryzen 5).
-
-Run `cargo xtask install-hooks`, `cargo test --workspace`, and `cargo xtask policy` before submitting PRs. Licensed under **GPL-3.0-or-later** ([LICENSE](LICENSE)).
+### Como Ajudar no Projeto
+Consulte os comandos de compilação e o preset `.cmd` completo na seção em inglês acima e o roteiro técnico detalhado em [docs/proximos-passos-rx580.md](docs/proximos-passos-rx580.md). Contribuições em **Rust, Direct3D 12, DXIL/HLSL** e testes em placas de 4 GB / 6 GB / 8 GB + kits Xeon / Ryzen 5 5500 com 16 GB de RAM são muito bem-vindos! Sempre rode `cargo test --workspace` e `cargo xtask policy` antes de abrir um Pull Request.

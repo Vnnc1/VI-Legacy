@@ -88,9 +88,18 @@ pub unsafe fn apply(base: usize, image_size: usize) -> bool {
         return false;
     }
     let at = (base + req.rva) as *mut u8;
+    let code = stub(req.kind);
     if req.verify {
         // SAFETY: inside the mapped image (checked above), readable.
         let body = unsafe { std::slice::from_raw_parts(at.cast_const(), PICKER_LEN) };
+        if body.starts_with(&code) {
+            tracing::info!(
+                rva = format_args!("{:#x}", req.rva),
+                kind = req.kind,
+                "upscaler picker already patched in prepared image"
+            );
+            return true;
+        }
         let hash = fnv1a(body);
         if !PICKER_HASHES.contains(&hash) {
             tracing::warn!(rva = format_args!("{:#x}", req.rva), hash = format_args!("{hash:016x}"),
@@ -98,7 +107,6 @@ pub unsafe fn apply(base: usize, image_size: usize) -> bool {
             return false;
         }
     }
-    let code = stub(req.kind);
     let mut old = 0u32;
     // SAFETY: mapped image memory; no title thread runs yet.
     unsafe {

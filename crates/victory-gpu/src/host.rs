@@ -20,6 +20,9 @@ use windows::core::{Interface, PCWSTR, w};
 
 pub(crate) mod display;
 
+#[cfg(feature = "diagnostics")]
+use crate::copystat::readback::{self, Kind};
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -2328,6 +2331,11 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     if touches(written, src, src + len) || touches(written, dst, dst + len) {
                         if count {
                             LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
+                            #[cfg(feature = "diagnostics")]
+                            {
+                                readback::blocking(Kind::CopySource, written, src, len);
+                                readback::blocking(Kind::CopyDestination, written, dst, len);
+                            }
                         }
                         return Some(WHY_READ);
                     }
@@ -2336,6 +2344,8 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     if touches(written, src, src + len) {
                         if count {
                             LATE_STATS[16].fetch_add(1, Ordering::Relaxed);
+                            #[cfg(feature = "diagnostics")]
+                            readback::blocking(Kind::UploadSource, written, src, len);
                         }
                         return Some(WHY_READ);
                     }
@@ -2345,6 +2355,8 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                     if touches(written, at, at + len) {
                         if count {
                             LATE_STATS[17].fetch_add(1, Ordering::Relaxed);
+                            #[cfg(feature = "diagnostics")]
+                            readback::blocking(Kind::TextureSource, written, at, len);
                         }
                         return Some(WHY_READ);
                     }
@@ -2932,6 +2944,12 @@ fn read_backs(list: &HostList) {
                     std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
                 }
                 buffer.Unmap(0, None);
+                #[cfg(feature = "diagnostics")]
+                {
+                    let bytes = row * rows;
+                    let span = pitch * (rows - 1) + row;
+                    readback::record(Kind::TextureReadback, 0, *at, span, bytes, bytes);
+                }
             }
         }
     }
@@ -3665,7 +3683,10 @@ impl Host {
             // SAFETY: the mapping of the fetched bytes, `total` of them;
             // the copy into it has run.
             let gpu = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
-            written += shadow.card_merge_relay(*lo, gpu, after, &mut title);
+            let landed = shadow.card_merge_relay(*lo, gpu, after, &mut title);
+            written += landed;
+            #[cfg(feature = "diagnostics")]
+            readback::fetched(Kind::RelayFetch, shadow, gpu.len(), landed);
         }
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
         // Sends up to `after` are of no use to any later merge.
@@ -3903,7 +3924,10 @@ impl Host {
                                 // the copy into it has run, and the caller
                                 // waits for this job.
                                 let gpu = unsafe { std::slice::from_raw_parts((fetched + at as usize) as *const u8, hi - lo) };
-                                counts[i].fetch_add(shadow.card_merge(lo, gpu, &mut title), Ordering::Relaxed);
+                                let landed = shadow.card_merge(lo, gpu, &mut title);
+                                counts[i].fetch_add(landed, Ordering::Relaxed);
+                                #[cfg(feature = "diagnostics")]
+                                readback::fetched(Kind::CardFetch, &shadow, gpu.len(), landed);
                             }
                         }) as Box<dyn FnOnce() + Send>
                     })
@@ -3918,7 +3942,11 @@ impl Host {
                     // SAFETY: the mapping of the fetched bytes, `total` of
                     // them; the copy into it has run.
                     let gpu = unsafe { std::slice::from_raw_parts((*data + at as usize) as *const u8, hi - lo) };
-                    written[i] += plan.ranges[i].shadow.card_merge(lo, gpu, &mut title);
+                    let shadow = &plan.ranges[i].shadow;
+                    let landed = shadow.card_merge(lo, gpu, &mut title);
+                    written[i] += landed;
+                    #[cfg(feature = "diagnostics")]
+                    readback::fetched(Kind::CardFetch, shadow, gpu.len(), landed);
                 }
             }
         }

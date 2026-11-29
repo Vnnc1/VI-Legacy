@@ -90,9 +90,34 @@ funcionar na RX 580 é um projeto grande à parte; o caminho curto é ajustar
 a luz ambiente (já existente) por cena.
 
 ### 3.3 Streaming de texturas
-Durante a cutscene ~20 mil slots de textura esperam a memória ser escrita.
-O cinza neutro esconde o preto; o conserto real é a prioridade de subida
-(`VICTORY_BAKE_SOURCES` e a varredura de visões perdidas do ka1qux).
+Durante a cutscene ~13-20 mil slots de textura esperam na fila, e no
+momento do "bake" (a composição da pele dos personagens, feita uma vez na
+carga) só parte deles está liberada para subir. Uma pele cujas texturas
+não subiram antes do bake fica errada pelo resto da sessão.
+
+Feito: os programas de bake passam a ser reconhecidos **pelo que leem**
+(uma tabela com registros de 304 bytes + um CBV), não só pelos 4 hashes
+conhecidos; as texturas que cada um nomeia (constantes 0x20-0x60 e os
+registros que percorre) sobem antes dele (`VICTORY_BAKE_ANY`, ligado;
+`=0` volta aos 4). Medido: 2 → 8+ desenhos de bake tratados, 54
+texturas nomeadas na abertura. Efeito visível pequeno: o close da
+protagonista e o pátio saem certos, mas um personagem do flashback segue
+sem textura e um rosto preto continua. A causa desses é outra (a
+investigar com `VICTORY_DEBUG_NULL_VIEWS=1`: magenta = textura ausente;
+preto que continua preto = não é textura).
+
+Diagnóstico com o xadrez (`VICTORY_DEBUG_NULL_VIEWS=1`, cutscene de
+abertura): **é textura ausente (magenta)** a tela do celular, a grama e o
+chão do pátio, grades e cercas, decalques na porta e objetos no chão da
+cela; **não é textura ausente** o rosto liso ou escuro dos personagens do
+flashback (a pele "bakeada" saiu errada, não falta textura) e o rosto
+preto. ~524 mil vezes um slot virou magenta contra ~16 mil sem visão
+nenhuma (ciano): o problema dominante é o host não ter a textura que a
+visão aponta, não slots vazios.
+
+Ainda não portados do ka1qux: servir as fontes do bake mesmo fora da vez
+e sem orçamento (`TextureQueue::queued`/`requeue`), e a varredura de
+visões perdidas (`VICTORY_TEXTURE_VIEW_SWEEP`).
 
 ## 4. Ferramentas de diagnóstico desta fase
 

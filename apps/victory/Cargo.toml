@@ -17,7 +17,7 @@ victory-game.workspace = true
 anyhow.workspace = true
 blake3.workspace = true
 memchr.workspace = true
-clap.workspace = true
+clap = { workspace = true, features = ["env"] }
 walkdir.workspace = true
 
 [features]

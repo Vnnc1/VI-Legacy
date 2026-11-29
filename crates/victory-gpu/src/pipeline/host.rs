@@ -982,11 +982,13 @@ fn mesh_programs(ms: &Arc<Shader>, ps: Option<&Arc<Shader>>) -> Option<(Arc<Tran
         host: emul.compute,
         used: ms_t.used.clone(),
         stores: ms_t.stores,
+        written_uavs: ms_t.written_uavs.clone(),
     });
     let vertex = Arc::new(Translated {
         host: emul.vertex,
         used: Vec::new(),
         stores: false,
+        written_uavs: Some(victory_shader::resource::WrittenUavs::default()),
     });
     *cached = (Arc::downgrade(&compute), Arc::downgrade(&vertex));
     Some((compute, vertex))

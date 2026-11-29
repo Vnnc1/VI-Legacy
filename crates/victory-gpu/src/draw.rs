@@ -10,7 +10,6 @@
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use victory_shader::resource::RootIndexedView;
 use victory_shader::{ResourceType, RootType, UsedResource};
 
 use crate::descriptor::View;
@@ -130,6 +129,64 @@ fn early_budgets() -> (u64, u64) {
 /// a 256x256 corner of 2048x2048 targets and name no texture in a table.
 const BAKE_PIXEL_SHADERS: [&str; 4] =
     ["c0a7fe77b1862e10", "0d1575a396dfe513", "b7cfd8dda91ebb6b", "280967ad158cee0b"];
+
+/// The family of [`State::decoration_texture_slots`] for a bake pixel
+/// shader recognised by what it reads rather than by hash ([`bake_tables`]).
+const BAKE_GENERIC: usize = BAKE_PIXEL_SHADERS.len();
+
+/// Where a pixel shader of the decoration bake finds what it samples: the
+/// root slot of its one table and, in that table, the dword offsets of its
+/// buffer of 304-byte records and of its constants.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct BakeTables {
+    slot: u8,
+    records: u32,
+    constants: u32,
+}
+
+/// [`BakeTables`] of `p`, if its pixel shader reads through tables only a
+/// buffer of 304-byte records and a constant buffer, in one table: the
+/// title's bake programs (hundreds of them; the four of
+/// `BAKE_PIXEL_SHADERS` are among them). Their constants name up to five
+/// textures by view heap index and the records they walk five more each.
+/// `VICTORY_BAKE_ANY=0` keeps to the four known by hash.
+/// After victory-ka1qux 08bb7e6 (fxceless/victory-fork PR #1264, UwUCammie).
+fn bake_tables(p: &HostPipeline) -> Option<BakeTables> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_ANY").is_none_or(|v| v != "0")) {
+        return None;
+    }
+    thread_local! {
+        static KNOWN: std::cell::RefCell<std::collections::HashMap<String, Option<BakeTables>>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    let stage = p.stages.iter().find(|s| s.shader.stage == "pixel")?;
+    let read = || {
+        let mut tabled = stage.translated().used.iter().filter(|u| u.root == RootType::Table);
+        let (a, b) = (tabled.next()?, tabled.next()?);
+        if tabled.next().is_some() {
+            return None;
+        }
+        let (records, constants) = if a.kind == ResourceType::Srv { (a, b) } else { (b, a) };
+        (records.kind == ResourceType::Srv
+            && records.stride == 304
+            && constants.kind == ResourceType::Cbv
+            && records.slot == constants.slot)
+            .then_some(BakeTables {
+                slot: records.slot,
+                records: records.table_offset_dwords,
+                constants: constants.table_offset_dwords,
+            })
+    };
+    KNOWN.with_borrow_mut(|known| match known.get(stage.shader.hash.as_str()) {
+        Some(&t) => t,
+        None => {
+            let t = read();
+            known.insert(stage.shader.hash.clone(), t);
+            t
+        }
+    })
+}
 
 /// Since the start: early runs of the texture pass, and those of them
 /// made for a bake draw.
@@ -1268,8 +1325,7 @@ impl State {
         }
         for stage in stages {
             let t = stage.translated();
-            STORES.set(t.stores);
-            let made = self.tables(list, &t.used, &t.host.root_indexed_views, roots_compute);
+            let made = self.tables(list, t, roots_compute);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -1289,11 +1345,11 @@ impl State {
             }
             // What the shader stores through root views and raw addresses is
             // copied back into title memory afterwards.
-            let writes = (t.stores || !write_skip())
-                && !crate::pipeline::builder_quarantined(self.pipeline as This);
+            let quarantined = crate::pipeline::builder_quarantined(self.pipeline as This);
+            let raw_writes = (t.writes_raw_memory() || !write_skip()) && !quarantined;
             // Title memory by address: what the shader finds it by.
             let memory = if t.host.root_srvs.contains(&victory_shader::emit::SLOT_MEMORY) {
-                let Some(ready) = self.memory_ready(list, roots_compute, writes) else {
+                let Some(ready) = self.memory_ready(list, roots_compute, raw_writes) else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };
@@ -1511,7 +1567,8 @@ impl State {
                         None
                     }
                 };
-                if !self.root_uav(list, address, param, pipe_compute, writes) {
+                let uav_writes = (t.writes_root_uav(slot) || !write_skip()) && !quarantined;
+                if !self.root_uav(list, address, param, pipe_compute, uav_writes) {
                     return false;
                 }
             }
@@ -1932,7 +1989,11 @@ impl State {
         if compute || (early_ms == 0 && bake_ms == 0) {
             return;
         }
-        let family = p.stages.iter().find_map(|s| BAKE_PIXEL_SHADERS.iter().position(|&h| h == s.shader.hash));
+        let family = p
+            .stages
+            .iter()
+            .find_map(|s| BAKE_PIXEL_SHADERS.iter().position(|&h| h == s.shader.hash))
+            .or_else(|| bake_tables(p).map(|_| BAKE_GENERIC));
         let bake = bake_ms > 0 && family.is_some();
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         // The milliseconds this frame's bake draws have taken so far: a
@@ -1988,8 +2049,17 @@ impl State {
         });
         let preferred = family
             .filter(|&f| bake && priority_on && (f == 0 || blend_on))
-            .map(|f| self.decoration_texture_slots(heap, host, f))
+            .map(|f| self.decoration_slots_of(p, heap, host, f))
             .unwrap_or_default();
+        if family == Some(BAKE_GENERIC) {
+            static GENERIC: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+            let n = GENERIC[0].fetch_add(1, Ordering::Relaxed) + 1;
+            let named = GENERIC[1].fetch_add(preferred.len() as u64, Ordering::Relaxed) + preferred.len() as u64;
+            if n.is_power_of_two() {
+                tracing::info!(draws = n, slots_named = named, frame,
+                    "bake draws recognised by what they read (VICTORY_BAKE_ANY=0: only the four known): their textures go first");
+            }
+        }
         if !preferred.is_empty() {
             self.ensure_bake_slots(list, heap, host, &preferred, frame, false);
         }
@@ -2192,6 +2262,86 @@ impl State {
     /// and layer-blend pixel shader variants (`BAKE_PIXEL_SHADERS`). Checks each variant's CBV and the base
     /// slots its instructions actually sample, then up to 64 layer records of 304
     /// bytes (collecting valid texture descriptors in the layer's texture fields).
+    /// [`State::decoration_texture_slots`], or for a bake recognised by
+    /// what it reads ([`BAKE_GENERIC`]) the slots its constants and the
+    /// records it walks name ([`State::bake_tables_slots`]).
+    fn decoration_slots_of(
+        &self,
+        p: &HostPipeline,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        family: usize,
+    ) -> Vec<u32> {
+        if family != BAKE_GENERIC {
+            return self.decoration_texture_slots(heap, host, family);
+        }
+        bake_tables(p).map_or_else(Vec::new, |t| self.bake_tables_slots(heap, host, t))
+    }
+
+    /// The texture slots a bake draw of [`BakeTables`] `t` names: the five
+    /// indices of its constants (bytes 0x20 to 0x60) and five of each record
+    /// it walks (bytes 0 to 0x40 of a 304-byte record), from the first
+    /// (constants byte 0x78) to the one past the last (0x7c), which the
+    /// program looks at too; at most 256 records. An index counts only if
+    /// its slot holds a texture view.
+    fn bake_tables_slots(
+        &self,
+        heap: &crate::descriptor::Heap,
+        host: &crate::descriptor::host::HostHeap,
+        t: BakeTables,
+    ) -> Vec<u32> {
+        let mut slots = Vec::new();
+        let mut push_valid = |slot: u32| {
+            if slot == 0 || slot >= host.count() || slots.contains(&slot) {
+                return;
+            }
+            if heap
+                .handle(slot)
+                .and_then(crate::descriptor::view)
+                .is_some_and(|v| crate::descriptor::host::is_texture_view(&v))
+            {
+                slots.push(slot);
+            }
+        };
+        let Some(Root::Table(table)) = self.roots_ref(false).get(usize::from(t.slot)) else {
+            return slots;
+        };
+        let at = |dwords: u32| table.checked_add(u64::from(dwords) * 4);
+        let Some(View::Constant(address, size)) = at(t.constants).and_then(crate::descriptor::view) else {
+            return slots;
+        };
+        let mut constants = [0u8; 128];
+        if size < constants.len() as u32 || !crate::host::read_into(address as *const u8, &mut constants) {
+            return slots;
+        }
+        let word = |b: &[u8], i: usize| u32::from_le_bytes([b[i], b[i + 1], b[i + 2], b[i + 3]]);
+        for offset in [0x20, 0x30, 0x40, 0x50, 0x60] {
+            push_valid(word(&constants, offset));
+        }
+        let Some((base, len)) = at(t.records)
+            .and_then(crate::descriptor::view)
+            .as_ref()
+            .and_then(crate::descriptor::host::buffer_range)
+        else {
+            return slots;
+        };
+        let (first, end) = (word(&constants, 0x78), word(&constants, 0x7c));
+        let last = if end > first { end.saturating_add(1) } else { first };
+        for record in first..last.min(first.saturating_add(256)) {
+            let offset = u64::from(record) * 304;
+            let Some(at) = base.checked_add(offset).filter(|_| offset + 0x44 <= len) else {
+                break;
+            };
+            let mut head = [0u8; 0x44];
+            if crate::host::read_into(at as *const u8, &mut head) {
+                for field in [0, 0x10, 0x20, 0x30, 0x40] {
+                    push_valid(word(&head, field));
+                }
+            }
+        }
+        slots
+    }
+
     fn decoration_texture_slots(
         &self,
         heap: &crate::descriptor::Heap,
@@ -3038,10 +3188,11 @@ impl State {
     pub(crate) fn tables(
         &mut self,
         list: &HostList,
-        used: &[UsedResource],
-        indexed: &[RootIndexedView],
+        t: &crate::pipeline::Translated,
         compute: bool,
     ) -> Vec<(u8, u32)> {
+        let used = &t.used;
+        let indexed = &t.host.root_indexed_views;
         let tables = |u: &&UsedResource| u.root == RootType::Table;
         let mut fresh: Vec<u8> = used
             .iter()
@@ -3074,6 +3225,7 @@ impl State {
         fresh.dedup();
         for u in used.iter().filter(tables) {
             if !fresh.contains(&u.slot) {
+                STORES.set(t.writes_table_uav(u.slot, u.table_offset_dwords));
                 self.table_entry(list, u, compute);
             }
         }
@@ -3148,6 +3300,7 @@ impl State {
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if let Some(view) = crate::descriptor::view(handle) {
+                        STORES.set(t.writes_table_uav(u.slot, u.table_offset_dwords));
                         readable(list, u.kind, &view);
                     }
                 }
@@ -3159,6 +3312,7 @@ impl State {
                     if let Some(view) = crate::descriptor::view(handle)
                         && let Some(kind) = view_kind(&view)
                     {
+                        STORES.set(t.writes_table_uav(slot, k * 8));
                         readable(list, kind, &view);
                     }
                 }
@@ -3211,6 +3365,8 @@ impl State {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
+                            let dword_off = used.map_or(k * 8, |u| u.table_offset_dwords);
+                            STORES.set(t.writes_table_uav(slot, dword_off));
                             readable(list, kind, &view);
                         }
                         // The title's slot is a table's: out of the queue

@@ -7,8 +7,7 @@ pub(super) fn configure(image: &mut PreparedImage) -> Result<bool> {
         return Ok(false);
     }
     ensure!(
-        image.original_hash.to_hex().as_str()
-            == "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93",
+        image.original_hash.to_hex().as_str() == victory_game::SERIES_BUILD.blake3,
         "portable wait hints require a recognized title image"
     );
     let offset = |rva| {
@@ -18,7 +17,10 @@ pub(super) fn configure(image: &mut PreparedImage) -> Result<bool> {
             .map(|o| o as usize)
             .context("wait hint outside title image")
     };
-    let (monitor, wait) = (offset(0x4fb0bd7)?, offset(0x4fb0c00)?);
+    let (monitor, wait) = (
+        offset(victory_game::SERIES_BUILD.offsets.wait_monitor_rva)?,
+        offset(victory_game::SERIES_BUILD.offsets.wait_mwait_rva)?,
+    );
     translate(&mut image.bytes, monitor, wait)?;
     Ok(true)
 }

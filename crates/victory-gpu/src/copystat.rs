@@ -7,6 +7,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+pub(crate) mod readback;
+
 /// Counters since the last line.
 pub(crate) enum C {
     Submissions,
@@ -1061,6 +1063,7 @@ fn page_faults() -> u64 {
 pub(crate) fn log(frames: f64) {
     let counted = COUNT[C::Frames as usize].swap(0, Relaxed);
     let frames = if counted > 0 { counted as f64 } else { frames };
+    readback::log(frames);
     static FAULTS: AtomicU64 = AtomicU64::new(0);
     let faults = page_faults();
     let faults = faults - FAULTS.swap(faults, Relaxed).min(faults);

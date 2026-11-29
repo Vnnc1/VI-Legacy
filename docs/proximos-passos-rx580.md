@@ -107,6 +107,27 @@ Este documento consolida a arquitetura atual do **VI-Legacy**, as otimizações 
 - **CPU `copying back` (`P0`):** **`150–210 ms/quadro`** no retorno de escritas da GPU para a memória do título em thread única — **gargalo nº 1 de FPS**.
 - **CPU `preparing: copies` (`P1`):** **`80–140 ms/quadro`** na sincronização título → GPU — **gargalo nº 2 de FPS e RAM**.
 
+### Como identificar os buffers de retorno
+
+Uma amostra local de 29/11 registrou 2,7 FPS e 373,2 ms/quadro. O runtime buscou 35,4 MB/quadro na VRAM e mediu 185,4 ms/quadro nas buscas, incluindo a espera pela GPU. O contador geral de retorno marcou 215,9 ms/quadro. Essas medições se sobrepõem porque a thread de retorno trabalha em paralelo com a de submissão.
+
+```powershell
+cargo build --profile diag --features diagnostics --locked -p victory
+$env:VICTORY_READBACK_MAP = "1"
+.\target\diag\victory.exe run "D:\victory-data\game\<title_executable>" --execute --preset low
+```
+
+Procure por `readback map` no log. A cada intervalo, aparecem até oito faixas por operação em ordem de volume. Os endereços só têm significado na execução que gerou o log.
+
+| Operação | O que os bytes representam |
+| --- | --- |
+| `RelayFetch` / `CardFetch` | Dados buscados para sincronizar um buffer de VRAM, pela thread de retorno ou pelo caminho síncrono. `id` identifica a cópia do buffer, `range` cobre o buffer inteiro e `landed_bytes/frame` conta os trechos escritos na memória do jogo. |
+| `TextureReadback` | Cópia de textura para buffer solicitada pelo título e entregue após a conclusão da GPU. O volume conta os bytes úteis das linhas e a faixa inclui o espaçamento entre elas. |
+| `CopySource`, `UploadSource`, `TextureSource` | Parte da origem do primeiro comando bloqueado que coincide com escritas pendentes da GPU. O volume mede sobreposição. |
+| `CopyDestination` | Parte do destino que precisa aguardar uma escrita anterior. Essa espera preserva a ordem das escritas. |
+
+Compare endereços das dependências com os buffers mais buscados na mesma execução. O mapa observa os comandos que passam pelo runtime. Leituras diretas do código x86-64 do jogo ficam fora dessa observação, de modo que um buffer sem dependência registrada ainda pode precisar de sincronização. Compare FPS em rodadas separadas com o mapa desligado.
+
 ### Prioridades Abertas (`P0` a `P5`)
 - **P0 (`host.rs`, `shadow.rs`):** paralelizar o merge de `copying back` em 4 threads com blocos de 32 bytes e despachar `Step::Fill` sem `settle` síncrono.
 - **P1 (`inplace.rs`, `watch.rs`, `port.rs`):** retenção por fence das vistas mapeadas em remapeamentos físicos, `RwLock` nas guardas de escrita e constantes diretas via heap 32-bit zero-copy no SM 6.5.

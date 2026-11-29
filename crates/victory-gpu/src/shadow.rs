@@ -1880,6 +1880,22 @@ impl Shadow {
             return;
         }
         let len = len.min(self.left(address));
+        static MAX_READBACK: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+        let max_bytes = *MAX_READBACK.get_or_init(|| {
+            std::env::var("VICTORY_READBACK_MAX_KB")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .filter(|&kb| kb > 0)
+                .map_or(u64::MAX, |kb| kb << 10)
+        });
+        if len > max_bytes {
+            #[cfg(feature = "diagnostics")]
+            {
+                crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
+                crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, len);
+            }
+            return;
+        }
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 

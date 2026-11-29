@@ -96,7 +96,15 @@ cargo build --release --locked -p victory
 
 ### Recommended Preset for 8 GB VRAM + 16 GB RAM (`RX 580 / Xeon / Ryzen 5 5500`)
 
-Create a `.cmd` launcher **outside the repository** and adjust the paths at the top and bottom:
+For the supported title build, select a Series S profile directly:
+
+```powershell
+.\target\release\victory.exe run "D:\victory-data\game\<title_executable>" --execute --preset low
+```
+
+`low` targets a 480p scene, `balanced` targets 540p and `potato` targets 360p. All three request 720p output. Existing environment settings override the profile defaults. Omit `--execute` to verify the build and prepare the image before starting the title.
+
+The older 540p configuration below is also available as a manual launcher. Create it outside the repository and adjust its paths:
 
 ```bat
 @echo off
@@ -229,4 +237,6 @@ O **VI-Legacy** é uma camada open-source de compatibilidade e tradução de sha
 - **Mundo 3D e cutscenes em tempo real:** renderizando ao vivo a **`~2,7–3,2 FPS` de mediana (picos de `7,2–8,2 FPS`)**, com **`0` TDRs e `0` crashes** nas baterias contínuas.
 
 ### Como Ajudar no Projeto
-Consulte os comandos de compilação e o preset `.cmd` completo na seção em inglês acima e o roteiro técnico detalhado em [docs/proximos-passos-rx580.md](docs/proximos-passos-rx580.md). Contribuições em **Rust, Direct3D 12, DXIL/HLSL** e testes em placas de 4 GB / 6 GB / 8 GB + kits Xeon / Ryzen 5 5500 com 16 GB de RAM são muito bem-vindos! Sempre rode `cargo test --workspace` e `cargo xtask policy` antes de abrir um Pull Request.
+Para iniciar no perfil de 480p com saída em 720p, use `victory run "caminho\jogo.exe" --execute --preset low`. O perfil seleciona Series S e respeita as variáveis já definidas no seu ambiente. Para 540p, use `--preset balanced`. Os comandos de compilação e o exemplo de configuração manual estão na seção em inglês. O diagnóstico de cópias está no [roteiro técnico](docs/proximos-passos-rx580.md).
+
+Contribuições em **Rust, Direct3D 12, DXIL/HLSL** e testes em placas de 4 GB / 6 GB / 8 GB + kits Xeon / Ryzen 5 5500 com 16 GB de RAM são muito bem-vindos! Sempre rode `cargo test --workspace` e `cargo xtask policy` antes de abrir um Pull Request.

@@ -149,6 +149,14 @@ fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
         .clone()
 }
 
+/// Whether per-descriptor static UAV write pruning (`VICTORY_EXACT_UAV_WRITES`)
+/// is enabled (on by default; `=0` falls back to whole-shader `stores`).
+#[cfg(windows)]
+pub(crate) fn exact_uav_writes() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_UAV_WRITES").is_none_or(|v| v != "0"))
+}
+
 /// A translated shader and the console resources its code reads.
 #[cfg(windows)]
 pub(crate) struct Translated {
@@ -157,6 +165,48 @@ pub(crate) struct Translated {
     /// Whether the shader's code can store to buffer memory ([`stores`]);
     /// true when its code is not known.
     pub(crate) stores: bool,
+    /// Per-descriptor proof of which root/table UAVs actually receive buffer
+    /// stores or atomics (`None` falls back conservatively to `stores`).
+    pub(crate) written_uavs: Option<victory_shader::resource::WrittenUavs>,
+}
+
+#[cfg(windows)]
+impl Translated {
+    /// Whether a root UAV at `slot` may be modified by this stage.
+    pub(crate) fn writes_root_uav(&self, slot: u8) -> bool {
+        if !self.stores {
+            return false;
+        }
+        match &self.written_uavs {
+            Some(w) if exact_uav_writes() => w.root_uavs.contains(&slot),
+            _ => true,
+        }
+    }
+
+    /// Whether a table UAV at `(slot, table_offset_dwords)` may be modified.
+    pub(crate) fn writes_table_uav(&self, slot: u8, table_offset_dwords: u32) -> bool {
+        if !self.stores {
+            return false;
+        }
+        match &self.written_uavs {
+            Some(w) if exact_uav_writes() => {
+                w.dynamic_table_slots.contains(&slot)
+                    || w.table_uavs.contains(&(slot, table_offset_dwords))
+            }
+            _ => true,
+        }
+    }
+
+    /// Whether raw 40-bit `SLOT_MEMORY` accesses may write buffer memory.
+    pub(crate) fn writes_raw_memory(&self) -> bool {
+        if !self.stores {
+            return false;
+        }
+        match &self.written_uavs {
+            Some(w) if exact_uav_writes() => w.raw_memory,
+            _ => true,
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -215,17 +265,35 @@ fn translate(container: &[u8]) -> Result<Translated, String> {
     };
     let host = crate::shader_cache::host_shader(container)?;
     let stores = programs.is_empty() || programs.iter().any(stores);
-    let used = programs
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
-            )
-        })
-        .map(|p| p.used)
-        .unwrap_or_default();
-    Ok(Translated { host, used, stores })
+    let has_view_addr = host.user_data.iter().any(|u| {
+        matches!(
+            u.root,
+            victory_shader::RootType::Other(c)
+                if c == victory_shader::emit::USER_VIEW_ADDRESS
+                    || c == victory_shader::emit::USER_VIEW_ADDRESS + 1
+        )
+    });
+    let main_prog = programs.into_iter().find(|p| {
+        matches!(
+            p.stage,
+            HwStage::Vs | HwStage::Ps | HwStage::Ms | HwStage::Cs
+        )
+    });
+    let written_uavs = if stores {
+        main_prog
+            .as_ref()
+            .and_then(victory_shader::resource::written_uavs)
+            .filter(|w| !(has_view_addr && w.raw_memory))
+    } else {
+        Some(victory_shader::resource::WrittenUavs::default())
+    };
+    let used = main_prog.map(|p| p.used).unwrap_or_default();
+    Ok(Translated {
+        host,
+        used,
+        stores,
+        written_uavs,
+    })
 }
 
 /// The compute pipelines of the console's ray-tracing structure builder

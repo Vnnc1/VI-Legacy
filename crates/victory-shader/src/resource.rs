@@ -157,6 +157,108 @@ pub struct Resources {
     pub bvh: Vec<(Site, BvhNodes)>,
 }
 
+/// Static proof of which root UAV parameters and `(slot, table_offset_dwords)`
+/// table UAV entries a native program can modify through buffer stores or atomics.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WrittenUavs {
+    /// Root descriptor slots that receive stores or atomics.
+    pub root_uavs: Vec<u8>,
+    /// Exact `(table_slot, table_offset_dwords)` UAV entries written.
+    pub table_uavs: Vec<(u8, u32)>,
+    /// Table slots where a UAV store uses a dynamic/computed table offset.
+    pub dynamic_table_slots: Vec<u8>,
+    /// True if any store or atomic goes through `MEMORY` (40-bit raw address).
+    pub raw_memory: bool,
+}
+
+/// Statically identifies which root and table buffer UAVs `native` can write.
+///
+/// Returns `None` whenever static proof is unavailable (indirect jumps, flat
+/// scratch-less stores, bindless heap buffer UAV writes, or untraced code), so
+/// callers fall back conservatively to treating all bound UAVs as written.
+pub fn written_uavs(native: & crate::native::NativeProgram) -> Option<WrittenUavs> {
+    use crate::gfx10::{Encoding, decode};
+    let code = decode(&native.code).ok()?;
+    for inst in &code {
+        let name = inst.name()?;
+        match inst.encoding {
+            Encoding::Sop1 if matches!(name, "s_setpc_b64" | "s_swappc_b64") => return None,
+            Encoding::Flat if (name.contains("store") || name.contains("atomic")) && !name.starts_with("global_") => {
+                return None;
+            }
+            _ => {}
+        }
+    }
+    let p = crate::spill::build(native).ok()?;
+    let st = crate::structure::structure(&p);
+    let res = track(&p, &native.layout, native.stage, st.as_ref().ok()).ok()?;
+    let mut out = WrittenUavs::default();
+    for (b, block) in p.blocks.iter().enumerate() {
+        for (i, inst) in block.insts.iter().enumerate() {
+            let name = inst.name();
+            let is_write = (name.contains("store") || name.contains("atomic")) && !name.contains("scratch");
+            if !is_write || matches!(inst.fields, Fields::Image { .. }) {
+                continue;
+            }
+            let site = (b, i);
+            match &inst.fields {
+                Fields::Buffer { .. } => {
+                    let desc = res.descriptors.iter().find(|d| d.site == site)?;
+                    for leaf in desc.source.leaves() {
+                        match leaf {
+                            Source::Built { address, .. } => {
+                                if address.param == MEMORY {
+                                    out.raw_memory = true;
+                                } else if let Some(param) = native.layout.get(address.param)
+                                    && param.root == RootType::Descriptor {
+                                    out.root_uavs.push(param.slot);
+                                } else {
+                                    return None;
+                                }
+                            }
+                            Source::Loaded { load, first: 0 } => {
+                                let &(_, addr) = res.scalar.iter().find(|&&(s, _)| s == *load)?;
+                                if let Some(param) = native.layout.get(addr.param)
+                                    && param.root == RootType::Table {
+                                    let slot = param.slot;
+                                    if addr.dynamic.is_none() && addr.offset % 4 == 0 {
+                                        out.table_uavs.push((slot, addr.offset / 4));
+                                    } else {
+                                        out.dynamic_table_slots.push(slot);
+                                    }
+                                } else {
+                                    return None;
+                                }
+                            }
+                            _ => return None,
+                        }
+                    }
+                }
+                Fields::Smem { .. } if name.starts_with("s_buffer_") => return None,
+                Fields::Smem { .. } | Fields::Flat { .. } => {
+                    let &(_, addr) = res.scalar.iter().find(|&&(s, _)| s == site)?;
+                    if addr.param == MEMORY {
+                        out.raw_memory = true;
+                    } else if let Some(param) = native.layout.get(addr.param)
+                        && param.root == RootType::Descriptor {
+                        out.root_uavs.push(param.slot);
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+    }
+    out.root_uavs.sort_unstable();
+    out.root_uavs.dedup();
+    out.table_uavs.sort_unstable();
+    out.table_uavs.dedup();
+    out.dynamic_table_slots.sort_unstable();
+    out.dynamic_table_slots.dedup();
+    Some(out)
+}
+
 /// Where a ray-tracing node test ([`crate::bvh`]) reads its nodes. Its
 /// descriptor operand names a range of memory, not a texture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3844,5 +3946,43 @@ pub(crate) mod tests {
         assert_eq!(table_offset(&r, other), 0x20);
         assert_eq!(r.waterfall.compares.len(), 2);
         assert_eq!(r.waterfall.reads.len(), 4);
+    }
+
+    #[test]
+    fn written_uavs_prunes_read_only_table_uav_entries() {
+        // Table slot 3 (layout index 0) at user SGPR s9:
+        // - load descriptor 0 (offset 0x00) -> s[0:3], read via buffer_load_dword
+        // - load descriptor 1 (offset 0x20 -> 8 dwords) -> s[4:7], written via buffer_store_dword
+        let code: Vec<u8> = [
+            0xBE8C_0309_u32, // s_mov_b32 s12, s9
+            0xBE8D_0380,     // s_mov_b32 s13, 0
+            0xF408_0006,
+            0xFA00_0000, // s_load_dwordx4 s[0:3], s[12:13], 0
+            0xF408_0106,
+            0xFA00_0020, // s_load_dwordx4 s[4:7], s[12:13], 0x20
+            0xE030_0000,
+            0x8000_0000, // buffer_load_dword v0, off, s[0:3], 0
+            0xE070_0000,
+            0x8001_0000, // buffer_store_dword v0, off, s[4:7], 0
+            S_ENDPGM,
+        ]
+        .iter()
+        .flat_map(|w| w.to_le_bytes())
+        .collect();
+        let native = crate::native::NativeProgram {
+            stage: HwStage::Cs,
+            code,
+            layout: vec![RootParam { slot: 3, ..param(Table, 9, 1) }],
+            used: Vec::new(),
+            wave64: false,
+            vgprs: 4,
+            io: crate::native::StageIo::None,
+        };
+        let written = written_uavs(&native).expect("static table UAV proof");
+        assert!(written.root_uavs.is_empty());
+        assert!(written.dynamic_table_slots.is_empty());
+        assert!(!written.raw_memory);
+        // Only the second 8-dword descriptor (offset 0x20 bytes = 8 dwords) is written!
+        assert_eq!(written.table_uavs, vec![(3, 8)]);
     }
 }

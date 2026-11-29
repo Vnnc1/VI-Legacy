@@ -1,0 +1,116 @@
+//! Ranges involved in GPU-to-title traffic, ranked within each operation.
+//! Addresses identify memory only within the current process.
+
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub(crate) enum Kind {
+    RelayFetch,
+    CardFetch,
+    TextureReadback,
+    CopySource,
+    CopyDestination,
+    UploadSource,
+    TextureSource,
+}
+
+// Operation, shadow id (zero for raw title memory), title address, span.
+type Key = (Kind, u64, usize, usize);
+
+#[derive(Default)]
+struct Traffic {
+    events: u64,
+    bytes: u64,
+    landed: u64,
+}
+
+static MAP: LazyLock<Option<Mutex<HashMap<Key, Traffic>>>> = LazyLock::new(|| {
+    (std::env::var_os("VICTORY_READBACK_MAP").is_some_and(|v| v == "1")).then(Mutex::default)
+});
+
+pub(crate) fn fetched(kind: Kind, shadow: &crate::shadow::Shadow, bytes: usize, landed: usize) {
+    let (start, span) = shadow.span();
+    record(
+        kind,
+        shadow.id(),
+        start as usize,
+        span as usize,
+        bytes,
+        landed,
+    );
+}
+
+pub(crate) fn record(
+    kind: Kind,
+    id: u64,
+    address: usize,
+    span: usize,
+    bytes: usize,
+    landed: usize,
+) {
+    if let Some(map) = &*MAP {
+        let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
+        let traffic = map.entry((kind, id, address, span)).or_default();
+        traffic.events += 1;
+        traffic.bytes += bytes as u64;
+        traffic.landed += landed as u64;
+    }
+}
+
+/// The first blocking step of a submission may overlap several pending writes.
+/// Source dependencies and destination ordering hazards get separate rows.
+pub(crate) fn blocking(kind: Kind, written: &[(usize, usize)], at: usize, len: usize) {
+    if MAP.is_none() {
+        return;
+    }
+    for (start, end) in overlaps(written, at, len) {
+        record(kind, 0, start, end - start, end - start, 0);
+    }
+}
+
+fn overlaps(
+    written: &[(usize, usize)],
+    at: usize,
+    len: usize,
+) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let end = at.saturating_add(len);
+    let first = written.partition_point(|&(_, hi)| hi <= at);
+    written[first..]
+        .iter()
+        .take_while(move |&&(lo, _)| lo < end)
+        .map(move |&(lo, hi)| (lo.max(at), hi.min(end)))
+        .filter(|&(lo, hi)| lo < hi)
+}
+
+pub(super) fn log(frames: f64) {
+    let Some(map) = &*MAP else { return };
+    let mut rows: Vec<_> = std::mem::take(&mut *map.lock().unwrap_or_else(|e| e.into_inner()))
+        .into_iter()
+        .collect();
+    rows.sort_unstable_by_key(|&(key, ref traffic)| (key.0, std::cmp::Reverse(traffic.bytes), key));
+    for group in rows.chunk_by(|a, b| a.0.0 == b.0.0) {
+        for &((kind, id, address, span), ref traffic) in group.iter().take(8) {
+            tracing::info!(
+                "readback map {kind:?} id={id} range={address:#x}+{span:#x} events/frame={:.1} bytes/frame={:.0} landed_bytes/frame={:.0}",
+                traffic.events as f64 / frames,
+                traffic.bytes as f64 / frames,
+                traffic.landed as f64 / frames,
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clips_to_pending_writes_and_excludes_touching_ranges() {
+        let ranges = [(10, 20), (30, 40), (45, 60)];
+        let hits = |at, len| overlaps(&ranges, at, len).collect::<Vec<_>>();
+        assert_eq!(hits(16, 35), [(16, 20), (30, 40), (45, 51)]);
+        assert!(hits(20, 10).is_empty());
+        assert!(hits(15, 0).is_empty());
+    }
+}

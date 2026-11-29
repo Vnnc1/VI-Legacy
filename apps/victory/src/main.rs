@@ -7,6 +7,7 @@
 mod agility;
 mod census;
 mod inspect;
+mod preset;
 mod run;
 mod shader;
 mod translate;
@@ -103,8 +104,12 @@ enum Command {
         /// Actually start the title. Without it, stop after binding.
         #[arg(long)]
         execute: bool,
+        /// Apply a Series S quality profile for the supported title build.
+        #[arg(long, env = "VICTORY_PRESET", value_parser = preset::parse, value_name = "potato|low|balanced")]
+        preset: Option<victory_game::QualityPreset>,
         /// The console model the title sees (device type, memory).
-        #[arg(long, value_enum, default_value_t = Console::SeriesX)]
+        #[arg(long, value_enum, default_value_t = Console::SeriesX,
+              default_value_if("preset", clap::builder::ArgPredicate::IsPresent, "series-s"))]
         console: Console,
         /// Arguments for the title, after `--` (it reads the whole command
         /// line; a title that relaunches itself passes some).
@@ -177,9 +182,15 @@ fn main() -> Result<()> {
             unimplemented,
             strict,
             execute,
+            preset,
             console,
             title_args: _,
-        } => run::run(&exe, unimplemented, strict, execute, console),
+        } => {
+            if let Some(preset) = preset {
+                preset::apply(preset, console)?;
+            }
+            run::run(&exe, unimplemented, strict, execute, console)
+        }
         Command::Config => show_config(),
     }
 }

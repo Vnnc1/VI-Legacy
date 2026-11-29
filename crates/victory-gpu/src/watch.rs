@@ -603,7 +603,19 @@ pub fn writing(at: usize, len: usize) {
 /// (`crate::inplace::section_will_write`); its textures are told once the
 /// write is done (`crate::inplace::section_written`).
 pub(crate) fn opening(at: usize, len: usize) {
-    open(&mut guards(), at, at.saturating_add(len));
+    let mut g = guards();
+    // A kernel write fails on a page the readback trace guarded.
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::touch::disarm(at, len);
+    open(&mut g, at, at.saturating_add(len));
+}
+
+/// Runs `f` holding the write guard's lock, so the protections it keeps do
+/// not change meanwhile (the readback trace adds `PAGE_GUARD` on top).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn serialized<R>(f: impl FnOnce() -> R) -> R {
+    let _g = guards();
+    f()
 }
 
 /// Held shared by a read of title memory in place, and alone by the runtime
@@ -666,6 +678,8 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     crate::inplace::views_gone(at, len);
     // And nothing stays in place over it.
     crate::inplace::title_memory_freeing(at, len);
+    #[cfg(feature = "diagnostics")]
+    crate::copystat::touch::forget(at, len);
     let mut g = guards();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
     let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();

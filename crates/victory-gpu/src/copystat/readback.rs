@@ -9,6 +9,7 @@ pub(crate) enum Kind {
     RelayFetch,
     CardFetch,
     TextureReadback,
+    WaitValue,
     CopySource,
     CopyDestination,
     UploadSource,
@@ -29,8 +30,14 @@ static MAP: LazyLock<Option<Mutex<HashMap<Key, Traffic>>>> = LazyLock::new(|| {
     (std::env::var_os("VICTORY_READBACK_MAP").is_some_and(|v| v == "1")).then(Mutex::default)
 });
 
-pub(crate) fn fetched(kind: Kind, shadow: &crate::shadow::Shadow, bytes: usize, landed: usize) {
+/// A fetch of `bytes` at offset `at` of the copy, `landed` of which changed
+/// title memory. With `VICTORY_READBACK_TOUCH=1` the piece's pages are then
+/// guarded to see who reads them ([`super::touch`]).
+pub(crate) fn fetched(kind: Kind, shadow: &crate::shadow::Shadow, at: usize, bytes: usize, landed: usize) {
     let (start, span) = shadow.span();
+    if landed > 0 && super::touch::on() {
+        crate::watch::serialized(|| super::touch::arm(shadow.id(), start as usize + at, bytes));
+    }
     record(
         kind,
         shadow.id(),

@@ -1866,6 +1866,11 @@ impl ValueWait {
         if !crate::host::read_into(self.address as *const u8, &mut raw[..bytes]) {
             return true;
         }
+        #[cfg(all(windows, feature = "diagnostics"))]
+        {
+            use crate::copystat::readback::{self, Kind};
+            readback::record(Kind::WaitValue, 0, self.address as usize, bytes, bytes, 0);
+        }
         self.holds_for(u64::from_le_bytes(raw))
     }
 

@@ -123,10 +123,22 @@ Procure por `readback map` no log. A cada intervalo, aparecem até oito faixas p
 | --- | --- |
 | `RelayFetch` / `CardFetch` | Dados buscados para sincronizar um buffer de VRAM, pela thread de retorno ou pelo caminho síncrono. `id` identifica a cópia do buffer, `range` cobre o buffer inteiro e `landed_bytes/frame` conta os trechos escritos na memória do jogo. |
 | `TextureReadback` | Cópia de textura para buffer solicitada pelo título e entregue após a conclusão da GPU. O volume conta os bytes úteis das linhas e a faixa inclui o espaçamento entre elas. |
+| `WaitValue` | Leitura confirmada de 4 ou 8 bytes pelo runtime para avaliar uma espera da fila. Consultas repetidas contam a cada leitura. |
 | `CopySource`, `UploadSource`, `TextureSource` | Parte da origem do primeiro comando bloqueado que coincide com escritas pendentes da GPU. O volume mede sobreposição. |
 | `CopyDestination` | Parte do destino que precisa aguardar uma escrita anterior. Essa espera preserva a ordem das escritas. |
 
+Para ver quem lê o que a GPU devolveu, ligue também `VICTORY_READBACK_TOUCH=1` (só em rodadas de medição). Depois de cada `RelayFetch` / `CardFetch` que altera a memória do jogo, as páginas de 4 KiB recebem `PAGE_GUARD`, e o primeiro acesso é registrado:
+
+| Linha | Significado |
+| --- | --- |
+| `readback touch id=… armed_pages/frame touched_pages/frame lost_pages/frame` | Páginas armadas, tocadas e perdidas por cópia (`id` igual ao do `RelayFetch`). Perdida é a página cuja guarda foi removida por outra proteção ou remapeamento. |
+| `readback toucher id=… code=<módulo>+<offset>` | Instrução que tocou primeiro. Para a imagem do título (`unlisted`), o offset é a RVA, candidata a hook nativo. |
+
+Uma cópia com páginas armadas, nenhum toque do título e poucas perdidas ao longo de 60–90 s é candidata a ficar só na VRAM. Leituras do kernel não geram toque, e o mapa aumenta o tempo de quadro.
+
 Compare endereços das dependências com os buffers mais buscados na mesma execução. O mapa observa os comandos que passam pelo runtime. Leituras diretas do código x86-64 do jogo ficam fora dessa observação, de modo que um buffer sem dependência registrada ainda pode precisar de sincronização. Compare FPS em rodadas separadas com o mapa desligado.
+
+Na rodada de quatro minutos de 29/11 com o perfil `low` e o mapa ativo, os três últimos relatórios da cena 3D marcaram 3,2, 3,1 e 3,0 FPS, com cerca de 4.600 desenhos por quadro. No relatório de 3,1 FPS, o runtime buscou em média 12,03 MB/quadro em um buffer de 50 MiB e 8,67 MB/quadro em outro de 45 MiB. As quatro faixas de `TextureReadback` registraram juntas 96 bytes/quadro. Esses dois buffers são os primeiros candidatos a rastrear até seus consumidores na engine. A rodada usou uma cópia local dos saves e terminou pelo limite de tempo do lançador.
 
 ### Prioridades Abertas (`P0` a `P5`)
 - **P0 (`host.rs`, `shadow.rs`):** paralelizar o merge de `copying back` em 4 threads com blocos de 32 bytes e despachar `Step::Fill` sem `settle` síncrono.

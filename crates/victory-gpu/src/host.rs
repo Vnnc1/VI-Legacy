@@ -3686,7 +3686,7 @@ impl Host {
             let landed = shadow.card_merge_relay(*lo, gpu, after, &mut title);
             written += landed;
             #[cfg(feature = "diagnostics")]
-            readback::fetched(Kind::RelayFetch, shadow, gpu.len(), landed);
+            readback::fetched(Kind::RelayFetch, shadow, *lo, gpu.len(), landed);
         }
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
         // Sends up to `after` are of no use to any later merge.
@@ -3927,7 +3927,7 @@ impl Host {
                                 let landed = shadow.card_merge(lo, gpu, &mut title);
                                 counts[i].fetch_add(landed, Ordering::Relaxed);
                                 #[cfg(feature = "diagnostics")]
-                                readback::fetched(Kind::CardFetch, &shadow, gpu.len(), landed);
+                                readback::fetched(Kind::CardFetch, &shadow, lo, gpu.len(), landed);
                             }
                         }) as Box<dyn FnOnce() + Send>
                     })
@@ -3946,7 +3946,7 @@ impl Host {
                     let landed = shadow.card_merge(lo, gpu, &mut title);
                     written[i] += landed;
                     #[cfg(feature = "diagnostics")]
-                    readback::fetched(Kind::CardFetch, shadow, gpu.len(), landed);
+                    readback::fetched(Kind::CardFetch, shadow, lo, gpu.len(), landed);
                 }
             }
         }

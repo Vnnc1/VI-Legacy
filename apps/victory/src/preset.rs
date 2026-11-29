@@ -15,14 +15,12 @@ pub(crate) fn apply(preset: QualityPreset, console: Console) -> Result<()> {
         "--preset {} requires --console series-s",
         preset.name()
     );
-    // SAFETY: called on the main thread during CLI startup before worker threads run.
-    let count = unsafe { preset.apply_env_defaults() };
-    println!(
-        "preset         {} ({}p internal -> 720p native TAA, {} defaults applied)",
-        preset.name(),
-        preset.scene_height(),
-        count
-    );
+    #[cfg(windows)]
+    {
+        // SAFETY: Windows run dispatch, before the title and its workers start.
+        let count = unsafe { preset.apply_env_defaults() };
+        println!("preset         {} ({count} defaults applied)", preset.name());
+    }
     Ok(())
 }
 

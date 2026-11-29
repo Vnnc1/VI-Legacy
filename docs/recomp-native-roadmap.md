@@ -48,7 +48,7 @@ Instead of emulating a console blindly with 40+ manual env vars, **`recomp-nativ
 
 ### Next Step 1 (P0 — Biggest FPS Unlock): Run `VICTORY_READBACK_MAP=1` & Whitelist True CPU Readbacks
 1. Run 60–90s of scene rendering with `--profile diag --features diagnostics --preset low` and `VICTORY_READBACK_MAP=1`.
-2. Inspect `readback map` lines in the log: separate **GPU→GPU buffers** (`landed_bytes/frame > 0` or `0` that the CPU never reads — e.g., indirect draw args, culling lists, skinning buffers) from **true CPU readbacks** (`CopySource` / `UploadSource` / `WHY_VALUE` memory waits).
+2. Match the busiest `RelayFetch` buffers against `TextureReadback` destinations and overlapping source or destination dependencies in the same run. Direct CPU loads from title code require a separate trace before any copy can be omitted: add `VICTORY_READBACK_TOUCH=1` (`crates/victory-gpu/src/copystat/touch.rs`), which guards landed pages and logs the first toucher per copy as `module+offset` (title RVA for the unlisted image). The counters and their units are described in the [RX 580 guide](proximos-passos-rx580.md#como-identificar-os-buffers-de-retorno).
 3. Keep GPU→GPU UAVs resident in `DEFAULT` VRAM without CPU `copying back` unless CPU page-guard (`watch.rs`) or `WaitOnAddress` touches them! Target: drop `copying back` from `150+ ms` to `< 10 ms`.
 
 ### Next Step 2 (P1 — Low-Spec Engine LOD, Shadow & Crowd Hooks in `0x028F_1EA0..0x028F_3D1C`)
@@ -74,6 +74,6 @@ Instead of emulating a console blindly with 40+ manual env vars, **`recomp-nativ
   2. **Poda estática exata de UAVs (`VICTORY_EXACT_UAV_WRITES=1`)**: `victory-shader` agora prova quais slots exatos de tabela UAV realmente sofrem escrita (`store`/`atomic`), evitando snapshot e `copying back` de buffers enormes apenas lidos.
   3. **Mapeador e filtro de readback (`VICTORY_READBACK_MAP=1` e `VICTORY_READBACK_MAX_KB`)**: prontos para identificar e cortar o tráfego GPU→CPU desnecessário.
 - **Próximos passos imediatos para continuar (qualquer IA):**
-  1. Rodar `VICTORY_READBACK_MAP=1` com `--preset low` para listar os intervalos exatos lidos pela CPU vs. buffers exclusivos GPU→GPU e desligar o readback dos buffers GPU→GPU (**meta: cair de ~180 ms para < 10 ms no Xeon**).
+  1. Rodar `VICTORY_READBACK_MAP=1` com `--preset low` para relacionar as buscas na VRAM aos pedidos explícitos e às dependências observadas. Verificar separadamente os acessos diretos da CPU antes de eliminar qualquer cópia.
   2. Mapear os multiplicadores de **LOD, sombras e densidade** na função `0x028F_1EA0..0x028F_3D1C` para reduzir a contagem de draws na RX 580.
   3. Corrigir a redução wave64 da pirâmide de oclusão (`422b8982321f5205`, `82849f7a614208eb`) para ganhar culling grátis sem sumir geometria.

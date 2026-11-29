@@ -118,7 +118,6 @@ pub fn run(
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&skip_movies, policy)?);
     drop(skip_movies);
-    drop(with_dlls);
     if !execute {
         println!("not executing (pass --execute to start the title)");
         return Ok(());
@@ -200,7 +199,7 @@ fn watch(base: usize, size: usize) {
                 // SAFETY: four bytes inside the mapped image, checked above.
                 let value = unsafe { ((base + rva) as *const u32).read_volatile() };
                 if *seen != Some(value) {
-                    eprintln!("VItoriaBr: title+{rva:#x} = {value:#x}");
+                    eprintln!("VI-Legacy: title+{rva:#x} = {value:#x}");
                     *seen = Some(value);
                 }
             }

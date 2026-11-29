@@ -2517,18 +2517,19 @@ pub(crate) fn placed_view_bytes(desc: &[u32; 14], first_mip: u32, address: u64) 
         let subpage = 1u64 << align_tz;
         return Some(full.min(subpage).max(1));
     }
-    if (d.layout & 0xff) == 5 && d.mip_levels > 1 && full > 0x2000 {
-        if let Some(texture) = texture_layout(&d)
-            && texture.planes.len() == 1
-        {
-            let tail_mip = u32::from(d.mip_levels).saturating_sub(7);
-            if tail_mip > 0 {
-                let tail = texture.planes[0].layout.bytes_from(tail_mip);
-                if tail <= 0x4000 {
-                    // If the next 8 KiB slot is uncommitted or independently mapped, keep
-                    // invalidation conservative on 0x105 small-tile pools.
-                    return Some(tail.max(0x2000).min(full));
-                }
+    if (d.layout & 0xff) == 5
+        && d.mip_levels > 1
+        && full > 0x2000
+        && let Some(texture) = texture_layout(&d)
+        && texture.planes.len() == 1
+    {
+        let tail_mip = u32::from(d.mip_levels).saturating_sub(7);
+        if tail_mip > 0 {
+            let tail = texture.planes[0].layout.bytes_from(tail_mip);
+            if tail <= 0x4000 {
+                // If the next 8 KiB slot is uncommitted or independently mapped, keep
+                // invalidation conservative on 0x105 small-tile pools.
+                return Some(tail.max(0x2000).min(full));
             }
         }
     }

@@ -921,13 +921,13 @@ mod auto_exposure_tests {
         // 1) Night radiance (-5.5 EV ~ 0.005): without auto-exposure this was 14/255 (~black);
         //    with GPU auto-exposure + ACES it lifts into clear midtones (> 85/255).
         let night = eval_radiance(0.005, None, 0)[0];
-        assert!(night >= 85 && night <= 160, "expected dark night scene to lift into midtones, got {night}");
+        assert!((85..=160).contains(&night), "expected dark night scene to lift into midtones, got {night}");
 
         // 2) Sudden cut to bright daylight (8.0 radiance): scene-cut snap + ACES roll-off keeps
         //    detail below hard clip (< 245/255) after adaptation settles.
         let _ = eval_radiance(8.0, None, 0);
         let day = eval_radiance(8.0, None, 0)[0];
-        assert!(day >= 120 && day < 245, "expected bright scene to roll off without clipping, got {day}");
+        assert!((120..245).contains(&day), "expected bright scene to roll off without clipping, got {day}");
 
         let surfaces = OpaqueSurfaces {
             key: (0, 0, 0, 0, false), normal: Some(make_tex(DXGI_FORMAT_R8G8B8A8_UNORM)), srgb: false, hdr: Some(hdr.clone()),

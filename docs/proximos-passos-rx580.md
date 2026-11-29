@@ -1,93 +1,118 @@
-# Guia Técnico de Continuidade e Contribuição — VI-Legacy (RX 580 / Xeon / Ryzen 5 / 16 GB RAM)
+# Technical Roadmap & Contributor Guide — VI-Legacy (RX 580 / Xeon / Ryzen 5 / 16 GB RAM)
 
-Este documento consolida a arquitetura atual do **VI-Legacy**, as otimizações já integradas e validadas em hardware real de entrada/intermediário, os gargalos medidos por subsistema e o roteiro técnico priorizado (`P0` a `P5`) para colaboradores e desenvolvedores.
+> 🇺🇸 **English** | [🇧🇷 **Português abaixo**](#portugues)
+
+This document details **VI-Legacy**'s current architecture on Shader Model 6.5 / legacy hardware, the optimizations already validated on a physical **Radeon RX 580 8 GB + Xeon E5-2666 v3 + 16 GB RAM** rig, measured frame-time bottlenecks, and our prioritized engineering roadmap (`P0`–`P5`) for contributors.
 
 ---
 
-## 1. Ambiente de Referência e Regras do Repositório
+## 1. Reference Legacy Rig & Clean-Room Rules
 
-### Hardware de Referência Validado
-- **GPU:** AMD Radeon RX 580 2048SP (`8 GiB` GDDR5, orçamento WDDM `~7,4 GiB`, driver `31.0.21924.61`).
-  - **Características Polaris / GCN4:** Shader Model **6.5** máximo no Windows 10, `Wave64`, **sem** Mesh Shaders nativos (`mesh_emul.rs` obrigatório), **sem** heaps bindless SM 6.6, **sem** `SV_Barycentrics` nativo (`triangle.rs` obrigatório), **sem** `ConservativeRaster`, **sem** atômicas tipadas de 64 bits em SM 6.5, e suporte nativo em hardware a **`TiledResourcesTier = 2`**.
-- **CPU & Memória:** Intel Xeon E5-2666 v3 (10C/20T Haswell-EP; instruções `CLZERO`, `CLWB`, `MONITORX`, `MWAITX` e `SSE4A` emuladas em `crates/victory-loader/src/console_insn.rs`), **16 GB de RAM** (~15,85 GiB utilizáveis + arquivo de paginação em SSD), Windows 10 22H2.
-  - *Mesma classe de orçamento de kits Xeon X99 e PCs com Ryzen 5 3600 / 5500 ou Core i5-10400F + 16 GB DDR4.*
+### Validated Low-Spec Baseline
+- **GPU:** AMD Radeon RX 580 2048SP (`8 GiB` GDDR5, WDDM local budget `~7.4 GiB`, driver `31.0.21924.61`).
+  - **Polaris / GCN4 Hardware Profile:** Shader Model **6.5** cap on Windows 10, `Wave64`-only, **no** native Mesh Shaders (`mesh_emul.rs` required), **no** SM 6.6 bindless descriptor heaps, **no** native `SV_Barycentrics` (`triangle.rs` required), **no** `ConservativeRaster`, **no** 64-bit typed UAV atomics in SM 6.5, and native hardware support for **`TiledResourcesTier = 2`**.
+- **CPU & System Memory:** Intel Xeon E5-2666 v3 (10C/20T Haswell-EP; Zen 2 instructions `CLZERO`, `CLWB`, `MONITORX`, `MWAITX`, and `SSE4A` emulated in `crates/victory-loader/src/console_insn.rs`), **16 GB RAM** (~15.85 GiB usable + SSD pagefile), Windows 10 22H2.
+  - *Representative of 2017–2022 budget builds: X99 Xeon kits, Ryzen 5 2600 / 3600 / 5500, and Core i5-10400F + 16 GB DDR4.*
 
-### Regras Obrigatórias (`docs/asset-policy.md`)
-1. **Zero material proprietário no repositório:** nunca incluir nomes literais internos de shaders ou pacotes do título, dumps binários, strings extraídas do executável ou capturas de tela dentro do repositório.
-2. Para identificar shaders específicos no código, utilize **hashes BLAKE3 de container de 16 caracteres** (`s.hash`) ou **FNV-1a de 64 bits `(tamanho, hash, prefixo)`** sobre `s.container` (veja `crates/victory-gpu/src/ambient.rs` e `crates/victory-gpu/src/pipeline/make.rs`).
-3. Mantenha todos os diretórios de jogo, cache, dados e logs **fora do repositório** (`victory.toml` ou variáveis `VICTORY_*`).
-4. Antes de qualquer commit/PR, valide:
+### Mandatory Clean-Room Policy ([asset-policy.md](asset-policy.md))
+1. **Zero game-derived material in the repository:** never commit internal shader or archive names, binary dumps, executable strings, or game screenshots.
+2. Identify specific shaders strictly via **16-character BLAKE3 container hashes** (`s.hash`) or **64-bit FNV-1a `(len, hash, prefix)`** tuples over `s.container` (see `crates/victory-gpu/src/ambient.rs` and `crates/victory-gpu/src/pipeline/make.rs`).
+3. Keep all game, cache, save, and log directories **outside the repository** (`victory.toml` or `VICTORY_*` environment variables).
+4. Run full checks before opening any PR:
    ```powershell
-   cargo build -p victory --profile diag
-   if ($LASTEXITCODE -eq 0) { cargo test -p victory-gpu -p victory-hle -p victory-loader -p victory-shader --profile diag --lib -- --test-threads=1 }
-   if ($LASTEXITCODE -eq 0) { cargo xtask policy }
+   cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
+   cargo test --workspace --locked
+   cargo xtask policy
    ```
 
 ---
 
-## 2. O Que Já Está Integrado no VI-Legacy
+## 2. What Is Already Integrated & Validated
 
-1. **Emulação SM 6.5 de Mesh Shaders + Baricêntricas Exatas:**
-   - `crates/victory-shader/src/emit/mesh_emul.rs` & `crates/victory-gpu/src/mesh_emul.rs`: pré-passe `cs_6_5` gravando vértices/primitivas/índices em UAVs internos + `vs_6_5` passthrough indexado, com cache atômico `v3` em disco (`VICTORY_MESH_EMUL=1`, `VICTORY_MESH_PROGRAM_CACHE=1`).
-   - `crates/victory-shader/src/emit/triangle.rs`: Geometry Shader `gs_6_5` gerado sob demanda para placas sem `SV_Barycentrics`, fornecendo pesos baricêntricos exatos e cópias flat de cantos com ordenação `OSG1` compatível com o validador DXIL 1.6 e fallback automático quando os 32 registradores de entrada do PS já estão ocupados (`without_triangle_inputs`).
-   - Emulação opcional de atômicas de imagem de 64 bits no SM 6.5 via `R32G32_UINT` (`VICTORY_SM65_IMAGE_ATOMIC64=1` em `crates/victory-shader/src/emit/lower.rs`).
+1. **SM 6.5 Mesh Shader Emulation + Exact Barycentrics:**
+   - `crates/victory-shader/src/emit/mesh_emul.rs` & `crates/victory-gpu/src/mesh_emul.rs`: lowers console `HwStage::Ms` shaders into a `cs_6_5` compute pre-pass writing vertices/primitives/indices to internal root UAVs + an indexed `vs_6_5` passthrough stage, backed by atomic disk cache `v3` (`VICTORY_MESH_EMUL=1`, `VICTORY_MESH_PROGRAM_CACHE=1`).
+   - `crates/victory-shader/src/emit/triangle.rs`: on-demand `gs_6_5` Geometry Shader for GPUs without `SV_Barycentrics`, delivering exact perspective/linear weights and flat corner attributes with DXIL 1.6 `OSG1` register sorting and automatic fallback when all 32 PS input rows are full (`without_triangle_inputs`).
+   - Optional 64-bit image atomic fallback on SM 6.5 via `R32G32_UINT` (`VICTORY_SM65_IMAGE_ATOMIC64=1` in `crates/victory-shader/src/emit/lower.rs`).
 
-2. **Estabilidade Anti-TDR e Proteção para 16 GB de RAM / 8 GB de VRAM:**
-   - `crates/victory-gpu/src/descriptor/host.rs`: rastreamento de classe por slot (`KIND_*`) para emitir descritores nulos tipados (`null_by_kind`) sem sobrescrever buffers/UAVs com SRDs de textura 2D, adiando limpezas visíveis por shader enquanto há listas em voo (`flush_deferred_nulls`).
-   - `crates/victory-gpu/src/host.rs` & `resource.rs`: aposentadoria por fence (`retire`) para blocos de scratch, trava de **82% na memória compartilhada WDDM (`NON_LOCAL`)**, coleta emergencial (`KLBF_EMERGENCY_RECLAIM=1`), controle `VICTORY_WINDOW_IDLE_MS` e disjuntor limpo após 32 falhas seguidas de `E_OUTOFMEMORY` (`VICTORY_OOM_ABORT=1`).
-   - `crates/victory-gpu/src/port.rs`, `placement.rs`, `plaincopy.rs`, `shadow.rs`, `inplace.rs`: heap 32-bit de constantes zero-copy via `OpenExistingHeapFromFileMapping` (`VICTORY_PORT_CONSTANTS=1`), reserva dedicada em VRAM para buffers grandes (`VICTORY_CARD_BUFFERS_MIN_KB=64`) e rastreamento aprimorado de vistas/escritas em seções.
+2. **Anti-TDR Descriptor Safety & 16 GB RAM / 8 GB VRAM Guardrails:**
+   - `crates/victory-gpu/src/descriptor/host.rs`: per-slot descriptor kind tracking (`KIND_*`) so nulling a freed view always writes a matching typed null SRD (`null_by_kind`), deferring shader-visible null writes while GPU lists are in flight (`flush_deferred_nulls`).
+   - `crates/victory-gpu/src/host.rs` & `resource.rs`: fence-gated scratch chunk retirement (`retire`), **82% WDDM Shared GPU (`NON_LOCAL`) cap**, emergency commit reclamation (`KLBF_EMERGENCY_RECLAIM=1`), configurable `VICTORY_WINDOW_IDLE_MS`, and an OOM circuit breaker after 32 consecutive `E_OUTOFMEMORY` failures (`VICTORY_OOM_ABORT=1`).
+   - `crates/victory-gpu/src/port.rs`, `placement.rs`, `plaincopy.rs`, `shadow.rs`, `inplace.rs`: zero-copy 32-bit constant buffer heap via `OpenExistingHeapFromFileMapping` (`VICTORY_PORT_CONSTANTS=1`), dedicated VRAM buffer reservation (`VICTORY_CARD_BUFFERS_MIN_KB=64`), and section write/view tracking.
 
-3. **Texturas, Materiais sRGB + Normais 12-bit e Compositor HDR:**
-   - `crates/victory-gpu/src/host/display.rs` & `compositor.hlsl`: promoção de alvos graváveis `R9G9B9E5` para `RGBA16_FLOAT`, auto-exposição adaptativa na GPU + curva ACES, decodificação sRGB real + normal maps octaedrais de 2×12 bits (`VICTORY_MATERIAL_LIGHT=coverage`) e iluminação hemisférica integrada à cena HDR.
-   - `crates/victory-gpu/src/draw.rs` & `resource.rs`: promoção prioritária deduplicada de texturas de materiais para todos os draws opacos do G-buffer (`VICTORY_ALL_SURFACE_TEXTURES=1`, `VICTORY_WORLD_TEXTURES=1`), orçamento completo para bake de pele de personagens (`VICTORY_BAKE_TEXTURES_MS=1200`) e teto seletivo de dimensão para `BC1/BC3/BC7` (`VICTORY_BC_MAX_SIDE=1024`) vs. mapas auxiliares `BC4/BC5` (`VICTORY_BC_MAX_SIDE_AUX=512`).
+3. **True sRGB Materials, 12-bit Octahedral Normals & Spatial HDR Compositor:**
+   - `crates/victory-gpu/src/host/display.rs` & `compositor.hlsl`: writable `R9G9B9E5` → `RGBA16_FLOAT` promotion, GPU log-average auto-exposure + ACES Filmic curve, sRGB material decoding + 2×12-bit octahedral normal maps (`VICTORY_MATERIAL_LIGHT=coverage`), and HDR-tinted hemisphere lighting.
+   - `crates/victory-gpu/src/draw.rs` & `resource.rs`: deduplicated priority promotion of G-buffer material textures across all opaque draws (`VICTORY_ALL_SURFACE_TEXTURES=1`, `VICTORY_WORLD_TEXTURES=1`), extended atlas bake budget (`VICTORY_BAKE_TEXTURES_MS=1200`), and split mip side caps for color/albedo (`VICTORY_BC_MAX_SIDE=1024`) vs. `BC4/BC5` normal/mask maps (`VICTORY_BC_MAX_SIDE_AUX=512`).
 
-### Baseline Medida na RX 580 8 GB + Xeon E5-2666 v3 + 16 GB RAM
-- **Cobertura SM 6.5:** `25.005` shaders em cache, `13.475` PSOs VS+PS, `2.728` PSOs Compute e `1.028+` PSOs de malha emulados ao vivo com `0` recusas de Geometry Shader.
-- **Desempenho atual na abertura / mundo 3D:** mediana de **`311–376 ms` (`2,66–3,21 FPS`)** com **picos de `121–139 ms` (`7,2–8,2 FPS`)** e **`0` TDRs**.
-- **Onde está o tempo de quadro hoje:**
-  - **GPU (`on_gpu`):** apenas **`43–76 ms`** nos trechos estabilizados (a RX 580 sozinha já tem margem para **13 a 23 FPS**!).
-  - **CPU `copying back` (retorno de escritas de shaders GPU → título):** **`150–210 ms/quadro`** — **gargalo nº 1 de FPS**.
-  - **CPU `preparing: copies` (sincronização título → GPU):** **`80–140 ms/quadro`** — **gargalo nº 2 de FPS e consumo de RAM**.
+### Measured Baseline on RX 580 8 GB + Xeon E5-2666 v3 + 16 GB RAM
+- **SM 6.5 Coverage:** `25,005` cached shaders, `13,475` VS+PS PSOs, `2,728` Compute PSOs, and `1,028+` live emulated Mesh PSOs with `0` GS signature refusals.
+- **Live 3D Scene Performance:** **`311–376 ms` median (`2.66–3.21 FPS`)**, **peaks of `121–139 ms` (`7.2–8.2 FPS`)**, and **`0` GPU TDRs**.
+- **Where Frame Time Goes Today:**
+  - **GPU (`on_gpu`):** only **`43–76 ms`** on stabilized frames (the RX 580 itself already has headroom for **13–23 FPS**!).
+  - **CPU `copying back` (merging GPU shader writes back to title memory):** **`150–210 ms/frame`** — **#1 FPS bottleneck**.
+  - **CPU `preparing: copies` (syncing title memory → GPU):** **`80–140 ms/frame`** — **#2 FPS & RAM bottleneck**.
 
 ---
 
-## 3. Roteiro Aberto Priorizado (`P0` a `P5`) para Colaboradores
+## 3. Prioritized Contributor Roadmap (`P0` to `P5`)
 
-### P0 — Reduzir `copying back` na CPU (`150–210 ms` → meta `< 40 ms`) em Xeon e Ryzen 5
-- **Onde atuar:** `crates/victory-gpu/src/host.rs` (`relay_hand_back` / `hand_back`) e `crates/victory-gpu/src/shadow.rs`.
-- **O que fazer:**
-  1. Paralelizar o merge de peças alteradas em um pool dedicado de 4 threads (comparação alinhada em blocos de 32 bytes / dwords com bitmap por página de 4 KiB em vez de varredura sequencial em thread única).
-  2. Executar `Step::Fill` e cópias internas elegíveis diretamente na fila da GPU sem forçar `settle` síncrono dos voos em andamento.
+### P0 — Parallelize CPU `copying back` (`150–210 ms` → target `< 40 ms`) on Xeon & Ryzen 5
+- **Files:** `crates/victory-gpu/src/host.rs` (`relay_hand_back` / `hand_back`) and `crates/victory-gpu/src/shadow.rs`.
+- **Action items:**
+  1. Parallelize dirty-slice merging across a dedicated 4-thread worker pool using 32-byte / dword-aligned comparisons and a per-4 KiB page dirty bitmap instead of single-threaded byte scanning.
+  2. Dispatch `Step::Fill` and eligible internal buffer copies directly on the GPU command queue without forcing synchronous `settle` of in-flight submissions.
 
-### P1 — Expandir Aliasing Zero-Copy por Fence e Reduzir Janelas Sombra em 16 GB de RAM
-- **Onde atuar:** `crates/victory-gpu/src/inplace.rs`, `crates/victory-gpu/src/shadow.rs` e `crates/victory-gpu/src/watch.rs`.
-- **O que fazer:**
-  1. Finalizar a retenção por fence das vistas mapeadas em `inplace.rs` (com teto em MB) quando o título remapeia páginas físicas, eliminando cópias intermediárias de CPU.
-  2. Compartilhar locks de guarda de escrita (`RwLock`) entre page faults do título e refreshes de submissão, reduzindo contenção em CPUs de 6 a 10 núcleos.
-  3. Permitir leitura direta de constant buffers já residentes no heap 32-bit zero-copy (`port.rs`) no caminho de tabelas SM 6.5.
+### P1 — Fence-Retained Zero-Copy Aliasing & Shadow Window Reduction on 16 GB RAM
+- **Files:** `crates/victory-gpu/src/inplace.rs`, `crates/victory-gpu/src/shadow.rs`, and `crates/victory-gpu/src/watch.rs`.
+- **Action items:**
+  1. Complete fence-retained mapped section views in `inplace.rs` (bounded by a MiB budget) when the title remaps physical pages, eliminating intermediate CPU shadow copies.
+  2. Replace exclusive write-watch mutexes with shared `RwLock` coordination between title page faults and submission refreshes to cut lock contention on 6–10 core CPUs.
+  3. Allow SM 6.5 descriptor tables to reference constant buffers directly inside the 32-bit zero-copy `port.rs` heap.
 
-### P2 — Texturas Esparsas 2D Sob Demanda (`TiledResourcesTier = 2`) para GPUs de 4 GB / 6 GB / 8 GB
-- **Onde atuar:** `crates/victory-gpu/src/resource.rs`, `crates/victory-gpu/src/texture.rs` e `crates/victory-gpu/src/descriptor/host.rs`.
-- **Por que importa:** A RX 580 (Polaris) e GPUs Pascal/Turing suportam `TiledResourcesTier >= 2` nativamente!
-- **O que fazer:** Criar texturas colocadas elegíveis (`>= 1 MiB`) via `CreateReservedResource` e mapear blocos de 64 KiB (`UpdateTileMappings`) apenas para os níveis mip efetivamente residentes na memória do título, economizando **2,2 a 3,0 GB de VRAM** e permitindo texturas mais nítidas sem estourar 6–8 GB.
+### P2 — On-Demand 2D Sparse Textures (`TiledResourcesTier = 2`) for 4 GB / 6 GB / 8 GB GPUs
+- **Files:** `crates/victory-gpu/src/resource.rs`, `crates/victory-gpu/src/texture.rs`, and `crates/victory-gpu/src/descriptor/host.rs`.
+- **Why it matters:** Polaris (`RX 470/480/570/580/590`) and Pascal/Turing (`GTX 1060/1660`) natively support `TiledResourcesTier >= 2`!
+- **Action items:** Back eligible placed 2D textures (`>= 1 MiB`) with `CreateReservedResource` and map 64 KiB tiles (`UpdateTileMappings`) strictly for mip levels currently resident in title memory — saving **2.2–3.0 GB of VRAM** while preserving full close-up sharpness.
 
-### P3 — Cadeia Completa de Iluminação HDR Nativa & Descritores `Placed` UAV
-- **Onde atuar:** `crates/victory-gpu/src/descriptor/host.rs`, `crates/victory-gpu/src/ambient.rs` e `crates/victory-shader/src/emit/lower.rs`.
-- **O que fazer:**
-  1. Espelhar `View::Placed(true, resource, desc)` para texturas UAV 2D/3D (`ALLOW_UNORDERED_ACCESS`) para eliminar `placed unordered texture view not mirrored dimension=3` nos passes intermediários de iluminação/pós-processo.
-  2. Suportar os últimos compute shaders pendentes (`ceb5eb68cd99cb07`: leitura de endereço/formato de descritor como dado; `926c46bab3b86bd6`: máscara de lanes lida fora do bloco).
-  3. Evoluir `ambient.rs` com amostragem da radiância visível em células 64×36 + harmônicos esféricos de 1ª ordem para iluminação indireta fiel em interiores e cenas noturnas sem Ray Tracing.
+### P3 — Native Deferred HDR Lighting Chain & `Placed` UAV Mirrors
+- **Files:** `crates/victory-gpu/src/descriptor/host.rs`, `crates/victory-gpu/src/ambient.rs`, and `crates/victory-shader/src/emit/lower.rs`.
+- **Action items:**
+  1. Mirror `View::Placed(true, resource, desc)` for 2D/3D `ALLOW_UNORDERED_ACCESS` textures to resolve `placed unordered texture view not mirrored dimension=3` in intermediate lighting/post passes.
+  2. Support the remaining unlowered compute shaders (`ceb5eb68cd99cb07`: descriptor address/format read as plain data; `926c46bab3b86bd6`: cross-block lane-mask value).
+  3. Upgrade `ambient.rs` with 64×36 screen-space visible radiance sampling + 1st-order spherical harmonics for richer indoor/night bounce lighting without hardware Ray Tracing.
 
-### P4 — Descritores Estruturados Desalinhados e Polimento D3D12
-- **Onde atuar:** `crates/victory-gpu/src/descriptor/host.rs` e `crates/victory-gpu/src/draw.rs`.
-- **O que fazer:**
-  1. Copiar ou realinhar CBVs cujo endereço não seja múltiplo de 256 bytes (`constant buffer not 256-byte aligned`).
-  2. Tratar views estruturadas cujo `offset` no buffer sombra não seja múltiplo exato de `StructureByteStride` (`stride = 12` / `32`).
-  3. Desvincular DSV residual quando um passe pós-upscale `1920x1080` não usa teste/escrita de profundidade nem stencil (evitando `D3D12 id=728/615`).
+### P4 — Unaligned CBV / Structured Buffer Views & D3D12 Polish
+- **Files:** `crates/victory-gpu/src/descriptor/host.rs` and `crates/victory-gpu/src/draw.rs`.
+- **Action items:**
+  1. Stage or realign CBVs whose console address is not 256-byte aligned (`constant buffer not 256-byte aligned`).
+  2. Handle structured buffer views whose shadow-buffer byte offset is not an exact multiple of `StructureByteStride` (`stride = 12` / `32`).
+  3. Unbind stale 720p/540p DSVs when a post-upscale `1920x1080` pass disables depth test, depth write, and stencil (silencing `D3D12 id=728/615`).
 
-### P5 — Perfis de Hardware e Controles para a Comunidade
-- Criar presets prontos e testados pela comunidade para:
+### P5 — Community Hardware Presets & Low-Spec Matrix
+- Curate and validate ready-to-run community presets for:
   - **8 GB Polaris / Pascal** (RX 570/580/590, GTX 1070/1660)
-  - **6 GB / 4 GB Modo Ultra-Leve** (GTX 1060 6 GB, GTX 1650, RX 5500 XT 4 GB/8 GB)
+  - **4 GB / 6 GB Ultra-Low Mode** (GTX 1060 6 GB, GTX 1650, RX 5500 XT 4 GB)
   - **8 GB RDNA 1** (RX 5600 XT / 5700 / 5700 XT)
-  - **CPUs de 6 núcleos / Kits Xeon + 16 GB RAM** (Ryzen 5 3600 / 5500, i5-10400F, Xeon E5-2640/2666/2670/2680 v3/v4)
+  - **Budget 6–10 Core CPUs + 16 GB RAM** (Ryzen 5 3600 / 5500, i5-10400F, Xeon E5 v3/v4 kits)
+
+---
+
+<a id="portugues"></a>
+
+## 🇧🇷 Português — Guia Técnico de Continuidade e Contribuição
+
+Este documento consolida a arquitetura atual do **VI-Legacy**, as otimizações já validadas em hardware real (**Radeon RX 580 8 GB + Xeon E5-2666 v3 + 16 GB de RAM**), os gargalos medidos de tempo de quadro e o roteiro técnico priorizado (`P0` a `P5`) para colaboradores.
+
+### Resumo dos Gargalos Atuais na RX 580 + Xeon + 16 GB RAM
+- **GPU (`on_gpu`):** apenas **`43–76 ms`** nos trechos estabilizados (margem real para **13 a 23 FPS** na RX 580!).
+- **CPU `copying back` (`P0`):** **`150–210 ms/quadro`** no retorno de escritas da GPU para a memória do título em thread única — **gargalo nº 1 de FPS**.
+- **CPU `preparing: copies` (`P1`):** **`80–140 ms/quadro`** na sincronização título → GPU — **gargalo nº 2 de FPS e RAM**.
+
+### Prioridades Abertas (`P0` a `P5`)
+- **P0 (`host.rs`, `shadow.rs`):** paralelizar o merge de `copying back` em 4 threads com blocos de 32 bytes e despachar `Step::Fill` sem `settle` síncrono.
+- **P1 (`inplace.rs`, `watch.rs`, `port.rs`):** retenção por fence das vistas mapeadas em remapeamentos físicos, `RwLock` nas guardas de escrita e constantes diretas via heap 32-bit zero-copy no SM 6.5.
+- **P2 (`resource.rs`, `texture.rs`):** texturas esparsas 2D sob demanda (`TiledResourcesTier = 2` via `CreateReservedResource` + `UpdateTileMappings`) para economizar **2,2 a 3,0 GB de VRAM** em placas de 4 GB / 6 GB / 8 GB.
+- **P3 (`descriptor/host.rs`, `ambient.rs`, `lower.rs`):** espelhamento de `View::Placed` UAV 2D/3D, suporte aos últimos compute shaders pendentes (`ceb5eb68cd99cb07`, `926c46bab3b86bd6`) e bounce indireto 64×36 em `ambient.rs`.
+- **P4 (`descriptor/host.rs`, `draw.rs`):** realinhamento de CBVs fora de 256 bytes, views estruturadas desalinhadas e desvínculo de DSV residual pós-upscale.
+- **P5:** presets validados pela comunidade para GPUs de 4 GB / 6 GB / 8 GB + kits Xeon e Ryzen 5 5500 com 16 GB de RAM.
+
+> **Lembrete antes de abrir um PR:** nunca inclua nomes internos de shaders/arquivos, binários ou screenshots do jogo (`docs/asset-policy.md`), e valide sempre com `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo test --workspace --locked` e `cargo xtask policy`.

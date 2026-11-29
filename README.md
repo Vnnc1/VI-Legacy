@@ -74,7 +74,8 @@ On a popular 2017–2022 budget PC (e.g., **RX 580 + Xeon E5 v3/v4 kit or Ryzen 
 - **GPU:** Direct3D 12 GPU with **Shader Model 6.5+** and **6 GB–8 GB+ VRAM** (e.g., Radeon RX 580 8 GB, RX 570 8 GB, RX 5500 XT / 5700 XT, GeForce GTX 1060 6 GB / 1070 / 1660 / RTX 20+ series)
 - **CPU:** x86-64 with **AVX2** (e.g., Intel Xeon E5 v3/v4, 4th-gen+ Core i5/i7, AMD Ryzen 1000–5000 series such as **Ryzen 5 5500**)
 - **RAM:** **16 GB RAM** *(on 16 GB hosts, configure a **20–32 GB Windows pagefile on an SSD** in System Properties → Virtual Memory to prevent Windows commit error `1455`)*
-- **Toolchain:** Rust (`rust-toolchain.toml` — `x86_64-pc-windows-msvc`), Visual Studio 2022 C++ Build Tools, Windows SDK, and `dxil.dll` / `dxc.exe`
+- **Toolchain:** Rust (`rust-toolchain.toml` — `x86_64-pc-windows-msvc`), Visual Studio 2022 C++ Build Tools, Windows SDK, and Microsoft's [DirectX Shader Compiler (DXC)](https://github.com/microsoft/DirectXShaderCompiler/releases) (`dxil.dll` + `dxc.exe`).
+  - *Tip:* If `dxil.dll` or `dxc.exe` is not found automatically in your Windows SDK path, point `VICTORY_DXIL` to `dxil.dll` and `VICTORY_PC_DXC` to `dxc.exe`. For newer D3D12 runtime features on Windows 10, an optional `--features agility` Cargo feature is also available.
 
 ### Build Steps
 ```powershell
@@ -102,6 +103,9 @@ Create a `.cmd` launcher **outside the repository** and adjust the paths at the 
 setlocal EnableExtensions
 
 set "VICTORY_CONFIG=D:\victory-data\victory.toml"
+rem Optional if not in Windows SDK PATH:
+rem set "VICTORY_DXIL=D:\victory-data\dxc\dxil.dll"
+rem set "VICTORY_PC_DXC=D:\victory-data\dxc\dxc.exe"
 set "VICTORY_DISPLAY_MODE=1280x720"
 set "VICTORY_COMPOSE_HEIGHT=720"
 set "VICTORY_SCENE_HEIGHT=540"
@@ -116,8 +120,9 @@ set "VICTORY_SHARPEN=0.65"
 set "VICTORY_PAD_SMALL_DSV=1"
 set "VICTORY_AMBIENT_SKY=1"
 set "VICTORY_AMBIENT_REFLECT=1"
-set "VICTORY_OPAQUE_LIGHT=1"
+set "VICTORY_OPAQUE_LIGHT=0"
 set "VICTORY_MATERIAL_LIGHT=coverage"
+set "VICTORY_SPATIAL_SCENE_AUTO=1"
 set "KLBF_EYES_FIX=1"
 
 rem --- Textures, Streaming & 8 GB VRAM / 16 GB RAM Guardrails ---

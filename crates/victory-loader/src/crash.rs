@@ -53,7 +53,7 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
         std::panic::set_hook(Box::new(move |info| {
             print(info);
             append_to_log(&format!(
-                "VItoriaBr: panic on thread {:?}: {info}\n{}",
+                "VI-Legacy: panic on thread {:?}: {info}\n{}",
                 std::thread::current().name().unwrap_or("?"),
                 title_output()
             ));
@@ -391,7 +391,7 @@ pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
     if code == EXCEPTION_ILLEGAL_INSTRUCTION {
         let seen = LAST_ILLEGAL.load(std::sync::atomic::Ordering::Relaxed);
         eprintln!(
-            "VItoriaBr: the vectored handler {} this illegal instruction (last seen {seen:#x}, here {rip:#x})",
+            "VI-Legacy: the vectored handler {} this illegal instruction (last seen {seen:#x}, here {rip:#x})",
             if seen == rip { "saw" } else { "did not see" }
         );
     }
@@ -494,7 +494,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
         text.push('\n');
     };
     line(format!(
-        "VItoriaBr: {what} {:#010x} at {}{detail}",
+        "VI-Legacy: {what} {:#010x} at {}{detail}",
         code as u32,
         locate(at)
     ));

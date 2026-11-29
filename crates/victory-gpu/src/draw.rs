@@ -125,10 +125,9 @@ fn early_budgets() -> (u64, u64) {
     })
 }
 
-/// The pixel shaders of the title's decoration bake (the title:
-/// `PS_BakeDecorations_*`), by the first 16 hex digits of their hash as the
-/// frame listings print it. They draw into a 256x256 corner of 2048x2048
-/// targets and name no texture in a table.
+/// The pixel shaders of the title's multi-layer atlas bake pass, identified
+/// by the first 16 hex digits of their container BLAKE3 hash. They draw into
+/// a 256x256 corner of 2048x2048 targets and name no texture in a table.
 const BAKE_PIXEL_SHADERS: [&str; 4] =
     ["c0a7fe77b1862e10", "0d1575a396dfe513", "b7cfd8dda91ebb6b", "280967ad158cee0b"];
 
@@ -2189,8 +2188,8 @@ impl State {
         }
     }
 
-    /// Extracts all valid texture heap slots referenced by `PS_BakeDecorations_*`
-    /// and `PS_DecorationBlend_*`. Checks each variant's CBV and the base
+    /// Extracts all valid texture heap slots referenced by the four atlas bake
+    /// and layer-blend pixel shader variants (`BAKE_PIXEL_SHADERS`). Checks each variant's CBV and the base
     /// slots its instructions actually sample, then up to 64 layer records of 304
     /// bytes (collecting valid texture descriptors in the layer's texture fields).
     fn decoration_texture_slots(
@@ -2215,8 +2214,8 @@ impl State {
         let Some(Root::Table(table)) = self.roots_ref(false).get(1) else {
             return slots;
         };
-        // Root table loads at byte 0x60 for BakeDecorations, 0x20 for the
-        // three DecorationBlend variants. Other valid CBVs can coexist here.
+        // Root table loads at byte 0x60 for family 0 (`c0a7fe77b1862e10`), and 0x20
+        // for the three blend variants (`0..=3`). Other valid CBVs can coexist here.
         let (cbv_offset, bases): (u64, &[usize]) = match family {
             0 => (0x60, &[0x20]),
             1 => (0x20, &[0x20, 0x40]),
@@ -2751,7 +2750,7 @@ impl State {
         unsafe { list.list.Dispatch(x, y, z) };
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
         if crate::host::display::opaque_enabled() && p.stages.first().is_some_and(|s| s.shader.hash == "f0c91b4d2578f5bf") {
-            // GenerateMaterialMasks binds all three actual resources for this camera.
+            // Compute pass `f0c91b4d2578f5bf` binds all three camera G-buffer resources together.
             let entry = |slot: usize, offset: u64| {
                 let Root::Table(base) = self.compute.get(slot)? else { return None; };
                 crate::descriptor::view(base.checked_add(offset * 4)?)

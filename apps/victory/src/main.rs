@@ -18,9 +18,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
 #[command(
-    name = "VItoriaBr",
+    name = "VI-Legacy",
     version,
-    about = "Run an Xbox Series title natively on Windows"
+    about = "Run an Xbox Series title natively on Windows (Shader Model 6.5+ / legacy GPUs)"
 )]
 struct Cli {
     #[command(subcommand)]

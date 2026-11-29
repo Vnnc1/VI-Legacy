@@ -31,7 +31,7 @@ float3 positionAt(int2 p, int2 size) {
     float2 xy = (2.0*(float2(p)+0.5)-float2(size))/float(size.y);
     return float3(xy*float2(0.5,-0.5), 1.0)*z;
 }
-// GenerateMaterialMasks unpacks two 12-bit octahedral coordinates from G,B,A.
+// Unpack two 12-bit octahedral normal coordinates stored in the G, B, A channels.
 float3 materialNormal(int2 p) {
     uint3 bytes = (uint3)round(saturate(surfaceNormal.Load(int3(p,0)).gba) * 255.0);
     uint packed = bytes.x | (bytes.y << 8) | (bytes.z << 16);

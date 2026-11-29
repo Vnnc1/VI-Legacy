@@ -551,7 +551,7 @@ fn make(device: &ID3D12Device) -> windows::core::Result<Pass> {
             windows::Win32::Graphics::Direct3D::D3D_SHADER_MACRO::default(),
         ];
         let mut fcode: Option<ID3DBlob> = None;
-        let pso_float = D3DCompile(
+        let pso_float = if D3DCompile(
             SOURCE.as_ptr().cast(),
             SOURCE.len(),
             s!("ambient_float"),
@@ -564,8 +564,12 @@ fn make(device: &ID3D12Device) -> windows::core::Result<Pass> {
             &mut fcode,
             None,
         )
-        .ok()
-        .and_then(|()| fcode)
+        .is_ok()
+        {
+            fcode
+        } else {
+            None
+        }
         .and_then(|b| {
             let bytes = text(&b);
             device

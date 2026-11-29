@@ -263,7 +263,7 @@ pub fn host_shader_model() -> u32 {
     {
         let probed = super::host::probe_default_shader_model();
         HOST_SM.store(probed, std::sync::atomic::Ordering::Relaxed);
-        return probed;
+        probed
     }
     #[cfg(not(all(windows, any(test, feature = "host"))))]
     0x66

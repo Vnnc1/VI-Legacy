@@ -1,0 +1,57 @@
+name: Legacy Hardware Report (FPS / VRAM / RAM / Stability)
+description: Report test results, bottlenecks, or GPU/CPU issues on RX 580, GTX 1060/1660, RDNA 1, Xeon, Ryzen 5, or 16 GB RAM systems.
+title: "[Hardware]: <GPU + CPU + RAM> — <brief summary>"
+labels: ["hardware-report"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        ### ⚠️ Clean-Room Rule #1 (Read Before Posting!)
+        **NEVER attach or paste game screenshots, videos, executables, shader dumps, internal asset/shader file names, or dialogue text.**
+        Only share **VI-Legacy** telemetry (FPS, frame times, VRAM/RAM counters, D3D12/DRED error codes, and 16-char BLAKE3 shader hashes). Issues containing proprietary game media or data will be deleted immediately.
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU Model, VRAM & Driver Version
+      description: Specify exact GPU, VRAM size, and driver version.
+      placeholder: "e.g., AMD Radeon RX 580 2048SP 8 GB (Adrenalin 24.9.1 / 31.0.21924.61)"
+    validations:
+      required: true
+
+  - type: input
+    id: cpu_ram
+    attributes:
+      label: CPU, System RAM & Pagefile
+      description: Include CPU model, total RAM, and SSD pagefile size.
+      placeholder: "e.g., Intel Xeon E5-2666 v3 / Ryzen 5 5500, 16 GB DDR4, 24 GB NVMe pagefile"
+    validations:
+      required: true
+
+  - type: input
+    id: os_commit
+    attributes:
+      label: Windows Version & VI-Legacy Commit
+      placeholder: "e.g., Windows 10 22H2 (19045) — commit main @ abc1234"
+    validations:
+      required: true
+
+  - type: textarea
+    id: metrics
+    attributes:
+      label: Observed Status & Telemetry (Menus / Shader Warmup / 3D Scene)
+      description: Share FPS, median frame time, `on_gpu` / `copying back` / `preparing: copies` ms, VRAM & RAM usage, and whether any TDR/OOM occurred.
+      placeholder: |
+        - Menus / Audio / Saves: 30 FPS OK
+        - 3D Scene FPS (median / peak): 3.1 FPS / 7.8 FPS
+        - VRAM / Shared GPU / Private Commit: ...
+        - TDR / Crash: 0 TDRs
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant VI-Legacy Log Snippet or Environment Preset
+      description: Paste only `VI-Legacy` / `victory_gpu` log lines, D3D12 message IDs, or `VICTORY_*` env vars (strip personal usernames/paths and never paste title output strings).
+      render: text

@@ -295,9 +295,7 @@ fn card_for(size: u64, len: u64) -> Option<(ID3D12Resource, u64)> {
         let _admission = CARD_ADMISSION.lock().unwrap_or_else(|e| e.into_inner());
         let live = CARD_BYTES[0].load(Ordering::Relaxed);
         let kept = CARD_RESERVED.load(Ordering::Relaxed);
-        let Some(reserved_bytes) = card_reserved_bytes(size, len, live, kept, most) else {
-            return None;
-        };
+        let reserved_bytes = card_reserved_bytes(size, len, live, kept, most)?;
         CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
         if reserved_bytes != 0 {
             CARD_RESERVED.fetch_add(reserved_bytes, Ordering::Relaxed);

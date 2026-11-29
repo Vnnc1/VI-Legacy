@@ -3679,14 +3679,25 @@ impl Host {
         }
         let mut title = Vec::new();
         let mut written = 0;
-        for (shadow, lo, hi, at) in &pieces {
-            // SAFETY: the mapping of the fetched bytes, `total` of them;
-            // the copy into it has run.
-            let gpu = unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) };
-            let landed = shadow.card_merge_relay(*lo, gpu, after, &mut title);
-            written += landed;
-            #[cfg(feature = "diagnostics")]
-            readback::fetched(Kind::RelayFetch, shadow, *lo, gpu.len(), landed);
+        // A copy's pieces lie together: merged under one hold of its lock.
+        for group in pieces.chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
+            let shadow = &group[0].0;
+            let run: Vec<(usize, &[u8])> = group
+                .iter()
+                .map(|(_, lo, hi, at)| {
+                    // SAFETY: the mapping of the fetched bytes, `total` of
+                    // them; the copy into it has run.
+                    (*lo, unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) })
+                })
+                .collect();
+            let landed = shadow.card_merge_relay_run(&run, after, &mut title);
+            for (&(lo, gpu), landed) in run.iter().zip(landed) {
+                written += landed;
+                #[cfg(feature = "diagnostics")]
+                readback::fetched(Kind::RelayFetch, shadow, lo, gpu.len(), landed);
+                #[cfg(not(feature = "diagnostics"))]
+                let _ = (lo, gpu);
+            }
         }
         COPY_BACK[1].fetch_add(written as u64, Ordering::Relaxed);
         // Sends up to `after` are of no use to any later merge.

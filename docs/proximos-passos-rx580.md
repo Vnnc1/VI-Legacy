@@ -147,6 +147,19 @@ Rodada com mapa e trace ligados: 1,8 FPS (o trace custa FPS), 5.900 draws/quadro
 
 O grupo B indica que o próprio merge do retorno suja as páginas no write-watch, e o refresh seguinte as lê de novo para enviá-las à GPU de onde vieram. Corrigir isso reduz `copying back` e `preparing: copies` ao mesmo tempo.
 
+#### Correção do grupo B: `VICTORY_RELAY_LANDED_CLEAN=1` (opcional, desligada por padrão)
+
+Depois do merge do retorno, as páginas inteiras de 64 KiB que ficaram iguais na memória do jogo e no lado da CPU da cópia são escritas juntas. Logo em seguida, ainda sob o lock da cópia e do journal, o runtime pergunta ao write-watch uma vez e marca essas páginas como já copiadas **só para essa cópia**. Cópias sobrepostas continuam vendo a escrita, e uma escrita do jogo depois disso continua sendo vista. Páginas parciais ou com bytes que o jogo escreveu fora da área da GPU seguem o refresh normal. A linha `relay landed clean per frame` mostra o volume e o custo.
+
+Medição de 29/11 na mesma cena (4.400–4.700 draws, intervalos estáveis, mesmo binário):
+
+| | FPS | ms/quadro | Cópias CPU→GPU | `copying back` |
+| --- | --- | --- | --- | --- |
+| Desligada | 2,9 | 345 | 76 ms / 67,9 MB | 237 ms |
+| Ligada | 3,4 | 293 | 63 ms / 60,1 MB | 190 ms |
+
+O corte de ~8 MB/quadro (10 MB/quadro de páginas tiradas do refresh) se repetiu em todas as rodadas. O ganho de tempo está dentro do ruído entre rodadas, que chega a ~35 ms: outra rodada desligada, de manhã, marcou 308 ms. Uma primeira versão, com uma pergunta ao kernel por pedaço de 64 KiB, gastava 11,7 ms/quadro e anulava o ganho. A versão atual faz uma pergunta por cópia. Antes de ligar por padrão, faltam mais rodadas comparáveis e uma checagem visual.
+
 Uma rodada cobre uma cena. Uma cópia lida raramente, por exemplo ao salvar ou trocar de área, pode não aparecer. Por isso o corte não deve ser um "nunca buscar": o retorno passa a ser sob demanda. A cópia fica na VRAM, a página do jogo fica guardada, e um toque do jogo dispara a busca antes de liberar o acesso.
 
 Compare endereços das dependências com os buffers mais buscados na mesma execução. O mapa observa os comandos que passam pelo runtime. Leituras diretas do código x86-64 do jogo ficam fora dessa observação, de modo que um buffer sem dependência registrada ainda pode precisar de sincronização. Compare FPS em rodadas separadas com o mapa desligado.

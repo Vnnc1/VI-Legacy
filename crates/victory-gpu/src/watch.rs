@@ -223,6 +223,62 @@ pub(crate) fn wrote(at: usize, len: usize) {
     }
 }
 
+/// Runs `write` (our own writes into title memory `ranges`, each `(at,
+/// len)`) and asks the kernel about their pages right after, both under the
+/// journal's lock: no other asking can take the writes' dirty bits in
+/// between and lose a later write by the title among them. Ranges close
+/// together are one asking, as in [`ask_ahead`]. What the askings find goes
+/// into the journal for every copy, as [`writes`] does, under one number,
+/// which is returned: the caller may count pages only it wrote as copied at
+/// that asking. Always asks, even inside a range asked ahead. Memory that is
+/// neither write-watched nor view memory is left out (copies of it are
+/// copied whole at every refresh anyway).
+pub(crate) fn landed(ranges: &[(usize, usize)], write: impl FnOnce()) -> u64 {
+    let mut j = JOURNAL.write().unwrap_or_else(|e| e.into_inner());
+    let j = &mut *j;
+    write();
+    j.asked += 1;
+    let now = j.asked;
+    let mut pages: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.1 > 0)
+        .map(|&(at, len)| (at / PAGE, at.saturating_add(len).div_ceil(PAGE)))
+        .collect();
+    pages.sort_unstable();
+    let mut i = 0;
+    while i < pages.len() {
+        let (first, mut last) = pages[i];
+        let mut k = i + 1;
+        while k < pages.len() && pages[k].0 <= last + AHEAD_GAP && last.max(pages[k].1) - first <= AHEAD_MAX {
+            last = last.max(pages[k].1);
+            k += 1;
+        }
+        land_run(j, &pages[i..k], now);
+        i = k;
+    }
+    now
+}
+
+/// [`landed`]'s asking for `pieces` (page ranges in order): the kernel's
+/// answer for all of them, else by halves; a piece alone that is not
+/// write-watched is guarded if it is view memory.
+fn land_run(j: &mut Journal, pieces: &[(usize, usize)], now: u64) {
+    let first = pieces[0].0;
+    let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
+    if ask_into(j, first, last, now) {
+        return;
+    }
+    if pieces.len() > 1 {
+        let (a, b) = pieces.split_at(pieces.len() / 2);
+        land_run(j, a, now);
+        land_run(j, b, now);
+        return;
+    }
+    for page in guard(first * PAGE, last * PAGE).unwrap_or_default() {
+        j.written.insert(page, now);
+    }
+}
+
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
 /// fails, as a run across two reservations or into memory that is not
 /// write-watched does. A piece alone is left to [`writes`].
@@ -245,6 +301,12 @@ fn ask_run(j: &mut Journal, pieces: &[(usize, usize)]) {
 /// them in the journal under the ahead asking; false (and nothing changed)
 /// if the range is not write-watched memory of one reservation.
 fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
+    let now = j.ahead_asked;
+    ask_into(j, first, last, now)
+}
+
+/// [`ask_kernel`], noting what it finds under asking `now`.
+fn ask_into(j: &mut Journal, first: usize, last: usize, now: u64) -> bool {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
     let mut count = (last - first) * PAGE / KERNEL_PAGE;
@@ -273,7 +335,6 @@ fn ask_kernel(j: &mut Journal, first: usize, last: usize) -> bool {
         add(C::WatchUs, started.elapsed().as_micros() as u64);
         slow(started.elapsed().as_micros() as u64);
     }
-    let now = j.ahead_asked;
     for k in 0..count {
         let page = j.found[k] / PAGE;
         j.written.insert(page, now);
@@ -620,6 +681,7 @@ pub(crate) fn serialized<R>(f: impl FnOnce() -> R) -> R {
 
 /// [`serialized`] if the lock is free now (`None` if this or another thread
 /// holds it).
+#[cfg(feature = "diagnostics")]
 pub(crate) fn try_serialized<R>(f: impl FnOnce() -> R) -> Option<R> {
     let _g = match GUARDS.try_lock() {
         Ok(g) => g,
@@ -797,6 +859,50 @@ mod tests {
             )
             .is_none()
         );
+        // SAFETY: our allocation.
+        unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
+    }
+
+    /// Our write and its asking go into the journal under one number; a
+    /// later write by the title is still seen by every asker.
+    #[test]
+    fn landed_writes_are_journaled_and_later_writes_still_seen() {
+        // SAFETY: a fresh write-watched allocation, freed at the end.
+        let p = unsafe {
+            VirtualAlloc(
+                std::ptr::null(),
+                4 * PAGE,
+                MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                PAGE_READWRITE,
+            )
+        } as usize;
+        assert_ne!(p, 0);
+        let (start, end) = (p, p + 4 * PAGE);
+        writes(start, end, false).expect("watched");
+        // SAFETY: committed pages of ours.
+        let poke = |at: usize| unsafe { (at as *mut u8).write(7) };
+        let now = landed(&[(p + PAGE, PAGE), (p + 2 * PAGE, PAGE)], || poke(p + PAGE + 3));
+        // Another copy of the memory sees our write at that asking.
+        let (later, seen) = writes(start, end, false).expect("watched");
+        assert!(later > now);
+        assert_eq!(seen, [(p / PAGE + 1, now)]);
+        // The title writes the page again: newer than our asking.
+        poke(p + PAGE + 9);
+        let (_, again) = writes(start, end, false).expect("watched");
+        assert!(again[0].1 > now);
+        // Memory neither watched nor a view: written, nothing noted.
+        let mut plain = vec![0u8; 2 * PAGE];
+        let at = plain.as_ptr() as usize;
+        let later = landed(&[(at, PAGE)], || plain[0] = 1);
+        assert!(writes(at, at + PAGE, false).is_none());
+        assert!(later > now && plain[0] == 1);
+        // The journal is the process's: leave nothing for a later test that
+        // gets the same addresses.
+        JOURNAL
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .written
+            .retain(|&page, _| !(start / PAGE..end / PAGE).contains(&page));
         // SAFETY: our allocation.
         unsafe { VirtualFree(p as *mut _, 0, MEM_RELEASE) };
     }

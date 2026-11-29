@@ -60,6 +60,32 @@ ray tracing **já estão no VI-Legacy**. Faltam: `VICTORY_TEXTURES=keep|always`
 (reenvio quando o streaming reescreve), `VICTORY_LOD_CLAMP` e
 `VICTORY_HAIR`.
 
+**VIctory-LITE (`vix0e0e`, branch `main`)** — fork para placas de 4 GB
+(exige mesh shaders/SM 6.6, então não roda na RX 580 como está), com muita
+lógica de textura aproveitável:
+- Portado: `VICTORY_TEXTURE_AWAY_MS` (3000 ms; o slot de uma textura cuja
+  memória o jogo desmapeia só fica nulo se ela continuar ausente: o jogo
+  desmapeia e remapeia ao mover texturas, e rostos, livros, cartazes e
+  mangas piscavam pretos por 0,3-2 s).
+- Portado: `VICTORY_STREAM_PRIORITY` (a thread de streaming do jogo, abaixo
+  do normal, sobe para acima do normal quando mapeia páginas; modelos e
+  texturas chegam mais rápido).
+- Portado: `VICTORY_PLACED_NORMAL` (zera o lixo de preenchimento dos
+  descritores "placed" antes de compará-los). Medido na abertura: formas
+  de visões placed guardadas 63.485 → 21.260 (a mesma textura deixava de
+  ser contada três vezes); slots em magenta na mesma faixa (~524 mil), ou
+  seja, as texturas ausentes têm outra causa.
+- Não se aplica: `VICTORY_TEXTURE_FILL` só corrige o modo
+  `VICTORY_TEXTURE_NO_WAIT=1`, que o lançador não usa (aqui a atualização
+  espera o remapeamento e nunca envia um buffer vazio).
+- Candidatos: `VICTORY_MAPPED_BY_VIEWS` e
+  `VICTORY_TEXTURE_SAME` (desempenho), luz da noite e tela do celular
+  (`VICTORY_AMBIENT=1.0`, `VICTORY_AMBIENT_FLOOR=0`, `VICTORY_SHADOW_LIFT=0.8`).
+- Não se aplica: o envio por fila de cópia própria e `VICTORY_SHOW_AFTER`
+  (arquitetura de upload diferente); helper lanes e `log2` já estão certos
+  no VI-Legacy. Confirma nossa correção do `arrange` (o LITE também conta
+  páginas "não frescas").
+
 ## 3. Refatorações grandes (para decidir)
 
 ### 3.1 Apresentação pelo caminho do próprio jogo (feito)

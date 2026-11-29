@@ -690,6 +690,25 @@ fn merge_piece(now: &[u8], held: &mut [u8], title: &mut [u8]) -> bool {
     differs != 0
 }
 
+/// Whether a relay merge counts the whole pages it left the same in title
+/// memory and on the CPU's side as copied for that copy, so the next
+/// refresh does not read them back (`VICTORY_RELAY_LANDED_CLEAN=1`; off by
+/// default). Measured 2026-11-29: refreshes read back ~11 MB a frame the
+/// merges had just written, for buffers the title never read.
+fn relay_landed_clean() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_LANDED_CLEAN").is_some_and(|v| v == "1"))
+}
+
+/// The pages wholly inside title memory `[at, at + n)` whose bytes are the
+/// same on both sides (`same(from, to)`, offsets from `at`), in order.
+fn clean_pages(at: usize, n: usize, same: impl Fn(usize, usize) -> bool) -> Vec<usize> {
+    let (first, last) = (at.div_ceil(PAGE), (at + n) / PAGE);
+    (first..last)
+        .filter(|&page| same(page * PAGE - at, (page + 1) * PAGE - at))
+        .collect()
+}
+
 /// `[from, to)` without the ranges of `skip`, in order.
 fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     skip.sort_unstable();
@@ -711,6 +730,29 @@ fn outside(from: usize, to: usize, mut skip: Vec<(usize, usize)>) -> Vec<(usize,
         out.push((at, to));
     }
     out
+}
+
+#[cfg(test)]
+mod landed_clean_tests {
+    use super::*;
+
+    #[test]
+    fn only_whole_pages_with_the_same_bytes() {
+        // From mid-page 1 to mid-page 4: pages 2 and 3 are whole inside.
+        let at = PAGE + PAGE / 2;
+        let n = 3 * PAGE;
+        assert_eq!(clean_pages(at, n, |_, _| true), [2, 3]);
+        // Offsets given are from `at`, a page long.
+        clean_pages(at, n, |a, b| {
+            assert_eq!((b - a, (at + a) % PAGE), (PAGE, 0));
+            true
+        });
+        // A page that differs is left out.
+        assert_eq!(clean_pages(at, n, |a, _| at + a != 2 * PAGE), [3]);
+        // Less than a page: none.
+        assert!(clean_pages(PAGE + 1, PAGE, |_, _| true).is_empty());
+        assert_eq!(clean_pages(PAGE, PAGE, |_, _| true), [1]);
+    }
 }
 
 #[cfg(test)]
@@ -2768,54 +2810,101 @@ impl Shadow {
     /// one, and taking it for a shader's write would put it over what the
     /// title wrote. Under the CPU side's lock (the snapshot's, which such
     /// a copy has no other use for), as [`Shadow::merge_under_writes`].
-    /// `title` is scratch memory. Returns the bytes written to title
-    /// memory.
-    pub(crate) fn card_merge_relay(&self, at: usize, gpu: &[u8], fetched_after: u64, title: &mut Vec<u8>) -> usize {
-        let start = self.start as usize;
+    /// `title` is scratch memory.
+    ///
+    /// Several pieces `(at, gpu)` of this copy are merged under one hold of
+    /// the lock; each piece's bytes written to title memory are returned.
+    /// With [`relay_landed_clean`], the whole pages a merge leaves the same
+    /// in title memory and on the CPU's side are written together at the
+    /// end, still under the lock, with one asking of the kernel
+    /// ([`crate::watch::landed`]), and count as copied at that asking: our
+    /// write would otherwise count as the title's, and the next refresh
+    /// read them back and send them up again.
+    pub(crate) fn card_merge_relay_run(&self, run: &[(usize, &[u8])], fetched_after: u64, title: &mut Vec<u8>) -> Vec<usize> {
+        let mut out = vec![0; run.len()];
         let Some(card) = &self.card else {
-            return 0;
+            return out;
         };
-        if at + gpu.len() > self.len as usize {
-            return 0;
-        }
+        let start = self.start as usize;
         let _side = self.before.lock().unwrap_or_else(|e| e.into_inner());
-        // SAFETY: inside the mapping (checked above). The offsets are in a
-        // range declared and not done with, which no refresh writes; what
-        // does write it (the title's bytes put in under shader writes)
-        // holds the lock held here.
-        let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
-        let Some(first) = first_difference(gpu, held) else {
-            return 0;
-        };
-        let last = last_difference(gpu, held).unwrap_or(first);
-        let (at, n) = (at + first, last + 1 - first);
-        let (gpu, held) = (&gpu[first..=last], &mut held[first..=last]);
-        let skip: Vec<(usize, usize)> = {
-            let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
-            let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
-            dirty
-                .iter()
-                .copied()
-                .chain(sent.iter().filter(|s| s.2 > fetched_after).map(|s| (s.0, s.1)))
-                .filter(|&(a, b)| a < at + n && b > at)
-                .collect()
-        };
-        title.clear();
-        title.resize(n, 0);
-        let mapped = crate::host::read_into((start + at) as *const u8, title);
-        let mut changed = false;
-        for (a, b) in outside(at, at + n, skip) {
-            let (a, b) = (a - at, b - at);
-            // Title memory that is not mapped: the CPU's side keeps what
-            // the card wrote, as before; `title` is scratch then.
-            changed |= merge_piece(&gpu[a..b], &mut held[a..b], &mut title[a..b]);
+        // (title address, merged bytes, pages that are the same on both sides)
+        let mut clean: Vec<(usize, Vec<u8>, Vec<usize>)> = Vec::new();
+        for (&(at, gpu), landed) in run.iter().zip(out.iter_mut()) {
+            if at + gpu.len() > self.len as usize {
+                continue;
+            }
+            // SAFETY: inside the mapping (checked above). The offsets are in
+            // a range declared and not done with, which no refresh writes;
+            // what does write it (the title's bytes put in under shader
+            // writes) holds the lock held here.
+            let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), gpu.len()) };
+            let Some(first) = first_difference(gpu, held) else {
+                continue;
+            };
+            let last = last_difference(gpu, held).unwrap_or(first);
+            let (at, n) = (at + first, last + 1 - first);
+            let (gpu, held) = (&gpu[first..=last], &mut held[first..=last]);
+            let skip: Vec<(usize, usize)> = {
+                let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
+                dirty
+                    .iter()
+                    .copied()
+                    .chain(sent.iter().filter(|s| s.2 > fetched_after).map(|s| (s.0, s.1)))
+                    .filter(|&(a, b)| a < at + n && b > at)
+                    .collect()
+            };
+            title.clear();
+            title.resize(n, 0);
+            let mapped = crate::host::read_into((start + at) as *const u8, title);
+            let skipped = !skip.is_empty();
+            let mut changed = false;
+            for (a, b) in outside(at, at + n, skip) {
+                let (a, b) = (a - at, b - at);
+                // Title memory that is not mapped: the CPU's side keeps what
+                // the card wrote, as before; `title` is scratch then.
+                changed |= merge_piece(&gpu[a..b], &mut held[a..b], &mut title[a..b]);
+            }
+            if !mapped || !changed {
+                continue;
+            }
+            *landed = n;
+            if relay_landed_clean() && !skipped {
+                let pages = clean_pages(start + at, n, |a, b| held[a..b] == title[a..b]);
+                if !pages.is_empty() {
+                    clean.push((start + at, std::mem::take(title), pages));
+                    continue;
+                }
+            }
+            crate::watch::writing(start + at, n);
+            crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
         }
-        if !mapped || !changed {
-            return 0;
+        if clean.is_empty() {
+            return out;
         }
-        crate::watch::writing(start + at, n);
-        crate::host::write_mapped((start + at) as *mut u8, title.as_ptr(), n);
-        n
+        #[cfg(feature = "diagnostics")]
+        let asking = std::time::Instant::now();
+        let ranges: Vec<(usize, usize)> = clean.iter().map(|(at, bytes, _)| (*at, bytes.len())).collect();
+        let now = crate::watch::landed(&ranges, || {
+            for (at, bytes, _) in &clean {
+                crate::watch::writing(*at, bytes.len());
+                crate::host::write_mapped(*at as *mut u8, bytes.as_ptr(), bytes.len());
+            }
+        });
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::RelayCleanUs, asking.elapsed().as_micros() as u64);
+        let base = start / PAGE;
+        let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, _, pages) in &clean {
+            for &page in pages {
+                if let Some(at) = copied.pages.get_mut(page - base) {
+                    *at = (*at).max(now);
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::RelayClean, (pages.len() * PAGE) as u64);
+        }
+        out
     }
 }
 

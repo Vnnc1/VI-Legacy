@@ -92,6 +92,9 @@ pub extern "system" fn XMemVirtualAlloc(
     protect: u32,
 ) -> *mut c_void {
     let (lowest, highest) = address_range(flags);
+    // The console protection as asked: its class (GPU-only, write-combined,
+    // ...) is told to the GPU side with the reservation (`victory_gpu::spaces`).
+    let asked = protect;
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
@@ -161,6 +164,9 @@ pub extern "system" fn XMemVirtualAlloc(
             at = format_args!("{at:p}"),
             "XMemVirtualAlloc"
         );
+    }
+    if !at.is_null() && kind & MEM_RESERVE != 0 {
+        victory_gpu::title_space_reserved(at as usize, size, asked);
     }
     if !at.is_null() && constrained && kind & MEM_COMMIT == 0 && flags & ADDRESS_32BIT != 0 {
         LOW_RESERVATIONS

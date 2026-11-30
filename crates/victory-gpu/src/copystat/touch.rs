@@ -135,6 +135,8 @@ pub(crate) fn arm(id: u64, at: usize, len: usize) {
     let (first, last) = (at / KPAGE, at.saturating_add(len).div_ceil(KPAGE));
     let armed = guard(&mut t, id, first, last);
     t.pages.entry(id).or_default()[ARMED] += armed;
+    let class = crate::spaces::class_of(at, len);
+    ARMED_BY_CLASS[class].fetch_add(armed, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// After a runtime copy of title memory: guards again what it touched, if
@@ -251,6 +253,8 @@ pub(crate) fn claim(at: usize, context: &windows_sys::Win32::System::Diagnostics
     if runtime {
         t.rearm.push((page, id));
     }
+    let class = crate::spaces::class_now(page * KPAGE);
+    TOUCHED_BY_CLASS[class][usize::from(runtime)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     *t.touches.entry((id, runtime, stack(context))).or_default() += 1;
     t.pages.entry(id).or_default()[if runtime { BY_RUNTIME } else { BY_TITLE }] += 1;
     true
@@ -315,7 +319,30 @@ fn code_at(rip: usize) -> String {
     }
 }
 
+/// Since the last line, by the class of the reservation (`crate::spaces`):
+/// pages armed, and pages first touched by the title's code and by the
+/// runtime's copies.
+static ARMED_BY_CLASS: [std::sync::atomic::AtomicU64; crate::spaces::CLASSES] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; crate::spaces::CLASSES];
+static TOUCHED_BY_CLASS: [[std::sync::atomic::AtomicU64; 2]; crate::spaces::CLASSES] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; crate::spaces::CLASSES];
+
 pub(super) fn log(frames: f64) {
+    if on() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let parts: Vec<String> = (0..crate::spaces::CLASSES)
+            .map(|c| {
+                format!(
+                    "{} armed {:.1} title {:.2} runtime {:.1}",
+                    crate::spaces::NAMES[c],
+                    ARMED_BY_CLASS[c].swap(0, Relaxed) as f64 / frames,
+                    TOUCHED_BY_CLASS[c][0].swap(0, Relaxed) as f64 / frames,
+                    TOUCHED_BY_CLASS[c][1].swap(0, Relaxed) as f64 / frames,
+                )
+            })
+            .collect();
+        tracing::info!("readback touch by space (pages/frame): {}", parts.join("; "));
+    }
     let (touches, pages) = {
         let Some(mut t) = trace() else { return };
         // Pages whose guard something else took off: not untouched, lost.

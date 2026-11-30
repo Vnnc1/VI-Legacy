@@ -27,6 +27,35 @@ unsafe impl Sync for MeshScratch {}
 
 const INIT_BYTES: u64 = 36;
 
+/// Control blocks in the ring of [`lean`]: each emulated draw of a list uses
+/// the next one, zeroed with all of them at the list's first such draw (and
+/// when the ring comes round), instead of a copy and two barriers of its own.
+const RING: u32 = 256;
+/// Bytes of one control block (the cursor and the draw's arguments, 36 of
+/// them used).
+const BLOCK: u64 = 64;
+
+/// Whether emulated mesh draws record fewer barriers (`VICTORY_MESH_LEAN=1`;
+/// off by default). Each draw was a copy resetting the control block, then
+/// four batches of barriers: to UAV, after the copy, from the compute
+/// pre-pass to the draw's read states, and back to `COMMON`; on GCN a
+/// barrier between compute and graphics drains the pipe. With 4,200 such
+/// draws a frame they were 75% of the card's time (2026-11-30, timing run).
+/// Here a draw takes a zeroed block of a ring ([`RING`]) and leaves the
+/// scratch buffers in their read states; the next draw moves them straight
+/// to UAV, and the list returns them to `COMMON` before it closes
+/// ([`settle`]). Two batches a draw, in the same order of commands.
+pub(crate) fn lean() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MESH_LEAN").is_some_and(|v| v == "1"))
+}
+
+/// The GPU address of the control block the list's current emulated draw
+/// uses (the only one without [`lean`]).
+pub(crate) fn ctrl_gpu(list: &HostList, s: &MeshScratch) -> u64 {
+    s.ctrl_gpu + u64::from(list.mesh_block()) * BLOCK
+}
+
 pub(crate) fn scratch() -> Option<&'static MeshScratch> {
     static SCRATCH: OnceLock<Option<MeshScratch>> = OnceLock::new();
     SCRATCH.get_or_init(make).as_ref()
@@ -36,10 +65,10 @@ fn make() -> Option<MeshScratch> {
     let h = host()?;
     let vtx_bytes = u64::from(MESH_VTX_CAP_DWORDS) * 4;
     let idx_bytes = u64::from(MESH_IDX_CAP) * 4;
-    let ctrl_buf = h.uav_buffer(64)?;
+    let ctrl_buf = h.uav_buffer(u64::from(RING) * BLOCK)?;
     let vtx_buf = h.uav_buffer(vtx_bytes)?;
     let idx_buf = h.uav_buffer(idx_bytes)?;
-    let (init_upload, ptr) = h.upload_buffer(64)?;
+    let (init_upload, ptr) = h.upload_buffer(u64::from(RING) * BLOCK)?;
     name(&ctrl_buf, || "mesh emul ctrl".into());
     name(&vtx_buf, || "mesh emul vertices".into());
     name(&idx_buf, || "mesh emul indices".into());
@@ -49,9 +78,12 @@ fn make() -> Option<MeshScratch> {
     // InstanceCount: 1, StartIndexLocation: 0, BaseVertexLocation: 0,
     // StartInstanceLocation: 0 }`.
     let words: [u32; 9] = [0, 0, 0, 0, 0, 1, 0, 0, 0];
-    // SAFETY: `upload_buffer(64)` handed back at least 36 writable bytes.
-    unsafe {
-        std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), ptr, size_of_val(&words));
+    // Every block of the ring starts so ([`lean`]).
+    for block in 0..RING as usize {
+        // SAFETY: `upload_buffer` handed back `RING * BLOCK` writable bytes.
+        unsafe {
+            std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), ptr.add(block * BLOCK as usize), size_of_val(&words));
+        }
     }
     // SAFETY: live D3D12 buffer resources.
     let (ctrl_gpu, vtx_gpu, idx_gpu) = unsafe {
@@ -93,6 +125,10 @@ fn uav_barrier(resource: &ID3D12Resource) -> D3D12_RESOURCE_BARRIER {
 /// Resets `ctrl_buf` and transitions `ctrl_buf`, `vtx_buf`, `idx_buf` from
 /// `COMMON` into `UNORDERED_ACCESS` ahead of the emulated mesh compute pass.
 pub(crate) fn begin_compute(list: &HostList, s: &MeshScratch) {
+    if lean() {
+        begin_lean(list, s);
+        return;
+    }
     let l = &list.list;
     // SAFETY: open command list and live scratch resources resting in COMMON.
     unsafe {
@@ -115,6 +151,57 @@ pub(crate) fn begin_compute(list: &HostList, s: &MeshScratch) {
             D3D12_RESOURCE_STATE_COPY_DEST,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         )]);
+    }
+}
+
+/// [`begin_compute`] with [`lean`]: the list's next control block; the
+/// buffers move to UAV from where the last draw left them, in one batch,
+/// with the ring zeroed first when the list starts it or comes round.
+fn begin_lean(list: &HostList, s: &MeshScratch) {
+    let l = &list.list;
+    let block = list.next_mesh_block(RING);
+    let read = list.take_mesh_read();
+    let (ctrl, vtx, idx) = if read {
+        (
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_INDEX_BUFFER,
+        )
+    } else {
+        (D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON)
+    };
+    let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    // SAFETY: open command list and live scratch resources in the states
+    // this list left them in.
+    unsafe {
+        if block == 0 {
+            l.ResourceBarrier(&[
+                transition(&s.ctrl_buf, ctrl, D3D12_RESOURCE_STATE_COPY_DEST),
+                transition(&s.vtx_buf, vtx, uav),
+                transition(&s.idx_buf, idx, uav),
+            ]);
+            l.CopyBufferRegion(&s.ctrl_buf, 0, &s.init_upload, 0, u64::from(RING) * BLOCK);
+            l.ResourceBarrier(&[transition(&s.ctrl_buf, D3D12_RESOURCE_STATE_COPY_DEST, uav)]);
+        } else {
+            l.ResourceBarrier(&[
+                transition(&s.ctrl_buf, ctrl, uav),
+                transition(&s.vtx_buf, vtx, uav),
+                transition(&s.idx_buf, idx, uav),
+            ]);
+        }
+    }
+}
+
+/// With [`lean`]: returns the scratch buffers to `COMMON` if the list's
+/// last emulated draw left them in their read states. Before the list
+/// closes (the next list assumes `COMMON`), and before anything else of
+/// ours reads them.
+pub(crate) fn settle(list: &HostList) {
+    if !list.take_mesh_read() {
+        return;
+    }
+    if let Some(s) = scratch() {
+        abort_graphics(list, s);
     }
 }
 
@@ -169,12 +256,17 @@ pub(crate) fn finish_graphics(
             indexed_sig,
             1,
             &s.ctrl_buf,
-            u64::from(MESH_CTRL_ARGS_OFFSET),
+            u64::from(list.mesh_block()) * BLOCK + u64::from(MESH_CTRL_ARGS_OFFSET),
             None::<&ID3D12Resource>,
             0,
         );
     }
-    abort_graphics(list, s);
+    if lean() {
+        // Left in the read states: the next draw, or the list's close, moves them.
+        list.set_mesh_read();
+    } else {
+        abort_graphics(list, s);
+    }
 }
 
 /// Read the indirect arguments and a prefix of each output after the indexed draw.
@@ -219,6 +311,8 @@ pub(crate) fn capture_output(
         (format!("mesh-{frame}-{n:02}"), n)
     };
     tracing::info!(frame, sample = n, pipeline, "capturing emulated mesh output");
+    // The copies below take the outputs from `COMMON`.
+    settle(list);
     if let Some((args, offset)) = indirect_args {
         let indirect = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
         let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
@@ -229,7 +323,7 @@ pub(crate) fn capture_output(
         unsafe { list.list.ResourceBarrier(&[transition(args, copy, indirect)]) };
     }
     for (kind, source, len) in [
-        ("args", &s.ctrl_buf, 36),
+        ("args", &s.ctrl_buf, u64::from(list.mesh_block()) * BLOCK + 36),
         ("indices", &s.idx_buf, 256 * 1024),
         ("vertices", &s.vtx_buf, 1024 * 1024),
     ] {

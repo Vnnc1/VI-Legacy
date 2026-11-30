@@ -62,6 +62,8 @@ mod memory;
 mod mesh_emul;
 #[cfg(windows)]
 mod shadow;
+mod spaces;
+pub use spaces::title_space_reserved;
 pub mod signature;
 #[cfg(windows)]
 mod texture;

@@ -19,6 +19,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
 pub(crate) mod display;
+#[cfg(feature = "diagnostics")]
+mod copy_trace;
 
 #[cfg(feature = "diagnostics")]
 use crate::copystat::readback::{self, Kind};
@@ -921,6 +923,11 @@ pub(crate) struct HostList {
     indirect_args: Mutex<Option<(ID3D12Resource, u64)>>,
     /// Counts the list in [`ALIVE`] while it lives.
     _alive: Counted,
+    /// With `crate::mesh_emul::lean`: the control block of the ring the
+    /// list's current emulated mesh draw uses (`u32::MAX`: none yet), and
+    /// whether its last one left the scratch buffers in their read states.
+    mesh_block: AtomicU32,
+    mesh_read: std::sync::atomic::AtomicBool,
     /// The texts of the markers `note_op` set, in order (for device-removed
     /// data without marker texts), with the host GPU range a copy reads.
     #[cfg(feature = "diagnostics")]
@@ -2051,6 +2058,22 @@ fn relay_exact() -> bool {
     *ON.get_or_init(|| relay() && std::env::var_os("VICTORY_RELAY").is_none_or(|v| v == "2"))
 }
 
+/// Use completed compare results for 2 KiB buffer copies during relay landing.
+fn relay_copy_2k() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| relay_exact() && std::env::var_os("VICTORY_RELAY_COPY_2K").is_some_and(|v| v == "1"))
+}
+
+static EARLY_COPIES: AtomicU64 = AtomicU64::new(0);
+
+fn publish_copy_ranges() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if copy_trace::enabled() && relay_exact() {
+        return true;
+    }
+    relay_copy_2k()
+}
+
 /// Told when something joins [`LINE`], for the thread that lands flights
 /// ([`relay`]); [`LINE_MOVED`] stays the word for the thread that looks at
 /// what queues hold.
@@ -2205,6 +2228,10 @@ struct Line {
     /// The title memory the flights' shaders may write (address, end), in
     /// order and joined.
     written: Vec<(usize, usize)>,
+    /// Possible landing writes after the GPU compare. Valid only for the taken prefix.
+    landing_writes: Option<Vec<(usize, usize)>>,
+    #[cfg(feature = "diagnostics")]
+    landing_origins: Vec<(usize, usize, LandingWriter)>,
     /// Host lists in the flights.
     lists: usize,
     /// The value signalled on the host's fence behind the last flight.
@@ -2231,6 +2258,9 @@ unsafe impl Send for Line {}
 static LINE: Mutex<Line> = Mutex::new(Line {
     line: Vec::new(),
     written: Vec::new(),
+    landing_writes: None,
+    #[cfg(feature = "diagnostics")]
+    landing_origins: Vec::new(),
     lists: 0,
     target: 0,
     settling: false,
@@ -2301,12 +2331,20 @@ pub(crate) fn flying() -> bool {
     line.settling || line.line.iter().any(|l| matches!(l, Late::Run(_)))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Block {
+    Copy { src: usize, dst: usize, len: usize },
+    Upload,
+    Texture,
+    Run,
+}
+
 /// With flights in the air ([`late`]): why `runs` cannot be prepared
 /// before they are settled, if so. Preparing reads title memory on the
 /// CPU (the title's buffer copies, fills of upload memory, textures) and
 /// runs steps of ours that may read or write it anywhere; what the
 /// flights' shaders write is not there yet.
-fn late_blocked(runs: &[&HostList]) -> Option<usize> {
+fn late_blocked(runs: &[&HostList]) -> Option<Block> {
     let written = {
         let line = line();
         if line.written.is_empty() {
@@ -2314,13 +2352,13 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
         }
         line.written.clone()
     };
-    blocked_by(&written, runs, true)
+    blocked_by(&written, runs, true, None)
 }
 
 /// [`late_blocked`] against `written`, the title memory flights' shaders
 /// may write (in order, joined); `count` whether the kind of read is
 /// counted for the frame line.
-fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Option<usize> {
+fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool, landing_writes: Option<&[(usize, usize)]>) -> Option<Block> {
     if written.is_empty() {
         return None;
     }
@@ -2328,16 +2366,17 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
         for step in &list.deferred().copies {
             match step {
                 &Step::Copy(dst, src, len) => {
-                    if touches(written, src, src + len) || touches(written, dst, dst + len) {
+                    if copy_blocked(written, landing_writes, src, dst, len) {
                         if count {
                             LATE_STATS[15].fetch_add(1, Ordering::Relaxed);
                             #[cfg(feature = "diagnostics")]
                             {
+                                readback::record(Kind::CopyRequest, 0, src, len, len, 0);
                                 readback::blocking(Kind::CopySource, written, src, len);
                                 readback::blocking(Kind::CopyDestination, written, dst, len);
                             }
                         }
-                        return Some(WHY_READ);
+                        return Some(Block::Copy { src, dst, len });
                     }
                 }
                 &Step::Fill(_, src, len) | &Step::ConstantFill(_, src, len, _) => {
@@ -2347,7 +2386,7 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                             #[cfg(feature = "diagnostics")]
                             readback::blocking(Kind::UploadSource, written, src, len);
                         }
-                        return Some(WHY_READ);
+                        return Some(Block::Upload);
                     }
                 }
                 Step::Texture(staging) => {
@@ -2358,15 +2397,82 @@ fn blocked_by(written: &[(usize, usize)], runs: &[&HostList], count: bool) -> Op
                             #[cfg(feature = "diagnostics")]
                             readback::blocking(Kind::TextureSource, written, at, len);
                         }
-                        return Some(WHY_READ);
+                        return Some(Block::Texture);
                     }
                 }
-                Step::Run(_) => return Some(WHY_RUN),
+                Step::Run(_) => return Some(Block::Run),
                 Step::Refresh(..) | Step::GpuWrite(..) | Step::Host(_) => {}
             }
         }
     }
     None
+}
+
+fn copy_blocked(declared: &[(usize, usize)], landing: Option<&[(usize, usize)]>, src: usize, dst: usize, len: usize) -> bool {
+    let writes = if len == 2048 { landing.unwrap_or(declared) } else { declared };
+    touches(writes, src, src.saturating_add(len)) || touches(writes, dst, dst.saturating_add(len))
+}
+
+#[derive(Clone, Copy)]
+enum LandingWriter {
+    CardPiece = 1,
+    HostDeclaration = 2,
+    Texture = 4,
+    Write = 8,
+    Signal = 16,
+}
+
+/// The fetch has been queued behind the completed compares. Include every other
+/// title-memory write that this prefix can still perform before waking a reader.
+fn publish_landing_writes(items: &[Late], pieces: &[(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)]) {
+    let mut ranges = Vec::new();
+    #[cfg(feature = "diagnostics")]
+    let mut origins = copy_trace::enabled().then(Vec::new);
+    let mut add = |from, to, _kind: LandingWriter| {
+        ranges.push((from, to));
+        #[cfg(feature = "diagnostics")]
+        if let Some(origins) = &mut origins {
+            origins.push((from, to, _kind));
+        }
+    };
+    for (shadow, lo, hi, _) in pieces {
+        let base = shadow.span().0 as usize;
+        add(base + lo, base + hi, LandingWriter::CardPiece);
+    }
+    for item in items {
+        match item {
+            Late::Run(flight) => {
+                for (shadow, declared) in &flight.back {
+                    if !shadow.carded() || flight.card.is_none() {
+                        for &(lo, hi) in declared {
+                            add(lo, hi, LandingWriter::HostDeclaration);
+                        }
+                    }
+                }
+                for &i in &flight.order {
+                    for &(_, at, [row, rows, pitch]) in &flight.lists[i].host().deferred().backs {
+                        let span = pitch.saturating_mul(rows.saturating_sub(1)).saturating_add(row);
+                        add(at, at.saturating_add(span), LandingWriter::Texture);
+                    }
+                }
+            }
+            Late::Write(at, _, bytes) => add(*at, at.saturating_add(*bytes), LandingWriter::Write),
+            Late::Signal(fence, _) => {
+                let at = crate::fence::gpu_address(*fence as crate::object::This) as usize;
+                add(at, at + 8, LandingWriter::Signal);
+            }
+        }
+    }
+    let mut written = Vec::new();
+    join_ranges(&mut written, ranges);
+    let mut line = line();
+    line.landing_writes = Some(written);
+    #[cfg(feature = "diagnostics")]
+    if let Some(origins) = origins {
+        line.landing_origins = origins;
+    }
+    drop(line);
+    LINE_LANDED.notify_all();
 }
 
 /// With flights in the air, after the submission's write-watch asking:
@@ -2582,7 +2688,7 @@ fn late_threads() {
 /// time flights have landed. Counted as a settle for `why`, and its time
 /// as waiting for the card. The caller may hold the submission lock: the
 /// thread that lands flights never takes it.
-fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
+fn relay_wait(why: usize, mut done: impl FnMut(&Line) -> bool) {
     let mut line = line();
     if done(&line) {
         return;
@@ -2591,8 +2697,11 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
     let was_working = working(false);
     let waiting = std::time::Instant::now();
-    while !done(&line) {
+    loop {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
+        if done(&line) {
+            break;
+        }
     }
     drop(line);
     stood(waiting);
@@ -2734,6 +2843,10 @@ fn late_line(frames: f64) {
         return;
     }
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    if relay_copy_2k() {
+        let released = EARLY_COPIES.swap(0, Ordering::Relaxed);
+        tracing::info!(released, "2 KiB copy waits released before landing finished in this interval");
+    }
     tracing::info!(
         "submissions sent ahead per frame: {:.1} in {:.1} settles ({:.1} flights each time), {:.1} ms waiting for the card in them; \
          settled for: a synchronous submission or present {:.1}, the card had run them {:.1}, a wait for a memory value {:.1}, \
@@ -2804,7 +2917,17 @@ fn late_line(frames: f64) {
 
 #[cfg(test)]
 mod late_tests {
-    use super::{continues, join_ranges, touches};
+    use super::{continues, copy_blocked, join_ranges, touches};
+
+    #[test]
+    fn small_copy_requires_both_ends_clear_after_compare() {
+        let declared = [(0, 16384)];
+        assert!(copy_blocked(&declared, None, 0, 8192, 2048));
+        assert!(!copy_blocked(&declared, Some(&[(2048, 8192)]), 0, 8192, 2048));
+        assert!(copy_blocked(&declared, Some(&[(2047, 2050)]), 0, 8192, 2048));
+        assert!(copy_blocked(&declared, Some(&[(10239, 10241)]), 0, 8192, 2048));
+        assert!(copy_blocked(&declared, Some(&[]), 0, 8192, 4096));
+    }
 
     /// Copies join only when both ends continue and the whole does not
     /// overlap itself.
@@ -3177,6 +3300,8 @@ impl Host {
                 budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
                 _alive: Counted::new(),
+                mesh_block: AtomicU32::new(u32::MAX),
+                mesh_read: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "diagnostics")]
                 notes: Mutex::default(),
                 #[cfg(feature = "diagnostics")]
@@ -3577,7 +3702,7 @@ impl Host {
     /// whatever was sent meanwhile, so it may bring a later flight's
     /// bytes, which that flight's landing then finds merged already; and
     /// nothing is sent back up.
-    fn relay_card_back(&self, plans: &[&CardPlan], fetch: &mut Option<RelayFetch>) {
+    fn relay_card_back(&self, plans: &[&CardPlan], fetch: &mut Option<RelayFetch>, items: &[Late]) {
         let differs = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
             work.as_ref().map(|work| (work.differs.1, (work.differs.2 / 4) as usize))
@@ -3619,6 +3744,9 @@ impl Host {
             }
         }
         if pieces.is_empty() {
+            if publish_copy_ranges() && differs.is_some() {
+                publish_landing_writes(items, &pieces);
+            }
             // Nothing to fetch: every send so far is older than the next fetch.
             crate::shadow::relay_fetched(*QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()));
             return;
@@ -3660,6 +3788,9 @@ impl Host {
                 self.card_sent();
                 self.queue.Signal(&fence, sent)?;
                 fence.SetEventOnCompletion(sent, event)?;
+                if publish_copy_ranges() {
+                    publish_landing_writes(items, &pieces);
+                }
                 WaitForSingleObject(event, INFINITE);
                 Ok(after)
             })()
@@ -3735,7 +3866,7 @@ impl Host {
                     ));
                 }
                 let plans: Vec<&CardPlan> = flights.iter().filter_map(|f| f.card.as_ref()).collect();
-                self.relay_card_back(&plans, fetch);
+                self.relay_card_back(&plans, fetch, &items);
                 let mut back: Vec<Declared> = Vec::new();
                 for flight in &flights {
                     for (shadow, ranges) in &flight.back {
@@ -3818,6 +3949,9 @@ impl Host {
             // The landed lists are reset, and what queues hold looked at,
             // by the helper thread (they take locks a waiter may hold).
             *poke = true;
+            line.landing_writes = None;
+            #[cfg(feature = "diagnostics")]
+            line.landing_origins.clear();
         }
         LINE_MOVED.notify_all();
         LINE_LANDED.notify_all();
@@ -4237,11 +4371,38 @@ impl Host {
         // what they write.
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
-        } else if let Some(why) = late_blocked(runs) {
+        } else if let Some(block) = late_blocked(runs) {
+            let why = if block == Block::Run { WHY_RUN } else { WHY_READ };
             if relay_exact() && why == WHY_READ {
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
-                relay_wait(why, |line| blocked_by(&line.written, runs, false).is_none());
+                #[cfg(feature = "diagnostics")]
+                let mut trace = copy_trace::Wait::new(block);
+                relay_wait(why, |line| {
+                    if blocked_by(&line.written, runs, false, None).is_none() {
+                        return true;
+                    }
+                    // The published ranges describe only the prefix the relay holds.
+                    let inspect = line.line.is_empty();
+                    #[cfg(feature = "diagnostics")]
+                    let inspect = inspect || trace.is_some();
+                    let landing = line.landing_writes.as_deref().filter(|_| inspect);
+                    let refined = landing.and_then(|ranges| blocked_by(&line.written, runs, false, Some(ranges)));
+                    let eligible = landing.is_some() && line.line.is_empty() && refined.is_none();
+                    #[cfg(feature = "diagnostics")]
+                    if let Some(trace) = &mut trace {
+                        trace.observe(self, line, refined, eligible);
+                    }
+                    if eligible && relay_copy_2k() {
+                        EARLY_COPIES.fetch_add(1, Ordering::Relaxed);
+                        return true;
+                    }
+                    false
+                });
+                #[cfg(feature = "diagnostics")]
+                if let Some(trace) = trace {
+                    trace.report();
+                }
             } else {
                 self.settle(&mut submitted, why);
             }
@@ -4855,7 +5016,40 @@ impl HostList {
         times
     }
 
+    /// The control block of the list's current emulated mesh draw
+    /// (`crate::mesh_emul`; 0 before its first).
+    pub(crate) fn mesh_block(&self) -> u32 {
+        match self.mesh_block.load(Ordering::Relaxed) {
+            u32::MAX => 0,
+            block => block,
+        }
+    }
+
+    /// Takes the next control block of a ring of `ring`: 0 at the list's
+    /// first emulated mesh draw and when the ring comes round.
+    pub(crate) fn next_mesh_block(&self, ring: u32) -> u32 {
+        let next = match self.mesh_block.load(Ordering::Relaxed) {
+            u32::MAX => 0,
+            block if block + 1 >= ring => 0,
+            block => block + 1,
+        };
+        self.mesh_block.store(next, Ordering::Relaxed);
+        next
+    }
+
+    /// Whether the last emulated mesh draw left the scratch buffers in their
+    /// read states; it no longer counts as so after this.
+    pub(crate) fn take_mesh_read(&self) -> bool {
+        self.mesh_read.swap(false, Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_mesh_read(&self) {
+        self.mesh_read.store(true, Ordering::Relaxed);
+    }
+
     pub(crate) fn close(&self) {
+        // The next list finds the mesh scratch buffers in `COMMON`.
+        crate::mesh_emul::settle(self);
         self.twins_to_depth();
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
@@ -4884,6 +5078,8 @@ impl HostList {
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.mesh_block.store(u32::MAX, Ordering::Relaxed);
+        self.mesh_read.store(false, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         {

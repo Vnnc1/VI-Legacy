@@ -1535,7 +1535,7 @@ impl State {
                         return false;
                     };
                     let gpu = match slot {
-                        victory_shader::emit::SLOT_MESH_CTRL => scratch.ctrl_gpu,
+                        victory_shader::emit::SLOT_MESH_CTRL => crate::mesh_emul::ctrl_gpu(list, scratch),
                         victory_shader::emit::SLOT_MESH_VTX => scratch.vtx_gpu,
                         _ => scratch.idx_gpu,
                     };

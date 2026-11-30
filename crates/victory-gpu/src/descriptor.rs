@@ -1225,18 +1225,24 @@ mod tests {
             return;
         }
         let null = std::ptr::null();
-        let slots = [0u64; 4];
-        let at = slots.as_ptr() as u64;
+        let mut slots = [0u64; 4];
+        let at = slots.as_mut_ptr() as u64;
         // A resource description and a view no other test uses.
         let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
+        let mut expected = resource;
+        if placed_normal() {
+            // These two words are ABI padding and have no part in the stored shape.
+            expected[1] = 0;
+            expected[13] = 0;
+        }
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
-            View::Placed(_, r, _) => *r == resource,
+            View::Placed(_, r, _) => *r == expected,
             _ => false,
         };
         let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == resource).count();
+        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == expected).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);
@@ -1244,29 +1250,30 @@ mod tests {
             let placed = 0xd_4940_0000 + n * 0x1_0000;
             (desc[10], desc[11]) = (placed as u32, (placed >> 32) as u32);
             create_placed_srv(null, &resource, &desc, at);
-            assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+            assert_eq!(view(at), Some(View::Placed(false, expected, desc)));
         }
         assert_eq!(entries(), 0, "no table entries");
         assert_eq!(shapes(), 1, "one shape for 20,000 placed views");
         // The same shape, unordered: another shape.
         create_placed_uav(null, &resource, &desc, at);
-        assert_eq!(view(at), Some(View::Placed(true, resource, desc)));
+        assert_eq!(view(at), Some(View::Placed(true, expected, desc)));
         assert_eq!(shapes(), 2);
         // Placed memory past 1 TiB (not title memory) is a table entry.
         (desc[10], desc[11]) = (0, 0x100);
         create_placed_srv(null, &resource, &desc, at);
-        assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+        assert_eq!(view(at), Some(View::Placed(false, expected, desc)));
         assert_eq!(entries(), 1);
         // A record's words are the same for the same view (the host knows
         // a slot's view by them), and differ with the address.
         // SAFETY: both handles are slots of 32 bytes above.
         let words = |handle: u64| unsafe { *(handle as *const [u32; 3]) };
-        let other = [0u64; 4];
+        let mut other = [0u64; 4];
+        let other = other.as_mut_ptr() as u64;
         create_cbv(null, &[0x40, 6, 512, 0], at);
-        create_cbv(null, &[0x40, 6, 512, 0], other.as_ptr() as u64);
-        assert_eq!(words(at), words(other.as_ptr() as u64));
-        create_cbv(null, &[0x140, 6, 512, 0], other.as_ptr() as u64);
-        assert_ne!(words(at), words(other.as_ptr() as u64));
+        create_cbv(null, &[0x40, 6, 512, 0], other);
+        assert_eq!(words(at), words(other));
+        create_cbv(null, &[0x140, 6, 512, 0], other);
+        assert_ne!(words(at), words(other));
     }
 
     /// A released resource's views go stale; the same view of a new

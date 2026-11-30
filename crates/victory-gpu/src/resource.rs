@@ -2180,6 +2180,30 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
     (r.desc.dimension != BUFFER).then(|| (r.data().cast_const(), r.desc))
 }
 
+/// The first level of title texture `this` whose memory is its own: a
+/// level below it lies where the title placed the next texture
+/// (`crate::texture::held_levels`). 0 unless
+/// `crate::descriptor::host::neighbours` and a neighbour starts inside the
+/// texture's span.
+pub(crate) fn first_held_level(this: This) -> u32 {
+    if !crate::descriptor::host::neighbours() {
+        return 0;
+    }
+    let Some((at, desc)) = texture_memory(this) else {
+        return 0;
+    };
+    let Some(texture) = texture_layout(&desc) else {
+        return 0;
+    };
+    if texture.planes.len() != 1 {
+        return 0;
+    }
+    match crate::texture::held_at(&texture.planes[0].layout, at as u64) {
+        u32::MAX => 0,
+        held => held.trailing_zeros(),
+    }
+}
+
 /// A buffer's host memory and size; `None` for textures.
 pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
     if this.is_null() {
@@ -2915,6 +2939,33 @@ mod tests {
             mip_levels: mips,
             layout: 0,
             ..buffer(0)
+        }
+    }
+
+    /// A neighbour placed where a texture's larger levels would be takes
+    /// them from it; the smaller levels and the tail stay its own.
+    #[test]
+    fn levels_end_where_the_next_texture_starts() {
+        // A 512x256 BC7 texture (98) with its whole chain, tiled.
+        let mut d = texture(512, 256, 98, 10);
+        d.layout = 0x105;
+        let Some(t) = texture_layout(&d) else { return };
+        let layout = &t.planes[0].layout;
+        let mips = &layout.mips;
+        assert!(mips.len() >= 2 && mips[0].offset > mips[1].offset, "level 0 last: {:?}", mips.iter().map(|m| m.offset).collect::<Vec<_>>());
+        let all = (1u32 << mips.len()) - 1;
+        // Nothing inside its span: every level.
+        assert_eq!(crate::texture::held_levels(layout, layout.slice_size), all);
+        assert_eq!(crate::texture::held_levels(layout, u64::MAX), all);
+        // The next texture starts where level 0 would: all but level 0.
+        assert_eq!(crate::texture::held_levels(layout, mips[0].offset), all & !1);
+        // ...or where level 1 would: all but levels 0 and 1.
+        assert_eq!(crate::texture::held_levels(layout, mips[1].offset), all & !3);
+        // Only the first block: the levels that share it.
+        let tail = (layout.first_tail_mip as usize).min(mips.len());
+        if tail < mips.len() {
+            let tail_bits = all & !((1u32 << tail) - 1);
+            assert_eq!(crate::texture::held_levels(layout, layout.alignment.min(layout.slice_size)), tail_bits);
         }
     }
 

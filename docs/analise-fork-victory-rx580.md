@@ -33,6 +33,8 @@ As duas árvores divergiram demais para um merge. O caminho é portar mecanismos
 
 Esforço médio: o cálculo de `next_start` sobre as views do heap que já temos em `descriptor/host.rs` (`placed`), e o zerar no detile.
 
+**Portado em 30/11** (`VICTORY_STALE_TEXTURES=start`, desligado por padrão): a regra `Start`, `next_start`, os níveis zerados no detile e o limite de LOD da view. Rodada de 8 min: 35.615 detilings com vizinha, 52.509 níveis que antes subiriam com dados de outra textura. Os rostos ficaram limpos na cutscene inicial. Ver [analise-cutscene-rx580.md](analise-cutscene-rx580.md).
+
 ### 2. Congelamento de segundos na prisão (P0)
 
 - **`VICTORY_TITLE_HIGHEST=-1`** (`victory-hle` `kernel.rs`). Seis ou sete threads de jobs do título, em prioridade "highest", ficam consultando a fila e ocupam todos os núcleos. A thread de submissão espera (inversão de prioridade). Eles mediram 22 de 32 linhas congeladas antes e 0 de 300 depois. **Já está portado no VI-Legacy (`f6b409e`), mas o preset não liga a chave.** O nosso travamento foi a thread de submissão parada por 41,9 s.

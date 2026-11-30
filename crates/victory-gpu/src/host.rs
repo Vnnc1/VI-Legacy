@@ -6602,6 +6602,13 @@ impl Meter {
                     crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
+                if crate::descriptor::host::neighbours() {
+                    let [detilings, levels] =
+                        [0, 1].map(|i| crate::texture::NEIGHBOUR_LEVELS[i].load(Ordering::Relaxed));
+                    tracing::info!(
+                        "textures with a neighbour placed in their larger levels (VICTORY_STALE_TEXTURES=start), since the start:                          {detilings} detilings left out {levels} levels (uploaded as zeros, views clamped past them)"
+                    );
+                }
                 if crate::watch::heap_guard() {
                     let [guarded, unguarded] =
                         [0, 1].map(|i| crate::draw::HEAP_TEXTURES_GUARDED[i].load(Ordering::Relaxed));

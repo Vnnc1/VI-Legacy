@@ -782,6 +782,50 @@ pub(crate) fn upload(list: &HostList, resource: This, texture: &ID3D12Resource) 
     list.defer_texture(staging);
 }
 
+/// The levels, a bit each, of a texture whose memory holds `limit` bytes
+/// of its own before the next texture placed in its span starts
+/// (`crate::descriptor::host::next_start`). A level is held when its bytes
+/// end before that; the smallest levels share the texture's first block
+/// and are held together. The console lays a slice out as that block
+/// first, then the other levels from the smallest up, level 0 last
+/// (`victory_formats::texture::Layout`). A texture this cannot tell the
+/// levels of, or one that would hold none, holds them all. After
+/// victory-rx580's `Staging::held_levels`.
+pub(crate) fn held_levels(layout: &victory_formats::texture::Layout, limit: u64) -> u32 {
+    let mips = &layout.mips;
+    if layout.slices != 1 || mips.len() < 2 || mips.len() > 32 {
+        return u32::MAX;
+    }
+    let tail = (layout.first_tail_mip as usize).min(mips.len());
+    let mut held = 0u32;
+    for (level, m) in mips.iter().enumerate().take(tail) {
+        let end = if level == 0 { layout.slice_size } else { mips[level - 1].offset };
+        if end > m.offset && end <= limit {
+            held |= 1 << level;
+        }
+    }
+    if tail < mips.len() && layout.alignment.min(layout.slice_size) <= limit {
+        for level in tail..mips.len() {
+            held |= 1 << level;
+        }
+    }
+    if held == 0 { u32::MAX } else { held }
+}
+
+/// Levels held of the placed texture at `start` with `layout`
+/// ([`held_levels`]): all of them unless a neighbour starts inside its span.
+pub(crate) fn held_at(layout: &victory_formats::texture::Layout, start: u64) -> u32 {
+    match crate::descriptor::host::next_start(start, start.saturating_add(layout.size)) {
+        Some(next) => held_levels(layout, next - start),
+        None => u32::MAX,
+    }
+}
+
+/// Since the start: detilings that left out levels a neighbour lies in,
+/// and the levels left out ([`held_levels`]).
+pub(crate) static NEIGHBOUR_LEVELS: [std::sync::atomic::AtomicU64; 2] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 pub(crate) fn mip_prefix() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_MIP_PREFIX").is_some_and(|v| v == "1"))
@@ -973,6 +1017,13 @@ impl Staging {
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
+        // The levels whose memory is another texture's are not detiled from
+        // it: zeros, and the views are clamped past them
+        // (`crate::descriptor::host::neighbours`).
+        let held = held_at(&self.layout, self.memory as u64);
+        if held != u32::MAX {
+            NEIGHBOUR_LEVELS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
@@ -990,6 +1041,12 @@ impl Staging {
             let linear = unsafe {
                 std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
             };
+            let level = mip + self.dropped;
+            if level < 32 && held & (1 << level) == 0 {
+                linear.fill(0);
+                NEIGHBOUR_LEVELS[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                continue;
+            }
             if let Err(e) = self.layout.detile(
                 tiled,
                 mip + self.dropped,

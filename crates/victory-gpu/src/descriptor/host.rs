@@ -94,7 +94,7 @@ pub(crate) struct HostHeap {
     /// by slot and by address ([`Spans`]): which slots a newer view of
     /// other memory there makes stale, and which to look at again when the
     /// runtime maps, unmaps or writes memory ([`remapped`]).
-    placed: Mutex<Spans>,
+    placed: std::sync::Arc<Mutex<Spans>>,
     /// Last descriptor class written into each view-heap slot (`KIND_*`), so
     /// nulling a slot whose resource was already released preserves its SRV/UAV
     /// dimension instead of clobbering buffer or 3D-UAV slots with a 2D texture SRD.
@@ -111,6 +111,45 @@ const KIND_BUF_UAV: u8 = 2;
 const KIND_CBV: u8 = 3;
 const KIND_TEX_SRV_BASE: u8 = 8;
 const KIND_TEX_UAV_BASE: u8 = 24;
+
+/// The first bytes of a placed texture that are its own under
+/// [`neighbours`]: the 4 KiB block its smallest levels share (as in
+/// victory-rx580: of 129 pairs of overlapping neighbours none started
+/// closer than 0x2000 to the one before).
+const HEAD: u64 = 4096;
+
+/// Whether textures packed into the address range of an older texture's
+/// larger levels are its neighbours rather than its replacement
+/// (`VICTORY_STALE_TEXTURES=start`; off by default). With it the larger
+/// levels of the older texture end where the next one starts
+/// ([`next_start`]): they are uploaded as zeros (`crate::texture`) and its
+/// views are clamped to the levels it holds. Without it every view written
+/// over the range of another's full chain made that one stale: its slots
+/// went null and out of the queue for good (victory-rx580, runs 188/189:
+/// three textures 0x2000 apart, all read by the same frame).
+pub(crate) fn neighbours() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_STALE_TEXTURES").is_ok_and(|v| v == "start"))
+}
+
+/// The spans of every view heap made, for the texture code, which has no
+/// heap at hand ([`next_start`]).
+static PLACED_SPANS: Mutex<Vec<std::sync::Weak<Mutex<Spans>>>> = Mutex::new(Vec::new());
+
+/// Where the next texture placed inside `[start, end)` starts, past the
+/// first [`HEAD`] bytes of the one at `start`, over every heap's spans.
+/// `None`: none does (or [`neighbours`] is off).
+pub(crate) fn next_start(start: u64, end: u64) -> Option<u64> {
+    if !neighbours() {
+        return None;
+    }
+    let heaps = PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner());
+    heaps
+        .iter()
+        .filter_map(std::sync::Weak::upgrade)
+        .filter_map(|spans| spans.lock().unwrap_or_else(|e| e.into_inner()).next_start(start, end))
+        .min()
+}
 
 /// Title memory by the placed texture views that describe it: per span of
 /// memory (its start, its end) the title slots holding a view of a
@@ -154,12 +193,44 @@ impl Spans {
         before.into_iter().chain(self.by_start.range(start..end).map(|(at, _)| *at)).collect()
     }
 
+    /// The starts of the spans a view of `[start, end)` cannot be there
+    /// with. By default every span it overlaps at full size. With
+    /// [`neighbours`] only those that start where it starts, within the
+    /// first [`HEAD`] bytes of either: a view that only reaches into the
+    /// address range of an older texture's larger levels says nothing of
+    /// it, since a title that holds a texture's smallest levels alone packs
+    /// the next texture where the larger ones would be.
+    fn clashing(&self, start: u64, end: u64, start_rule: bool) -> Vec<u64> {
+        if start_rule {
+            self.by_start.range(start.saturating_sub(HEAD - 1)..start.saturating_add(HEAD)).map(|(at, _)| *at).collect()
+        } else {
+            self.overlapping(start, end)
+        }
+    }
+
+    /// Where the next texture placed inside `[start, end)` starts, past the
+    /// first [`HEAD`] bytes of the one at `start`: what is there of the
+    /// texture at `start` ends there, whatever its full size.
+    fn next_start(&self, start: u64, end: u64) -> Option<u64> {
+        // A texture of [`HEAD`] bytes or fewer has nothing past its head.
+        let from = start.saturating_add(HEAD);
+        if from >= end {
+            return None;
+        }
+        self.by_start.range(from..end).next().map(|(at, _)| *at)
+    }
+
     /// Slot `index` holds a view of a texture in `[start, end)`. `newer`:
     /// the title wrote it now, so the slots whose views describe that
-    /// memory otherwise are stale: they are returned, and forgotten.
-    /// Otherwise (a draw made the slot from what it held) a view that
-    /// overlaps other spans is left out.
+    /// memory otherwise are stale ([`Spans::clashing`]): they are
+    /// returned, and forgotten. Otherwise (a draw made the slot from what
+    /// it held) a view that clashes with other spans is left out.
     fn note(&mut self, index: u32, start: u64, end: u64, newer: bool) -> Vec<u32> {
+        self.note_by(index, start, end, newer, neighbours())
+    }
+
+    /// [`Spans::note`], with the rule of [`neighbours`] given.
+    fn note_by(&mut self, index: u32, start: u64, end: u64, newer: bool, start_rule: bool) -> Vec<u32> {
         let same = |span: Option<&(u64, std::collections::BTreeSet<u32>)>| span.is_some_and(|s| s.0 == end);
         if self.by_slot.get(&index) == Some(&start) && same(self.by_start.get(&start)) {
             return Vec::new();
@@ -169,7 +240,7 @@ impl Spans {
             return Vec::new();
         }
         let mut stale = Vec::new();
-        for at in self.overlapping(start, end) {
+        for at in self.clashing(start, end, start_rule) {
             if at == start && same(self.by_start.get(&at)) {
                 continue;
             }
@@ -755,7 +826,11 @@ impl HostHeap {
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
-            placed: Mutex::default(),
+            placed: {
+                let placed = std::sync::Arc::<Mutex<Spans>>::default();
+                PLACED_SPANS.lock().unwrap_or_else(|e| e.into_inner()).push(std::sync::Arc::downgrade(&placed));
+                placed
+            },
             slot_kind: Mutex::new(vec![KIND_TEX2D_SRV; if sampler { 0 } else { (count + extra) as usize }]),
             deferred_nulls: Mutex::default(),
         };
@@ -2342,6 +2417,26 @@ fn twin_uav(
     Some(desc)
 }
 
+/// A shader view `desc` of a texture whose levels below `first` lie where
+/// the title placed the next texture (`crate::resource::first_held_level`):
+/// sampling is clamped to `first` and smaller, which hold the texture's own
+/// bytes (the others are uploaded as zeros). In the title's level numbers,
+/// before [`shift_view_levels`].
+fn clamp_view_levels(first: u32, desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC) {
+    if first == 0 {
+        return;
+    }
+    let clamp = |c: &mut f32| *c = c.max(first as f32);
+    // SAFETY: the union member the view's dimension names.
+    unsafe {
+        match desc.ViewDimension {
+            D3D12_SRV_DIMENSION_TEXTURE2D => clamp(&mut desc.Anonymous.Texture2D.ResourceMinLODClamp),
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => clamp(&mut desc.Anonymous.Texture2DArray.ResourceMinLODClamp),
+            _ => {}
+        }
+    }
+}
+
 /// A shader view `desc` of a texture whose host copy leaves out its
 /// `dropped` largest mips (`crate::resource::drop_levels`), made a view of
 /// that host copy: its mips moved down by them.
@@ -2430,6 +2525,7 @@ fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<Kept> {
                     return None;
                 }
                 if let Some(d) = desc.as_mut() {
+                    clamp_view_levels(crate::resource::first_held_level(resource), d);
                     shift_view_levels(crate::resource::dropped(resource), d);
                 }
                 // SAFETY: a live texture and a slot of our heap.
@@ -3077,6 +3173,33 @@ mod tests {
 
     /// A view written over memory that older views describe otherwise
     /// makes those stale; views of the same span are one texture's.
+    /// Under the rule of [`neighbours`], textures packed where an older
+    /// one's larger levels would be are its neighbours: both stay, and the
+    /// older one ends where the next one starts. A view at the same start
+    /// (another texture there) still replaces it.
+    #[test]
+    fn packed_neighbours_stay_and_end_the_one_before() {
+        let mut spans = Spans::default();
+        // Three textures of 0x2c000 bytes, 0x2000 apart (victory-rx580, run 188).
+        assert!(spans.note_by(1, 0x10_0000, 0x10_0000 + 0x2c000, true, true).is_empty());
+        assert!(spans.note_by(2, 0x10_2000, 0x10_2000 + 0x2c000, true, true).is_empty());
+        assert!(spans.note_by(3, 0x10_4000, 0x10_4000 + 0x2c000, true, true).is_empty());
+        assert_eq!(spans.next_start(0x10_0000, 0x10_0000 + 0x2c000), Some(0x10_2000));
+        assert_eq!(spans.next_start(0x10_2000, 0x10_2000 + 0x2c000), Some(0x10_4000));
+        assert_eq!(spans.next_start(0x10_4000, 0x10_4000 + 0x2c000), None);
+        // Textures of a block or less (and empty ranges) have no neighbour.
+        assert_eq!(spans.next_start(0x10_0000, 0x10_0000 + 0x800), None);
+        assert_eq!(spans.next_start(0x10_0000, 0x10_0000 + HEAD), None);
+        assert_eq!(spans.next_start(0x10_0000, 0x10_0000), None);
+        assert_eq!(spans.next_start(u64::MAX - 8, u64::MAX), None);
+        // Within the first block of one: a replacement.
+        assert_eq!(spans.note_by(4, 0x10_2800, 0x10_2800 + 0x1000, true, true), vec![2]);
+        // The old rule: every overlap replaces.
+        let mut old = Spans::default();
+        old.note_by(1, 0x10_0000, 0x10_0000 + 0x2c000, true, false);
+        assert_eq!(old.note_by(2, 0x10_2000, 0x10_2000 + 0x2c000, true, false), vec![1]);
+    }
+
     #[test]
     fn a_newer_view_of_other_memory_makes_the_older_stale() {
         let mut spans = Spans::default();

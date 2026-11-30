@@ -54,6 +54,19 @@ Instead of emulating a console blindly with 40+ manual env vars, **`recomp-nativ
 5. **Next:** (a) keep merge-landed pages out of the next refresh when the title has not written them since the merge (group B); (b) on-demand readback for group A: leave the copy on the card, guard its title pages, and fetch on the first title touch before letting the access run.
 6. **(a) implemented, opt-in** (`VICTORY_RELAY_LANDED_CLEAN=1`, `Shadow::card_merge_relay_run` + `watch::landed`): a copy's relay pieces merge under one hold of its lock; whole pages left identical in title memory and on the CPU side are written together and asked about once under the journal lock, then count as copied for that copy only. Measured on the same scene and binary: CPU→GPU copies 67.9 → 60.1 MB/frame and 345 → 293 ms/frame. The byte cut repeats across runs; the time gain is within run-to-run noise (~35 ms). Keep it opt-in until more comparable runs and a visual check.
 
+### Visual audit of the opening cutscene (2026-11-29)
+A clean 15-minute run was recorded and checked against its log; see [analise-cutscene-rx580.md](analise-cutscene-rx580.md). The worst findings:
+- A ~42 s submission stall, then a device loss, when the cutscene ends.
+- Texture corruption from bindless textures the title fills after upload: 39k re-uploads, and the rechecks stop at 400 frames.
+- Missing textures from the bindless budget, which runs out at ~2 min.
+- Exploded clothing geometry. The suspects are the 3 compute shaders that do not translate.
+- Flat lighting: GI probes are off, and RT draws are dropped.
+- Device methods `0x1c8`/`0x218` are unimplemented.
+- Texture fixes, both opt-in and measured on 2026-11-29:
+  - `VICTORY_HEAP_GUARD=1` guards bindless texture memory, so late title writes re-upload the texture. Stale-texture rechecks drop from 39,001 to 2,171.
+  - `VICTORY_RAM_GATE=local` stops the RAM reserve from refusing VRAM textures while local VRAM is under 85% of budget. Texture refusals drop from 131,989 to 0, with no extra paging.
+  - Faces looked clean with both switches on. A repeatable close-up scene is still needed before either becomes a default.
+
 ### Next Step 2 (P1 — Low-Spec Engine LOD, Shadow & Crowd Hooks in `0x028F_1EA0..0x028F_3D1C`)
 1. Analyze the quality preset initializer function `0x028F_1EA0..0x028F_3D1C` on the local executable (never committing disassembly or strings to git — only verified RVA + byte-signature + numeric float/int overrides in `victory-game`).
 2. Identify float/int fields controlling **LOD distance bias**, **shadow cascade resolution/count**, **pedestrian/vehicle density**, and **volumetric/post quality**, wiring them into `QualityPreset::Potato` and `QualityPreset::Low` to cut draw count (`~5,000` → `< 2,200` draws/frame).

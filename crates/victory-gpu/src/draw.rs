@@ -486,6 +486,12 @@ const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 /// was, and that found it changed (uploaded again), since the start.
 pub(crate) static HEAP_TEXTURES_RECHECKED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
+/// With `VICTORY_HEAP_GUARD=1` (`crate::watch::heap_guard`), since the
+/// start: whole uploads whose memory was guarded (no fingerprint looks
+/// after them), and whole uploads whose memory could not be (looked at by
+/// fingerprint, as before).
+pub(crate) static HEAP_TEXTURES_GUARDED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+
 /// Whether textures picked by index are looked at again after their upload
 /// (`VICTORY_HEAP_RECHECK=0`: no).
 fn heap_recheck() -> bool {
@@ -2640,6 +2646,10 @@ impl State {
             }
             let mut partly = None;
             let mut placed_bytes = None;
+            // Guarded before it is read: a write by the title after this
+            // faults and makes the slot due again, one before it is in what
+            // the upload reads (`crate::watch::guard_texture`).
+            let mut guarded = false;
             if let Some(View::Placed(false, resource, desc)) = heap.handle(index).and_then(crate::descriptor::view) {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let len = crate::resource::placed_stream_bytes(&resource).unwrap_or(1);
@@ -2662,6 +2672,9 @@ impl State {
                         HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
                     }
                     partly = Some(mapped);
+                }
+                if partly.is_none() && crate::watch::heap_guard() {
+                    guarded = crate::watch::guard_texture(address as usize, len as usize);
                 }
             }
             // A texture object the host renders to or writes holds the
@@ -2793,7 +2806,13 @@ impl State {
             done_bytes = done_bytes.saturating_add(bytes);
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
+            if crate::watch::heap_guard() && again.is_none() {
+                HEAP_TEXTURES_GUARDED[usize::from(!guarded)].fetch_add(1, Ordering::Relaxed);
+            }
             match memory {
+                // Whole, uploaded and guarded: the title's next write to it
+                // makes it due again, however late.
+                _ if guarded && again.is_none() => host.texture_slot_done(index, write, None),
                 // Whole and uploaded: looked at again (see above).
                 Some((at, len)) => {
                     let print = crate::texture::fingerprint(at, len);

@@ -1318,11 +1318,12 @@ pub(crate) fn room_for_short() -> bool {
     if percent == 0 {
         return false;
     }
-    if commit_short(50) || ram_short(50) {
+    let video = crate::host::host().and_then(|h| h.video_memory());
+    if commit_short(50) || ram_short(50) && ram_gates(video) {
         COMMIT_SHORT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         return false;
     }
-    match crate::host::host().and_then(|h| h.video_memory()) {
+    match video {
         Some([budget, used, ..]) => used < budget / 100 * percent,
         None => false,
     }
@@ -1609,8 +1610,12 @@ pub(crate) fn room() -> bool {
     let shared_high = video.is_some_and(|[_, _, shared_budget, shared_used]| {
         shared_budget > 0 && u128::from(shared_used) * 100 >= u128::from(shared_budget) * 82
     });
-    if shared_high || (filled >= floor && (commit_short(100) || ram_short(100))) {
+    let commit = filled >= floor && commit_short(100);
+    let ram = filled >= floor && !commit && ram_short(100) && ram_gates(video);
+    if shared_high || commit || ram {
         COMMIT_SHORT[0].fetch_add(1, Relaxed);
+        let why = if shared_high { 0 } else if commit { 1 } else { 2 };
+        ROOM_REFUSED_BY[why].fetch_add(1, Relaxed);
         return false;
     }
     if let Some(limit) = limit {
@@ -1652,6 +1657,44 @@ fn short_of_commit(left: u64, reserve: u64, percent: u64) -> bool {
 
 pub(crate) static COMMIT_SHORT: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Since the start, [`room`]'s refusals by cause: the PC's memory shared
+/// with the card past 82% of its budget, the PC's commit under
+/// `VICTORY_COMMIT_RESERVE_MB`, free physical RAM under
+/// `VICTORY_RAM_RESERVE_MB`.
+pub(crate) static ROOM_REFUSED_BY: [std::sync::atomic::AtomicU64; 3] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Whether little free physical RAM refuses more host copies of textures
+/// picked by index ([`ram_short`]). By default always. With
+/// `VICTORY_RAM_GATE=local` only while the card's own memory in use is past
+/// `VICTORY_RAM_GATE_PERCENT` (85) of its budget: those copies live in the
+/// card's memory, and the PC's only takes them when the card's is full.
+/// Measured 2026-11-29 on a 16 GB PC: every one of 2,269 refusals came with
+/// the card at 67% of its budget, while 93,551 textures were made without
+/// their largest mips and 58,000 waited with no copy at all.
+#[cfg(windows)]
+fn ram_gates(video: Option<[u64; 4]>) -> bool {
+    static LOCAL: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let local = *LOCAL.get_or_init(|| {
+        std::env::var_os("VICTORY_RAM_GATE").is_some_and(|v| v == "local").then(|| {
+            std::env::var("VICTORY_RAM_GATE_PERCENT")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .map_or(85, |p| p.clamp(50, 97))
+        })
+    });
+    match (local, video) {
+        (Some(percent), Some([budget, used, ..])) => card_past(used, budget, percent),
+        _ => true,
+    }
+}
+
+/// Whether `used` bytes are past `percent` of `budget`.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn card_past(used: u64, budget: u64, percent: u64) -> bool {
+    u128::from(used) * 100 >= u128::from(budget) * u128::from(percent)
+}
 
 #[cfg(windows)]
 fn commit_short(percent: u64) -> bool {
@@ -2812,6 +2855,18 @@ pub(crate) fn test_buffer(width: u64) -> This {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn card_past_its_share_of_the_budget() {
+        // The 29/11 run: 4,957 MB of a 7,403 MB budget is 67%.
+        assert!(!card_past(4957 << 20, 7403 << 20, 85));
+        assert!(card_past(6400 << 20, 7403 << 20, 85));
+        assert!(card_past(85, 100, 85));
+        assert!(!card_past(84, 100, 85));
+        // No overflow at the top of the range.
+        assert!(card_past(u64::MAX, u64::MAX, 97));
+    }
+
     #[test]
     fn a_streamed_texture_keeps_the_sharpest_complete_native_chain() {
         assert_eq!(super::first_complete_mip(1, 3, 1024, |_| true), 1);

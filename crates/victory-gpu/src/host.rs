@@ -6602,6 +6602,15 @@ impl Meter {
                     crate::descriptor::host::STALE[3].load(Ordering::Relaxed),
                     crate::descriptor::host::STALE[4].load(Ordering::Relaxed)
                 );
+                if crate::watch::heap_guard() {
+                    let [guarded, unguarded] =
+                        [0, 1].map(|i| crate::draw::HEAP_TEXTURES_GUARDED[i].load(Ordering::Relaxed));
+                    let [same, changed] =
+                        [0, 1].map(|i| crate::draw::HEAP_TEXTURES_RECHECKED[i].load(Ordering::Relaxed));
+                    tracing::info!(
+                        "textures picked by index, guarded (VICTORY_HEAP_GUARD=1), since the start: {guarded} whole uploads                          guarded, {unguarded} not view memory (looked at by fingerprint); fingerprint looks: {same} unchanged,                          {changed} changed"
+                    );
+                }
             }
             #[cfg(feature = "diagnostics")]
             tracing::info!(

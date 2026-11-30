@@ -729,7 +729,8 @@ fn log_memory() {
          {:.0} MB since the start; {} host copies made in all; passes that made none for lack of \
          room: {}, slots refused for it {}, slots made without their largest mips for it {} ({} \
          such host copies, {:.0} MB); with the PC's commit under VICTORY_COMMIT_RESERVE_MB, room \
-         refused {} times, copies without their largest mips refused {} times, {} sweeps with the \
+         refused {} times (by shared memory {}, commit {}, free RAM {}), copies without their \
+         largest mips refused {} times, {} sweeps with the \
          short idle time; the card: {:.0} MB in use of a budget of {:.0} MB, {:.0} MB of the PC's \
          memory shared with it in use",
         census[2],
@@ -750,6 +751,9 @@ fn log_memory() {
         crate::resource::SHORT_MADE[0].load(Relaxed),
         mb(crate::resource::SHORT_MADE[1].load(Relaxed)),
         crate::resource::COMMIT_SHORT[0].load(Relaxed),
+        crate::resource::ROOM_REFUSED_BY[0].load(Relaxed),
+        crate::resource::ROOM_REFUSED_BY[1].load(Relaxed),
+        crate::resource::ROOM_REFUSED_BY[2].load(Relaxed),
         crate::resource::COMMIT_SHORT[1].load(Relaxed),
         crate::resource::COMMIT_SHORT[2].load(Relaxed),
         mb(card[1]),

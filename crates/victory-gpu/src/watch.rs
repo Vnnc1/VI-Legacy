@@ -691,6 +691,38 @@ pub(crate) fn try_serialized<R>(f: impl FnOnce() -> R) -> Option<R> {
     Some(f())
 }
 
+/// Whether textures picked by index are guarded like buffers instead of
+/// looked at again by fingerprint (`VICTORY_HEAP_GUARD=1`; off by default).
+///
+/// The title fills some textures' memory after it writes their views, with
+/// no descriptor write and no runtime call to tell of it. The fingerprint
+/// looks stop 400 frames after the upload: in the 29/11 run, 39,001 such
+/// textures changed after their upload, 65 of them at the last look, and
+/// what changed later stayed wrong on screen (faces, arms, clothes).
+pub(crate) fn heap_guard() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_GUARD").is_some_and(|v| v == "1"))
+}
+
+/// Before a texture picked by index is read for its upload: guards its
+/// memory `[at, at + len)` if it is view memory, so that the title's next
+/// write to it faults, and the fault makes its slot due again
+/// (`crate::descriptor::host::remapped`), however late the write comes. The
+/// asking goes through the journal ([`writes`]), so the copies of buffers
+/// in the same memory still see what was written before. True if the
+/// memory is guarded now; false for memory that is not a view (only
+/// write-watched or plain), which no fault tells of.
+pub(crate) fn guard_texture(at: usize, len: usize) -> bool {
+    if len == 0 || writes(at, at.saturating_add(len), true).is_none() {
+        return false;
+    }
+    let g = guards();
+    let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
+    // Write-watched memory answers the asking too, with no block guarded;
+    // a block left open would miss writes: every block, or none counts.
+    g.protected.range(first..last).count() == last - first
+}
+
 /// Held shared by a read of title memory in place, and alone by the runtime
 /// while it changes what title memory shows.
 ///
@@ -790,8 +822,14 @@ fn install() {
         // (then it is ours again, not read-only for some other reason).
         let mut g = guards();
         if open(&mut g, at, at + 1) {
+            drop(g);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::GuardFaults, 1);
+            // A texture picked by index there changed with no descriptor
+            // written: its slot is looked at again ([`guard_texture`]).
+            if heap_guard() {
+                crate::descriptor::host::remapped(at / BLOCK * BLOCK, BLOCK);
+            }
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         if writable(at) {
@@ -961,6 +999,55 @@ mod tests {
             )
         };
         title_memory_remapped(view, 2 * BLOCK);
+    }
+
+    /// A texture's view memory is guarded whole; the title's write to it
+    /// faults, opens its block, and is in the journal for every copy.
+    /// Memory that is not a view is not guarded.
+    #[test]
+    fn texture_memory_in_views_is_guarded_whole() {
+        use windows_sys::Win32::System::Memory::{
+            CreateFileMappingW, FILE_MAP_WRITE, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile,
+        };
+        // SAFETY: a pagefile section of three blocks, mapped read-write.
+        let view = unsafe {
+            let section = CreateFileMappingW(
+                -1isize as _,
+                std::ptr::null(),
+                PAGE_READWRITE,
+                0,
+                (3 * BLOCK) as u32,
+                std::ptr::null(),
+            );
+            assert!(!section.is_null());
+            MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 3 * BLOCK).Value as usize
+        };
+        assert_ne!(view, 0);
+        // A texture over the second and third blocks.
+        let (at, len) = (view + BLOCK + 256, 2 * BLOCK - 256);
+        assert!(guard_texture(at, len));
+        {
+            let g = guards();
+            assert!(g.protected.contains(&(at / BLOCK)) && g.protected.contains(&(at / BLOCK + 1)));
+        }
+        // The title writes the texture: the block opens, the write lands.
+        // SAFETY: our view.
+        unsafe { ((view + 2 * BLOCK + 8) as *mut u8).write(5) };
+        assert!(!guards().protected.contains(&(view / BLOCK + 2)));
+        let (_, written) = writes(view, view + 3 * BLOCK, true).expect("a view");
+        assert!(written.iter().any(|&(page, _)| page == view / PAGE + 2));
+        // Plain memory is not guarded.
+        let plain = vec![0u8; 2 * BLOCK];
+        assert!(!guard_texture(plain.as_ptr() as usize, BLOCK));
+        assert!(!guard_texture(at, 0));
+        // SAFETY: our view.
+        unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: view as *mut _ }) };
+        title_memory_remapped(view, 3 * BLOCK);
+        JOURNAL
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .written
+            .retain(|&page, _| !(view / PAGE..view / PAGE + 3).contains(&page));
     }
 
     #[test]

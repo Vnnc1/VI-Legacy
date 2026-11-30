@@ -559,10 +559,10 @@ pub(crate) fn making() -> u64 {
 static DROPS: Mutex<Option<HashMap<String, u64>>> = Mutex::new(None);
 
 /// Shader hashes as printed in the pipeline diagnostics.
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 fn parse_skip_hashes(value: &str) -> Vec<String> {
     value
-        .split(',')
+        .split([',', '\n', '\r', ' ', '\t'])
         .map(str::trim)
         .filter(|hash| !hash.is_empty())
         .filter_map(|hash| {
@@ -579,23 +579,46 @@ fn parse_skip_hashes(value: &str) -> Vec<String> {
         .collect()
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
-fn skipped_shader(p: &Pipeline) -> Option<&str> {
+/// The shader hashes whose draws and dispatches are left out, in every
+/// build: `VICTORY_SKIP_PIPELINES=<hash>,...` and the files named by
+/// `VICTORY_SKIP_FILE=<path>[;<path>...]` (one hash a line; `#` starts a
+/// comment). For turning off passes that are wrong or too slow on a card
+/// without a fix yet (the lists of victory-rx580, bymsec, by effect).
+#[cfg(windows)]
+fn skip_hashes() -> &'static [String] {
     static HASHES: OnceLock<Vec<String>> = OnceLock::new();
-    let hashes = HASHES.get_or_init(|| {
-        let value = std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default();
-        parse_skip_hashes(&value)
-    });
+    HASHES.get_or_init(|| {
+        let mut all = parse_skip_hashes(&std::env::var("VICTORY_SKIP_PIPELINES").unwrap_or_default());
+        for path in std::env::var("VICTORY_SKIP_FILE").unwrap_or_default().split(';').map(str::trim).filter(|p| !p.is_empty()) {
+            match std::fs::read_to_string(path) {
+                Ok(text) => {
+                    let lines: String = text.lines().map(|l| l.split('#').next().unwrap_or("")).collect::<Vec<_>>().join("\n");
+                    let found = parse_skip_hashes(&lines);
+                    tracing::info!(path, hashes = found.len(), "shader hashes left out (VICTORY_SKIP_FILE)");
+                    all.extend(found);
+                }
+                Err(error) => tracing::warn!(path, %error, "VICTORY_SKIP_FILE: cannot read"),
+            }
+        }
+        all.sort_unstable();
+        all.dedup();
+        all
+    })
+}
+
+#[cfg(windows)]
+fn skipped_shader(p: &Pipeline) -> Option<&str> {
+    let hashes = skip_hashes();
     if hashes.is_empty() {
         return None;
     }
     p.shaders
         .iter()
-        .find(|shader| hashes.contains(&shader.hash))
+        .find(|shader| hashes.binary_search(&shader.hash).is_ok())
         .map(|shader| shader.hash.as_str())
 }
 
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn is_skipped(this: This) -> bool {
     !this.is_null() && skipped_shader(pipeline(this)).is_some()
 }

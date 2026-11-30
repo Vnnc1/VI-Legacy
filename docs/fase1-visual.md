@@ -86,6 +86,28 @@ lógica de textura aproveitável:
   no VI-Legacy. Confirma nossa correção do `arrange` (o LITE também conta
   páginas "não frescas").
 
+**victory-rx580, `simo-rx580` (atualizado em 29/11)**:
+- Portado: prioridades das threads do jogo (`SetThreadPriority` interceptado
+  no HLE). As 6 threads "idle"/"lowest" do jogo, entre elas o paginador de
+  streaming, sobem para "below normal" (lá as cargas atrasavam 1,1 s em
+  média e até 4,8 s; `VICTORY_TITLE_PRIORITIES=0` desliga);
+  `VICTORY_TITLE_HIGHEST=<-2..1>` rebaixa as threads "highest" (lá
+  travavam um i5 de 6 núcleos por 2-17 s; opcional aqui, o Xeon tem 10
+  núcleos).
+- Portado: listas de pulos na build normal (`VICTORY_SKIP_PIPELINES` e
+  `VICTORY_SKIP_FILE=<arquivo>[;<arquivo>]`, um hash por linha, `#` para
+  comentários). Testado com a lista de Hi-Z deles (26 passes): **pior** que
+  `VICTORY_OCCLUSION_OFF=1` (torso escuro e um triângulo gigante voltam);
+  mantido o `OCCLUSION_OFF`. As listas deles não estão no repositório.
+- Pendente: `VICTORY_MESH_SLOT_MB` (grupos de mesh emulado acima da
+  capacidade do bloco são descartados e modelos somem; lá um desenho pede
+  até 1.248 grupos no porto). Aqui o buffer de vértices já tem 32 MB, mas é
+  o limite da codificação do ID de vértice (2^23 dwords); um shader com
+  256 vértices de 56 dwords cabe ~585 grupos. Aumentar exige mudar a
+  codificação no tradutor e no shader de passagem.
+- Teste: os lançadores de teste precisam de `VICTORY_KEYS` (ex.:
+  `10:Enter,...,100:Enter`) para passar do seletor de conta sozinhos.
+
 ## 3. Refatorações grandes (para decidir)
 
 ### 3.1 Apresentação pelo caminho do próprio jogo (feito)

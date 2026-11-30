@@ -361,6 +361,58 @@ fn refuse(file: &str) {
 
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 
+/// The title's thread priorities, but for the lowest two, which become
+/// "below normal". Six of the title's threads run at "idle", the streaming
+/// pager's among them; on the console they have what the rest of the title
+/// leaves of its cores. A PC's processors are also wanted by other programs
+/// and by our own workers (sixteen when pipelines are made): with every
+/// one of them busy such a thread ran once in four seconds or so, when the
+/// host's scheduler took pity, and the loading that waits for it with it
+/// (run stream-3: loads seen to be done 1.1 s late on average, 4.8 s at
+/// worst). `VICTORY_TITLE_PRIORITIES=0`: as the title sets them.
+/// Ported from victory-rx580 (bymsec, simo-rx580 bfe525a).
+fn title_priority(asked: i32) -> i32 {
+    const IDLE: i32 = -15;
+    const LOWEST: i32 = -2;
+    const BELOW_NORMAL: i32 = -1;
+    match asked {
+        IDLE..=LOWEST => BELOW_NORMAL,
+        other => other,
+    }
+}
+
+/// A title thread that asks for "highest" gets `most` instead.
+fn highest_at(asked: i32, most: i32) -> i32 {
+    const HIGHEST: i32 = 2;
+    if asked == HIGHEST { most } else { asked }
+}
+
+/// `VICTORY_TITLE_HIGHEST=<-2..1>`: the priority the title's "highest"
+/// threads run at (as the title sets them without it). Six or seven of its
+/// job threads are, and they keep polling for jobs: on a processor with six
+/// cores they hold all of them, and the thread that submits (above normal)
+/// and the relay's and list threads (normal), which the frame waits for,
+/// run when the host's scheduler takes pity, every four seconds or so
+/// (2026-11-29, i5-9600K: 22 frozen lines of 32 in four minutes, none of
+/// 30 in the next ones with five of them at -1).
+fn title_highest() -> Option<i32> {
+    static MOST: std::sync::OnceLock<Option<i32>> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        let most = std::env::var("VICTORY_TITLE_HIGHEST").ok()?.trim().parse::<i32>().ok()?;
+        (-2..=1).contains(&most).then_some(most)
+    })
+}
+
+/// [`title_priority`].
+pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
+    static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let as_set = *AS_SET.get_or_init(|| std::env::var_os("VICTORY_TITLE_PRIORITIES").is_some_and(|v| v == "0"));
+    let priority = if as_set { priority } else { title_priority(priority) };
+    let priority = title_highest().map_or(priority, |most| highest_at(priority, most));
+    // SAFETY: the title passes a thread handle.
+    unsafe { windows_sys::Win32::System::Threading::SetThreadPriority(thread, priority) }
+}
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -394,6 +446,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(AddVectoredExceptionHandler),
+            hle_export!(SetThreadPriority),
         ],
     }
 }
@@ -622,6 +675,31 @@ mod host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The title's idle and lowest threads run below normal; the others as
+    /// it sets them.
+    #[test]
+    fn no_title_thread_waits_for_idle_processors() {
+        let given: Vec<i32> = [-15, -2, -1, 0, 1, 2, 15].into_iter().map(title_priority).collect();
+        assert_eq!(given, [-1, -1, -1, 0, 1, 2, 15]);
+        use windows_sys::Win32::System::Threading::{GetCurrentThread, GetThreadPriority};
+        std::thread::spawn(|| {
+            // SAFETY: plain calls on this thread.
+            let thread = unsafe { GetCurrentThread() };
+            assert_eq!(SetThreadPriority(thread, -15), 1);
+            // SAFETY: as above.
+            assert_eq!(unsafe { GetThreadPriority(thread) }, -1);
+        })
+        .join()
+        .unwrap();
+    }
+
+    #[test]
+    fn only_the_highest_title_threads_are_lowered() {
+        let given: Vec<i32> = [-15, -1, 0, 1, 2, 15].into_iter().map(|p| highest_at(p, -1)).collect();
+        assert_eq!(given, [-15, -1, 0, 1, -1, 15]);
+    }
+
 
     #[test]
     fn title_images_report_their_original_path() {

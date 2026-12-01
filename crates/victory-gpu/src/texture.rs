@@ -71,6 +71,21 @@ struct Last {
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
+    /// A guarded write after a partial upload still needs to be sampled.
+    partial_written: bool,
+}
+
+impl Last {
+    fn read_partial(&mut self, frame: u64) -> bool {
+        if let Some(previous) = self.partial
+            && (previous == frame || (!self.partial_written && frame.saturating_sub(previous) < 30))
+        {
+            return false;
+        }
+        self.partial = Some(frame);
+        self.partial_written = false;
+        true
+    }
 }
 
 // SAFETY: the staging mapping is written only at submission, under
@@ -334,6 +349,11 @@ pub(crate) static UNLOCKED: [std::sync::atomic::AtomicU64; 2] = [const { std::sy
 /// its own time a frame beside 1,100-1,800 ms of "textures"): it waits.
 /// These say for what.
 pub(crate) static REFRESH_WAITS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// Cumulative elapsed microseconds and source bytes, for all refreshes and the large BC subset.
+#[cfg(feature = "diagnostics")]
+pub(crate) static REFRESH_VOLUME: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
 /// `f`'s result, its time added to [`REFRESH_WAITS`]' place `slot`.
 fn waited<T>(slot: usize, f: impl FnOnce() -> T) -> T {
@@ -856,7 +876,20 @@ impl Staging {
     fn refresh_now(&self) -> usize {
         let whole = std::time::Instant::now();
         let read = self.refresh_timed();
-        REFRESH_WAITS[3].fetch_add(whole.elapsed().as_micros() as u64, std::sync::atomic::Ordering::Relaxed);
+        let us = whole.elapsed().as_micros() as u64;
+        use std::sync::atomic::Ordering::Relaxed;
+        REFRESH_WAITS[3].fetch_add(us, Relaxed);
+        #[cfg(feature = "diagnostics")]
+        {
+            REFRESH_VOLUME[0].fetch_add(us, Relaxed);
+            REFRESH_VOLUME[1].fetch_add(read as u64, Relaxed);
+            let d = &self.layout.desc;
+            if d.dimension == victory_formats::texture::Dimension::Tex2d
+                && d.block == 4 && d.width.max(d.height) >= 4096 {
+                REFRESH_VOLUME[2].fetch_add(us, Relaxed);
+                REFRESH_VOLUME[3].fetch_add(read as u64, Relaxed);
+            }
+        }
         read
     }
 
@@ -896,9 +929,12 @@ impl Staging {
         {
             const HASH_EVERY: u64 = 8;
             let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
+            if !unwritten && last.partial.is_some() && crate::preload::enabled() {
+                last.partial_written = true;
+            }
             last.asked = now;
             let turn = crate::frame::current().wrapping_add((start >> 16) as u64).is_multiple_of(HASH_EVERY);
-            if unwritten && !turn {
+            if unwritten && !turn && !last.partial_written {
                 return 0;
             }
         }
@@ -912,26 +948,24 @@ impl Staging {
             // Not waited for: while the runtime remaps title memory the
             // texture is read through the kernel instead, whole or not at
             // all (`no_wait`).
-            let Some(mapped) = crate::watch::title_memory_reading_now() else {
+            let Some(mapped) = crate::watch::texture_reading(start, size, false) else {
                 return self.refresh_unlocked(last, size);
             };
             mapped
         } else {
-            waited(2, crate::watch::title_memory_reading)
+            waited(2, || crate::watch::title_memory_reading_in(start, size))
         };
         if !committed(self.memory, size) {
             // Partly mapped: a streamed texture with only some mips' pages
             // there, the usual state while it streams in. Read through the
             // copy, which stands unmapped pages (zeros), and upload what
             // is there; nothing at all mapped changes nothing.
-            // shortcut: read again at most every 30 frames (reading around
-            // unmapped pages is slow, and nothing tells us when pages
-            // arrive): a mip that streams in shows up to 30 frames late.
+            // Probe idle ranges infrequently. A guarded write during preload
+            // can supply a missing mip before the next periodic probe.
             let frame = crate::frame::current();
-            if last.partial.is_some_and(|at| frame < at + 30) {
+            if !last.read_partial(frame) {
                 return 0;
             }
-            last.partial = Some(frame);
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
@@ -954,6 +988,8 @@ impl Staging {
             let _ = changed;
             return size;
         }
+        last.partial = None;
+        last.partial_written = false;
         if through_copy() {
             return with_title(self.memory, size, |tiled| {
                 let hash = blake3::hash(tiled);
@@ -1224,16 +1260,16 @@ fn committed_by_query(at: *const u8, len: usize) -> bool {
 /// How many bytes of `[at, at + len)` are committed memory: all of a
 /// texture that is there, some of one streaming in (its smaller mips lie
 /// at the start of its memory, and their pages are mapped first), none of
-/// one not there. With neither the first nor the last page committed the
-/// answer is none without a look at the pages between (two queries for the
-/// slots whose texture is away, which are asked again and again).
+/// one not there. If both ends are missing, the XMem view index distinguishes
+/// an interior mip from the common case of a slot still waiting for its pages.
 pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
     if len == 0 {
         return 0;
     }
     let start = at as usize;
     let end = start.saturating_add(len);
-    if !committed(at, 1) && !committed((end - 1) as *const u8, 1) {
+    if !committed(at, 1) && !committed((end - 1) as *const u8, 1)
+        && !crate::inplace::view_starts_in(start..end) {
         return 0;
     }
     mapped_blocks(start, end)
@@ -1390,6 +1426,20 @@ mod title_memory_tests {
     use super::with_title;
 
     #[test]
+    fn a_write_after_a_partial_upload_survives_until_the_next_frame() {
+        let mut last = super::Last::default();
+        assert!(last.read_partial(10));
+        assert!(!last.read_partial(11));
+        last.partial_written = true;
+        assert!(last.read_partial(12));
+        last.partial_written = true;
+        assert!(!last.read_partial(12));
+        assert!(last.read_partial(13));
+        assert!(!last.read_partial(42));
+        assert!(last.read_partial(43));
+    }
+
+    #[test]
     fn material_probe_finds_a_resident_middle_block() {
         use windows_sys::Win32::System::Memory::*;
         const BLOCK: usize = 64 << 10;
@@ -1399,8 +1449,17 @@ mod title_memory_tests {
             assert!(!base.is_null());
             assert_eq!(VirtualAlloc(base.add(BLOCK).cast(), BLOCK, MEM_COMMIT, PAGE_READWRITE), base.add(BLOCK).cast());
             let counted = super::material_mapped_bytes(base as u64, 3 * BLOCK);
+            // The staged material and the ordinary indexed-texture pass must
+            // agree once XMem has announced the middle view.
+            crate::inplace::title_memory_view(base.add(BLOCK) as usize, BLOCK, 0, 0);
+            let indexed = super::mapped_bytes(base, 3 * BLOCK);
+            crate::inplace::views_gone(base.add(BLOCK) as usize, BLOCK);
+            assert_ne!(VirtualFree(base.add(BLOCK).cast(), BLOCK, MEM_DECOMMIT), 0);
+            let gone = super::mapped_bytes(base, 3 * BLOCK);
             VirtualFree(base.cast(), 0, MEM_RELEASE);
             assert_eq!(counted, BLOCK as u64);
+            assert_eq!(indexed, counted);
+            assert_eq!(gone, 0);
         }
     }
 

@@ -51,6 +51,9 @@ struct Trace {
     pages: HashMap<u64, [u64; 4]>,
     /// Pages the runtime's copies touched, to guard again after the copy.
     rearm: Vec<(usize, u64)>,
+    /// The title's first touches by the instruction that made them and
+    /// whether it wrote (since the last line).
+    title_access: HashMap<(usize, bool), u64>,
 }
 
 static TRACE: LazyLock<Option<Mutex<Trace>>> = LazyLock::new(|| {
@@ -243,7 +246,9 @@ fn stack(context: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> S
 /// and returns true (the system already took the guard off, so the access
 /// passes when run again). Also asked by `plaincopy`'s handler, which may
 /// stand before ours.
-pub(crate) fn claim(at: usize, context: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> bool {
+/// `write`: the access was a write (the exception's first parameter is 1);
+/// a read or an execution otherwise.
+pub(crate) fn claim(at: usize, write: bool, context: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> bool {
     let page = at / KPAGE;
     let Some(mut t) = trace() else { return false };
     let Some(id) = t.armed.remove(&page) else {
@@ -252,9 +257,20 @@ pub(crate) fn claim(at: usize, context: &windows_sys::Win32::System::Diagnostics
     let runtime = crate::plaincopy::guarded_sites().contains(&(context.Rip as usize));
     if runtime {
         t.rearm.push((page, id));
+        let reader = match READER.with(|r| r.get()) {
+            Some((r, _)) if r == id => SAME,
+            Some((_, true)) => OTHER_CARD,
+            Some((_, false)) => OTHER_PC,
+            None => UNTAGGED,
+        };
+        RUNTIME_BY_READER[reader].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
     let class = crate::spaces::class_now(page * KPAGE);
     TOUCHED_BY_CLASS[class][usize::from(runtime)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if !runtime {
+        TITLE_BY_ACCESS[class][usize::from(write)].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        *t.title_access.entry((context.Rip as usize, write)).or_default() += 1;
+    }
     *t.touches.entry((id, runtime, stack(context))).or_default() += 1;
     t.pages.entry(id).or_default()[if runtime { BY_RUNTIME } else { BY_TITLE }] += 1;
     true
@@ -273,7 +289,7 @@ fn install() {
             return EXCEPTION_CONTINUE_SEARCH;
         }
         // Not ours: the title's own guard pages go to its handlers.
-        if claim(r.ExceptionInformation[1], context) {
+        if claim(r.ExceptionInformation[1], r.ExceptionInformation[0] == 1, context) {
             EXCEPTION_CONTINUE_EXECUTION
         } else {
             EXCEPTION_CONTINUE_SEARCH
@@ -326,6 +342,39 @@ static ARMED_BY_CLASS: [std::sync::atomic::AtomicU64; crate::spaces::CLASSES] =
     [const { std::sync::atomic::AtomicU64::new(0) }; crate::spaces::CLASSES];
 static TOUCHED_BY_CLASS: [[std::sync::atomic::AtomicU64; 2]; crate::spaces::CLASSES] =
     [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; crate::spaces::CLASSES];
+/// The title's first touches by class, read (0) and write (1): only a read
+/// needs what the card wrote to be in title memory.
+static TITLE_BY_ACCESS: [[std::sync::atomic::AtomicU64; 2]; crate::spaces::CLASSES] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 2] }; crate::spaces::CLASSES];
+
+/// Who the runtime's touching copy is for: the copy whose landing armed the
+/// page (`SAME`), another copy in the card's memory (`OTHER_CARD`), another
+/// copy in PC memory (`OTHER_PC`), or a read not tagged with [`reading_as`]
+/// (`UNTAGGED`: textures, constants, the landing's own read).
+const SAME: usize = 0;
+const OTHER_CARD: usize = 1;
+const OTHER_PC: usize = 2;
+const UNTAGGED: usize = 3;
+static RUNTIME_BY_READER: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+thread_local! {
+    /// The copy the runtime reads title memory for on this thread: (id, in
+    /// the card's memory), or none.
+    static READER: std::cell::Cell<Option<(u64, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// Runs `f`, a runtime read of title memory for copy `id`, tagged so that a
+/// touch it makes tells whether the copy that landed the page reads it again
+/// or another copy of the same memory does.
+pub(crate) fn reading_as<R>(id: u64, card: bool, f: impl FnOnce() -> R) -> R {
+    if !on() {
+        return f();
+    }
+    let old = READER.with(|r| r.replace(Some((id, card))));
+    let out = f();
+    READER.with(|r| r.set(old));
+    out
+}
 
 pub(super) fn log(frames: f64) {
     if on() {
@@ -333,17 +382,27 @@ pub(super) fn log(frames: f64) {
         let parts: Vec<String> = (0..crate::spaces::CLASSES)
             .map(|c| {
                 format!(
-                    "{} armed {:.1} title {:.2} runtime {:.1}",
+                    "{} armed {:.1} title {:.2} (read {:.2} write {:.2}) runtime {:.1}",
                     crate::spaces::NAMES[c],
                     ARMED_BY_CLASS[c].swap(0, Relaxed) as f64 / frames,
                     TOUCHED_BY_CLASS[c][0].swap(0, Relaxed) as f64 / frames,
+                    TITLE_BY_ACCESS[c][0].swap(0, Relaxed) as f64 / frames,
+                    TITLE_BY_ACCESS[c][1].swap(0, Relaxed) as f64 / frames,
                     TOUCHED_BY_CLASS[c][1].swap(0, Relaxed) as f64 / frames,
                 )
             })
             .collect();
         tracing::info!("readback touch by space (pages/frame): {}", parts.join("; "));
+        let r: Vec<f64> = RUNTIME_BY_READER.iter().map(|c| c.swap(0, Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "readback runtime touches by reader (pages/frame): same copy {:.1}, other card copy {:.1}, other PC copy {:.1}, untagged {:.1}",
+            r[SAME],
+            r[OTHER_CARD],
+            r[OTHER_PC],
+            r[UNTAGGED]
+        );
     }
-    let (touches, pages) = {
+    let (touches, pages, access) = {
         let Some(mut t) = trace() else { return };
         // Pages whose guard something else took off: not untouched, lost.
         let armed: Vec<(usize, u64)> = t.armed.iter().map(|(&p, &id)| (p, id)).collect();
@@ -376,8 +435,23 @@ pub(super) fn log(frames: f64) {
         );
         let touches: Vec<_> = std::mem::take(&mut t.touches).into_iter().collect();
         let pages: Vec<_> = std::mem::take(&mut t.pages).into_iter().collect();
-        (touches, pages)
+        let access: Vec<_> = std::mem::take(&mut t.title_access).into_iter().collect();
+        (touches, pages, access)
     };
+    let (touches, pages, access) = (touches, pages, access);
+    {
+        // Resolved after the lock is let go (module lookups take the loader's).
+        let mut rows = access;
+        rows.sort_unstable_by_key(|&((rip, write), n)| (std::cmp::Reverse(n), rip, write));
+        for ((rip, write), n) in rows.into_iter().take(16) {
+            tracing::info!(
+                "readback title access code={} {} touches/frame={:.2}",
+                code_at(rip),
+                if write { "write" } else { "read" },
+                n as f64 / frames
+            );
+        }
+    }
     let mut pages = pages;
     pages.sort_unstable_by_key(|&(id, counts)| (std::cmp::Reverse(counts[ARMED]), id));
     for &(id, counts) in pages.iter().take(16) {

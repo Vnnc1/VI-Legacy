@@ -19,6 +19,14 @@ pub struct BuildOffsets {
     pub upscaler_picker_rva: u32,
     /// Instruction setting `[rcx + 0x90] = <f32>` internal render scale on Series S.
     pub series_s_render_scale_rva: u32,
+    /// Reads of the volumetric raymarch and lighting qualities at their native setters.
+    pub volumetric_quality_rvas: [u32; 2],
+    /// Scalar world LOD load and the title's read-only 0.25f constant.
+    pub world_lod_load_rva: u32,
+    pub quarter_scalar_rva: u32,
+    /// Reference and resolution tiers in the native shadow-map size selector.
+    pub shadow_table_ref_rva: u32,
+    pub shadow_table_rva: u32,
     /// Loop condition in the 30-second hang watchdog thread.
     pub watchdog_loop_rva: u32,
     /// `monitorx` / `mwaitx` sites in the polled worker wait loop.
@@ -44,6 +52,11 @@ pub const SERIES_BUILD: KnownBuild = KnownBuild {
     offsets: BuildOffsets {
         upscaler_picker_rva: 0x007E_93F0,
         series_s_render_scale_rva: 0x028F_1E78,
+        volumetric_quality_rvas: [0x0224_36C7, 0x0224_36D5],
+        world_lod_load_rva: 0x0224_360A,
+        quarter_scalar_rva: 0x0615_9CA4,
+        shadow_table_ref_rva: 0x01CE_8BC3,
+        shadow_table_rva: 0x063D_EFF8,
         watchdog_loop_rva: 0x0221_5AB8,
         wait_monitor_rva: 0x04FB_0BD7,
         wait_mwait_rva: 0x04FB_0C00,

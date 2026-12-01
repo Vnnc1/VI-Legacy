@@ -19,6 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
 pub(crate) mod display;
+mod buffer_heaps;
 #[cfg(feature = "diagnostics")]
 mod copy_trace;
 
@@ -45,6 +46,7 @@ const RTV_RING: u32 = 1024;
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
+    buffer_heaps: buffer_heaps::BufferHeaps,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
@@ -785,6 +787,7 @@ fn create() -> windows::core::Result<Host> {
             .ok();
         tracing::info!("host D3D12 device ready");
         Ok(Host {
+            buffer_heaps: buffer_heaps::BufferHeaps::default(),
             device,
             queue,
             fence,
@@ -1402,6 +1405,28 @@ pub(crate) fn dred_on() -> bool {
 /// budget buffers, a run late).
 static MESH_GROUPS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
+/// **Measurement only, not safe to play** (`VICTORY_LAZY_READBACK=ceiling`;
+/// off by default): the relay neither fetches nor lands what shaders wrote
+/// into memory the title reserved write-combined (`crate::spaces`). On the
+/// RX 580 that is 99.5% of the bytes coming back, and the title's code
+/// first-touched those pages only to write them (01/12, 33 pages a frame,
+/// 0 reads). With it the frame shows what landing that class costs; title
+/// memory there keeps older bytes, so a read of it (ours or the title's)
+/// sees stale data. The real design fetches a page on its first access.
+pub(crate) fn lazy_ceiling() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("VICTORY_LAZY_READBACK").is_ok_and(|v| v == "ceiling");
+        if on {
+            tracing::warn!("VICTORY_LAZY_READBACK=ceiling: write-combined shader writes are not landed (measurement only)");
+        }
+        on
+    })
+}
+
+/// Bytes of pieces [`lazy_ceiling`] left on the card, since the last frame line.
+pub(crate) static LAZY_SKIPPED: AtomicU64 = AtomicU64::new(0);
+
 /// Whether each list of a submission runs and is timed on its own, slow
 /// ones logged with their commands (`VICTORY_GPU_TIMING`, diagnostics
 /// builds; the commands are noted with `VICTORY_D3D12_DRED` on).
@@ -1818,7 +1843,7 @@ enum Step {
     /// Brings a range (address, bytes) of a buffer's host copy up to date:
     /// once per submission, whichever lists ask, until a `Copy` or `Run`
     /// intervenes.
-    Refresh(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
+    Refresh(crate::shadow::RecordedRefresh, usize, usize),
     /// Work that may write title memory.
     Run(Box<dyn Fn() + Send>),
     /// Work that writes host memory only.
@@ -2492,7 +2517,7 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
             {
                 match spans.iter_mut().find(|s| Arc::ptr_eq(&s.0, shadow)) {
                     Some(s) => (s.1, s.2) = (s.1.min(*address), s.2.max(*address + *len)),
-                    None => spans.push((shadow.clone(), *address, *address + *len)),
+                    None => spans.push((Arc::clone(shadow), *address, *address + *len)),
                 }
             }
         }
@@ -2904,6 +2929,13 @@ fn late_line(frames: f64) {
             r[3] / 1000.0,
             r[4] / 1000.0,
         );
+        if lazy_ceiling() {
+            tracing::info!(
+                "the relay left on the card per frame (VICTORY_LAZY_READBACK=ceiling): {:.2} MB of write-combined pieces not fetched nor landed",
+                LAZY_SKIPPED.swap(0, Ordering::Relaxed) as f64 / frames / 1e6
+            );
+        }
+        crate::lazy::frame(frames);
     }
     if late_exact() {
         let [pages, runs, bytes] = crate::shadow::merged_stats().map(|n| n as f64 / frames);
@@ -3153,6 +3185,15 @@ impl Host {
     pub(crate) fn mesh_shaders(&self) -> bool {
         static MESH: OnceLock<bool> = OnceLock::new();
         *MESH.get_or_init(|| {
+            // `VICTORY_HOST_MESH=0` (diagnostics builds): the host's mesh
+            // shaders go unused and every mesh pipeline is emulated, as on a
+            // card without them, so the emulation runs on WARP with the
+            // validation layer (it reports SM 6.6 and mesh shaders through
+            // the Agility SDK).
+            if cfg!(feature = "diagnostics") && std::env::var_os("VICTORY_HOST_MESH").is_some_and(|v| v == "0") {
+                tracing::info!("host mesh shaders left unused (VICTORY_HOST_MESH=0): mesh pipelines are emulated");
+                return false;
+            }
             let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS7::default();
             let mut model = D3D12_FEATURE_DATA_SHADER_MODEL {
                 HighestShaderModel: D3D_SHADER_MODEL_6_6,
@@ -3505,12 +3546,15 @@ impl Host {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     for (shadow, ranges) in &dirty {
-                        let Some((staging, before, size)) = shadow.card_sides() else {
+                        let Some((before, size)) = shadow.card_hash_state() else {
                             continue;
                         };
-                        for &(a, b) in ranges {
-                            list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
-                            crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
+                        if !ranges.is_empty() {
+                            let staging = &shadow.card_mapping().0;
+                            for &(a, b) in ranges {
+                                list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                                crate::shadow::CARD_STATS[0].fetch_add((b - a) as u64, Ordering::Relaxed);
+                            }
                         }
                         crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
                         let Some(before) = before else {
@@ -3577,7 +3621,7 @@ impl Host {
                     _ => spans.push((from, to)),
                 }
             }
-            let twin = shadow.card_sides().is_some_and(|(_, before, _)| before.is_some());
+            let twin = shadow.card_hash_state().is_some_and(|(before, _)| before.is_some());
             for (from, to) in spans {
                 let Some(span) = shadow.card_span(from, to) else {
                     continue;
@@ -3622,7 +3666,7 @@ impl Host {
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
                     for r in plan.ranges.iter().filter(|r| r.compared) {
-                        let Some((_, Some(before), size)) = r.shadow.card_sides() else {
+                        let Some((Some(before), size)) = r.shadow.card_hash_state() else {
                             continue;
                         };
                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
@@ -3734,12 +3778,34 @@ impl Host {
                             continue;
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                        if lo < hi && lazy_ceiling() && {
+                            let start = r.shadow.span().0 as usize;
+                            crate::spaces::class_of(start + lo, hi - lo) == crate::spaces::WRITE_COMBINED
+                        } {
+                            LAZY_SKIPPED.fetch_add((hi - lo) as u64, Ordering::Relaxed);
+                            continue;
+                        }
+                        // Readback on demand: a piece only the copy itself
+                        // reads back stays on the card.
+                        if lo < hi && !seen.contains(&(copy, lo, hi)) && crate::lazy::keep(&r.shadow, lo, hi) {
+                            seen.insert((copy, lo, hi));
+                            continue;
+                        }
                         if lo < hi && seen.insert((copy, lo, hi)) {
                             pieces.push((r.shadow.clone(), lo, hi, total));
                             total += (hi - lo) as u64;
                         }
                     }
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+                }
+            }
+            // Pieces left on the card that something else has touched since:
+            // fetched and landed now, behind everything sent so far.
+            for (shadow, lo, hi) in crate::lazy::take_fetches() {
+                let copy = std::sync::Arc::as_ptr(&shadow) as usize;
+                if lo < hi && seen.insert((copy, lo, hi)) {
+                    pieces.push((shadow, lo, hi, total));
+                    total += (hi - lo) as u64;
                 }
             }
         }
@@ -3821,7 +3887,11 @@ impl Host {
                     (*lo, unsafe { std::slice::from_raw_parts((data + *at as usize) as *const u8, hi - lo) })
                 })
                 .collect();
-            let landed = shadow.card_merge_relay_run(&run, after, &mut title);
+            // The copy's own reads and writes of its pieces' guarded pages.
+            let landed = crate::lazy::reading_as(shadow.id(), || shadow.card_merge_relay_run(&run, after, &mut title));
+            for &(lo, gpu) in &run {
+                crate::lazy::landed(shadow, lo, lo + gpu.len());
+            }
             for (&(lo, gpu), landed) in run.iter().zip(landed) {
                 written += landed;
                 #[cfg(feature = "diagnostics")]
@@ -5649,7 +5719,7 @@ impl HostList {
             }
             deferred
                 .copies
-                .push(Step::Refresh(shadow.clone(), address, len));
+                .push(Step::Refresh(crate::shadow::RecordedRefresh::new(shadow), address, len));
         }
     }
 
@@ -6408,7 +6478,10 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     let mut done = 0;
     // SAFETY: the destination is mapped writable memory of `len` bytes; the
     // kernel checks the source.
-    unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) != 0 }
+    let rpm = |done: &mut usize| unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, done) != 0 };
+    // The kernel's read fails on a page readback on demand guards: those
+    // pieces are touched (shared from now on) and unguarded, then read again.
+    rpm(&mut done) || (crate::lazy::disarm(src as usize, len) && rpm(&mut done))
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]
@@ -6485,6 +6558,7 @@ impl Host {
     /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
     /// in the state copies into it need.
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
@@ -6516,7 +6590,11 @@ impl Host {
             )
         };
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::scene::allocated("readback", size);
+                buffer
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no read-back buffer");
                 None
@@ -6524,6 +6602,7 @@ impl Host {
         }
     }
 
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
@@ -6564,6 +6643,8 @@ impl Host {
         };
         match made {
             Ok(()) => {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::scene::allocated("upload", size);
                 note_alloc_ok();
                 Some((buffer?, data.cast()))
             }
@@ -6729,6 +6810,12 @@ impl Meter {
         {
             let [own, asking, still, all] =
                 [0, 1, 2, 3].map(|i| crate::texture::REFRESH_WAITS[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+            #[cfg(feature = "diagnostics")]
+            if crate::preload::enabled() {
+                let crossing = crate::watch::CROSSING_READS_DURING_REMAP.swap(0, Ordering::Relaxed);
+                let reads = crossing + crate::watch::SINGLE_BANK_READS_DURING_REMAP.swap(0, Ordering::Relaxed);
+                tracing::info!(reads, crossing, frames, "texture reads admitted during disjoint page remaps");
+            }
             if all >= 1.0 {
                 tracing::info!(
                     "texture refreshes per frame, all threads: {all:.1} ms, of them {own:.1} ms waiting for a texture another thread \
@@ -7151,6 +7238,7 @@ impl Host {
     /// it is fast too) and shaders read and write: for host copies of title
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
@@ -7177,6 +7265,15 @@ impl Host {
         let mut buffer: Option<ID3D12Resource> = None;
         let mut data = std::ptr::null_mut();
         // SAFETY: plain creation and mapping of a CPU-visible buffer.
+        if buffer_heaps::enabled()
+            && let Some(placed) = self.buffer_heaps.place(&self.device, &heap, &desc)
+            && unsafe { placed.Map(0, None, Some(&mut data)) }.is_ok()
+        {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::scene::allocated("shared_placed", size);
+            note_alloc_ok();
+            return Some((placed, data.cast()));
+        }
         let made = unsafe {
             self.device
                 .CreateCommittedResource(
@@ -7194,6 +7291,8 @@ impl Host {
         };
         match made {
             Ok(()) => {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::scene::allocated("shared", size);
                 note_alloc_ok();
                 Some((buffer?, data.cast()))
             }
@@ -7207,6 +7306,7 @@ impl Host {
 
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
+    #[cfg_attr(feature = "diagnostics", track_caller)]
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
@@ -7230,6 +7330,14 @@ impl Host {
         };
         let mut buffer: Option<ID3D12Resource> = None;
         // SAFETY: plain creation of a device-local buffer.
+        if buffer_heaps::enabled()
+            && let Some(placed) = self.buffer_heaps.place(&self.device, &heap, &desc)
+        {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::scene::allocated("uav_placed", size);
+            note_alloc_ok();
+            return Some(placed);
+        }
         let made = unsafe {
             self.device.CreateCommittedResource(
                 &heap,
@@ -7242,6 +7350,8 @@ impl Host {
         };
         match made {
             Ok(()) => {
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::scene::allocated("uav", size);
                 note_alloc_ok();
                 buffer
             }

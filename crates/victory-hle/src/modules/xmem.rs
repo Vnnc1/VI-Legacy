@@ -357,6 +357,9 @@ const PAGE: usize = 64 << 10;
 struct Section {
     handle: HANDLE,
     size: usize,
+    // Keep the data file open until every alias is gone. Windows deletes it
+    // on close, including when a supervised game is stopped.
+    file: Option<std::fs::File>,
     committed: Box<[AtomicU64]>,
     /// Pages that ever held anything: mapped in a view of the title's (it
     /// may have written them) or written by the runtime (DirectStorage).
@@ -366,13 +369,28 @@ struct Section {
 }
 
 impl Section {
-    fn new(handle: HANDLE, pages: usize) -> Section {
-        Section {
+    fn open(pages: usize, sec_commit: bool, file: Option<std::fs::File>) -> std::io::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+        let bytes = pages * PAGE;
+        let attributes = match (&file, sec_commit) {
+            (Some(_), _) => 0,
+            (None, true) => SEC_COMMIT,
+            (None, false) => SEC_RESERVE,
+        };
+        // SAFETY: the supplied file stays open for the section's lifetime.
+        let handle = unsafe {
+            CreateFileMappingW(file.as_ref().map_or(INVALID_HANDLE_VALUE, |f| f.as_raw_handle()),
+                std::ptr::null(), PAGE_READWRITE | attributes, (bytes as u64 >> 32) as u32,
+                bytes as u32, std::ptr::null())
+        };
+        if handle.is_null() { return Err(std::io::Error::last_os_error()); }
+        Ok(Section {
             handle,
-            size: pages * PAGE,
+            size: bytes,
+            file,
             committed: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             filled: (0..pages.div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
-        }
+        })
     }
 
     fn any_filled(&self, index: usize) -> bool {
@@ -504,24 +522,34 @@ fn allocate_physical(n: usize, per: Option<usize>, out: &mut [usize]) -> Option<
         // `ID3D12Device3::OpenExistingHeapFromFileMapping` can open it zero-copy
         // on RX 580 / Windows 10 without needing `ID3D12Device13`.
         let sec_commit = on_wine() || (port_on() && (128 * MIB..=256 * MIB).contains(&bytes));
-        // SAFETY: plain section creation.
-        let handle = unsafe {
-            CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                std::ptr::null(),
-                PAGE_READWRITE | if sec_commit { SEC_COMMIT } else { SEC_RESERVE },
-                (bytes as u64 >> 32) as u32,
-                bytes as u32,
-                std::ptr::null(),
-            )
+        let disk_pool = (!sec_commit && bytes >= 512 * MIB)
+            .then(|| std::env::var("VICTORY_XMEM_DISK_POOL").ok()).flatten();
+        let pool_dir = match disk_pool.as_deref() {
+            Some("1") => Some((std::env::var_os("VICTORY_CACHE_DIR").map(std::path::PathBuf::from)
+                .unwrap_or_else(std::env::temp_dir), 4 << 30)),
+            Some("temp") => Some((std::env::temp_dir(), 16 << 30)),
+            _ => None,
         };
-        if handle.is_null() {
-            let error = std::io::Error::last_os_error();
-            tracing::warn!(n, made = sections.len(), %error, "XMemAllocatePhysicalPages failed");
-            return None;
+        let section = if let Some((dir, reserve)) = pool_dir {
+            pool_file(&dir, bytes, reserve)
+                .and_then(|file| Section::open(pages_here, false, Some(file)))
+                .inspect_err(|error| tracing::warn!(bytes, %error, "disk page pool unavailable; using pagefile-backed pages"))
+                .ok()
+        } else { None };
+        let section = match section.map_or_else(|| Section::open(pages_here, sec_commit, None), Ok) {
+            Ok(section) => section,
+            Err(error) => {
+                tracing::warn!(n, made = sections.len(), %error, "XMemAllocatePhysicalPages failed");
+                return None;
+            }
+        };
+        victory_gpu::title_memory_section(section.handle as usize, bytes as u64, sec_commit);
+        if section.file.is_some() { tracing::info!(bytes, "physical page pool backed by a local data file"); }
+        let section = Arc::new(section);
+        if section.file.is_some() && std::env::var_os("VICTORY_XMEM_WRITEBACK").is_some_and(|v| v == "1") {
+            start_pool_writeback(&section);
         }
-        victory_gpu::title_memory_section(handle as usize, bytes as u64, sec_commit);
-        sections.push((Arc::new(Section::new(handle, pages_here)), pages_here));
+        sections.push((section, pages_here));
         left -= pages_here;
     }
     let made = sections.len();
@@ -556,6 +584,87 @@ fn section_pages() -> Option<usize> {
         }
         pages
     })
+}
+
+fn pool_file(dir: &std::path::Path, bytes: usize, reserve: u64) -> std::io::Result<std::fs::File> {
+    use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_DELETE_ON_CLOSE, GetDiskFreeSpaceExW};
+    // Serialize free-space checks and extensions for concurrent title allocations.
+    static CREATE: Mutex<u64> = Mutex::new(0);
+    let mut id = CREATE.lock().unwrap_or_else(|e| e.into_inner());
+    let wide: Vec<u16> = dir.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut free = 0;
+    // SAFETY: a terminated directory path and a writable byte count.
+    if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut free, std::ptr::null_mut(), std::ptr::null_mut()) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if free < (bytes as u64).saturating_add(reserve) {
+        return Err(std::io::Error::new(std::io::ErrorKind::StorageFull, "insufficient space for page pool and disk reserve"));
+    }
+    *id += 1;
+    let path = dir.join(format!("xmem-pool-{}-{}.tmp", std::process::id(), *id));
+    let file = std::fs::OpenOptions::new().read(true).write(true).create_new(true)
+        .share_mode(0).custom_flags(FILE_FLAG_DELETE_ON_CLOSE).open(path)?;
+    file.set_len(bytes as u64)?;
+    Ok(file)
+}
+
+// A hard working-set limit can move dirty mapped pages onto Windows' modified
+// list faster than its lazy writer runs. Ask for writeback of this pool only.
+// The worker owns no title alias and holds no mapping lock across disk I/O.
+fn start_pool_writeback(section: &Arc<Section>) {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let weak = Arc::downgrade(section);
+    let worker = std::thread::Builder::new().name("xmem-writeback".into()).spawn(move || {
+        let (mut offset, mut visits) = (0usize, 0u64);
+        let mut delay = 250;
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            let Some(section) = weak.upgrade() else { break };
+            // SAFETY: initialized structure whose length matches the Windows ABI.
+            let mut info: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+            info.dwLength = size_of_val(&info) as u32;
+            if unsafe { GlobalMemoryStatusEx(&mut info) } == 0 {
+                tracing::warn!("unable to sample RAM for local page-pool writeback");
+                break;
+            }
+            if info.ullAvailPhys > 7168 << 20 {
+                delay = 250;
+                continue;
+            }
+            let len = (section.size - offset).min(32 * MIB);
+            if visits == 0 { tracing::info!("starting writeback of the first local page-pool range"); }
+            let started = std::time::Instant::now();
+            if let Err(error) = flush_pool_range(&section, offset, len) {
+                tracing::warn!(%error, "local page-pool writeback stopped");
+                break;
+            }
+            delay = 40;
+            offset += len;
+            visits += 1;
+            if visits.is_power_of_two() {
+                tracing::info!(visits, end_mib = offset >> 20, elapsed_ms = started.elapsed().as_millis() as u64,
+                    "requested writeback of a local page-pool range");
+            }
+            if offset == section.size { offset = 0; }
+        }
+    });
+    if let Err(error) = worker { tracing::warn!(%error, "local page-pool writeback unavailable"); }
+}
+
+fn flush_pool_range(section: &Section, offset: usize, len: usize) -> std::io::Result<()> {
+    use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, FlushViewOfFile, MapViewOfFile};
+    debug_assert!(section.file.is_some() && len > 0 && offset.is_multiple_of(PAGE)
+        && offset.checked_add(len).is_some_and(|end| end <= section.size));
+    // SAFETY: the section remains open for this private alias, never dereferenced here.
+    let at = unsafe { MapViewOfFile(section.handle, FILE_MAP_WRITE, (offset as u64 >> 32) as u32,
+        offset as u32, len) };
+    if at.Value.is_null() { return Err(std::io::Error::last_os_error()); }
+    let view = View { at, len };
+    if unsafe { FlushViewOfFile(view.at.Value, len) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn section_pages_of(mb: Option<&str>) -> Option<usize> {
@@ -608,7 +717,7 @@ impl View {
             return None;
         }
         let view = View { at, len };
-        commit(at.Value as usize, len).then_some(view)
+        (slice.section.file.is_some() || commit(at.Value as usize, len)).then_some(view)
     }
 
     fn bytes(&mut self) -> &mut [u8] {
@@ -855,8 +964,12 @@ pub extern "system" fn XMemMapPhysicalPages(
     // maps what stays of them again, and a mapped view is a reservation
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`).
-    let _changing = victory_gpu::title_memory_remapping();
-    unmap(&mut physical, base, n * PAGE);
+    let Some(len) = n.checked_mul(PAGE).filter(|&len| base.checked_add(len).is_some()) else {
+        return std::ptr::null_mut();
+    };
+    // SAFETY: the physical mutex keeps this view inventory stable until the change ends.
+    let _changing = unsafe { victory_gpu::title_memory_remapping_in(|| mapping_extent(&physical.views, base, len)) };
+    unmap(&mut physical, base, len);
     if pages.is_null() {
         return address;
     }
@@ -928,7 +1041,8 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let (to, from, len) = (to as usize, from as usize, len as usize);
     let mut physical = physical();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
-    let _changing = victory_gpu::title_memory_remapping();
+    // SAFETY: only destination views change, including both ends rebuilt by unmap.
+    let _changing = unsafe { victory_gpu::title_memory_remapping_in(|| mapping_extent(&physical.views, to, len)) };
     unmap(&mut physical, to, len);
     for k in (0..len).step_by(PAGE) {
         if from == 0 {
@@ -1015,7 +1129,7 @@ fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
             );
         }
     } else {
-        if !commit(base, len) {
+        if slice.section.file.is_none() && !commit(base, len) {
             // SAFETY: the view just mapped, back to a placeholder.
             unsafe { UnmapViewOfFile2(GetCurrentProcess(), view, MEM_PRESERVE_PLACEHOLDER) };
             return false;
@@ -1079,6 +1193,21 @@ fn commit_limit_message(
         "Close other applications or increase the Windows paging file size, then retry.\n",
     );
     message
+}
+
+/// Unmapping any part of a Windows view briefly removes both of its tails.
+/// Views are disjoint and sorted, so only the first and last can extend the span.
+fn mapping_extent<T>(views: &BTreeMap<usize, (usize, T)>, base: usize, len: usize) -> std::ops::Range<usize> {
+    let Some(end) = base.checked_add(len) else { return 0..usize::MAX };
+    if len == 0 || !base.is_multiple_of(PAGE) || !len.is_multiple_of(PAGE) {
+        return 0..usize::MAX;
+    }
+    let start = views.range(..=base).next_back()
+        .filter(|(at, (size, _))| at.saturating_add(*size) > base)
+        .map_or(base, |(&at, _)| at);
+    let end = views.range(..end).next_back()
+        .map_or(end, |(&at, (size, _))| end.max(at.saturating_add(*size)));
+    start..end
 }
 
 /// Returns `[base, base + len)` to placeholders; views reaching past it
@@ -1240,6 +1369,19 @@ pub(crate) fn module() -> HleModule {
 mod tests {
     use super::*;
 
+    #[test]
+    fn mapping_extent_includes_both_tails_and_excludes_touching_views() {
+        let views = BTreeMap::from([(PAGE, (4 * PAGE, ())), (6 * PAGE, (3 * PAGE, ()))]);
+        let span = |page, count| mapping_extent(&views, page * PAGE, count * PAGE);
+        assert_eq!(span(2, 1), PAGE..5 * PAGE);
+        assert_eq!(span(4, 3), PAGE..9 * PAGE);
+        assert_eq!(span(5, 1), 5 * PAGE..6 * PAGE);
+        assert_eq!(span(5, 2), 5 * PAGE..9 * PAGE);
+        assert_eq!(span(9, 1), 9 * PAGE..10 * PAGE);
+        assert_eq!(mapping_extent(&views, PAGE - 1, PAGE), 0..usize::MAX);
+        assert_eq!(mapping_extent(&views, usize::MAX - 1, PAGE), 0..usize::MAX);
+    }
+
     fn query(address: *const c_void) -> BasicInformation {
         // SAFETY: plain data; zero is a valid value.
         let mut info: BasicInformation = unsafe { std::mem::zeroed() };
@@ -1356,6 +1498,38 @@ mod tests {
     }
 
     #[test]
+    fn file_pool_survives_alias_and_remapping_then_releases_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(pool_file(dir.path(), PAGE, u64::MAX).is_err());
+        let file = pool_file(dir.path(), 2 * PAGE, 0).unwrap();
+        let slice = Slice { section: Arc::new(Section::open(2, false, Some(file)).unwrap()), index: 1 };
+        let mut first = View::map(&slice, 1).unwrap();
+        assert!(first.bytes().iter().all(|&byte| byte == 0));
+        first.bytes().fill(0x53);
+        let mut local = Physical::default();
+        let at = XMemVirtualAlloc(std::ptr::null_mut(), PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE) as usize;
+        assert_ne!(at, 0);
+        assert!(map(&mut local, at, PAGE, slice.clone()));
+        // SAFETY: our placeholder currently maps the second file page read-write.
+        unsafe {
+            assert_eq!((at as *const u8).read(), 0x53);
+            (at as *mut u8).add(PAGE - 1).write(0xa4);
+        }
+        assert_eq!(first.bytes()[PAGE - 1], 0xa4);
+        flush_pool_range(&slice.section, PAGE, PAGE).unwrap();
+        assert_eq!(first.bytes()[PAGE - 1], 0xa4);
+        unmap(&mut local, at, PAGE);
+        drop(first);
+        let mut again = View::map(&slice, 1).unwrap();
+        assert_eq!(again.bytes()[PAGE - 1], 0xa4);
+        drop(again);
+        drop(slice);
+        // SAFETY: our complete, now empty placeholder.
+        assert_ne!(unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) }, 0);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 0);
+    }
+
+    #[test]
     fn physical_pages_map_alias_and_unmap() {
         let mut pages = [0usize; 3];
         let mut n = 3;
@@ -1462,7 +1636,7 @@ mod tests {
             std::thread::spawn(move || {
                 let mut reads = 0u64;
                 while !stop.load(Ordering::Relaxed) {
-                    let _reading = victory_gpu::title_memory_reading();
+                    let _reading = victory_gpu::title_memory_reading_in(first, 1);
                     // SAFETY: the page is mapped whenever no change of
                     // mapping is under way, and none is while `_reading`
                     // is held.

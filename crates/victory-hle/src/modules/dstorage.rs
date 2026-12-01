@@ -23,13 +23,15 @@ use std::ffi::{CStr, c_char, c_void};
 use std::os::windows::fs::FileExt;
 use std::os::windows::io::FromRawHandle;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
 use victory_formats::bcpack::{self, Tables};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL, E_PENDING};
 use super::xgameruntime::{Guid, HRESULT, Methods, Object, S_OK, add_ref, missing, put};
 use crate::{HleModule, hle_export};
+
+pub mod preload;
 
 /// The factory interface the title asks for.
 const FACTORY: Guid = Guid::new(
@@ -159,7 +161,8 @@ extern "system" fn open_file(_: Factory, path: *const u16, iid: *const Guid, out
     let file = Instance::create(
         Object::new("dstorage file", &FILE_VTABLE),
         File {
-            file,
+            file: Arc::new(file),
+            archive: preload::archive_id(&name),
             #[cfg(feature = "diagnostics")]
             name,
         },
@@ -281,7 +284,8 @@ static FACTORY_VTABLE: Methods<16> = Methods([
 // Files.
 
 struct File {
-    file: std::fs::File,
+    file: Arc<std::fs::File>,
+    archive: Option<usize>,
     #[cfg(feature = "diagnostics")]
     name: String,
 }
@@ -996,6 +1000,9 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         }
     };
     READING.fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    if result.is_ok() && let Some(archive) = source.archive {
+        preload::observed(archive, &source.file, request.offset, done, started);
+    }
     #[cfg(feature = "diagnostics")]
     if let Err(error) = result {
         tracing::debug!(path = %source.name, offset = request.offset, requested = out.len(),
@@ -1306,6 +1313,36 @@ mod tests {
         assert_eq!(raw, plain[5000..6000]);
         assert_eq!(inflated, plain);
         void(queue, 0x40);
+    }
+
+    #[test]
+    fn scene_preload_learns_only_successful_demand_reads() {
+        let root = tempfile::tempdir().unwrap();
+        let history = tempfile::tempdir().unwrap();
+        let path = root.path().join("textures.rpf");
+        let contents = pattern(790_000);
+        std::fs::write(&path, &contents).unwrap();
+        let session = preload::start(root.path(), history.path()).unwrap();
+        let file = Instance::create(Object::new("dstorage file", &FILE_VTABLE), File {
+            file: Arc::new(std::fs::File::open(path).unwrap()),
+            archive: preload::archive_id(r"G:\textures.rpf"),
+            #[cfg(feature = "diagnostics")]
+            name: "fixture".into(),
+        });
+        let mut bytes = [0u8; 32];
+        for offset in [262_140, 700_000, 262_140] {
+            let r = request(0, bytes.as_mut_ptr().cast(), 32, file, offset as u64, 32);
+            execute(&r).unwrap();
+            assert_eq!(bytes, contents[offset..offset + 32]);
+        }
+        let bad = request(0, bytes.as_mut_ptr().cast(), 32, file, 790_000, 32);
+        assert_eq!(execute(&bad), Err(END_OF_FILE));
+        release::<File>(file.cast());
+        drop(session);
+        let log = history.path().read_dir().unwrap().next().unwrap().unwrap().path();
+        let recorded: Vec<_> = std::fs::read(log).unwrap().chunks_exact(8)
+            .map(|b| u64::from_le_bytes(b.try_into().unwrap())).collect();
+        assert_eq!(recorded, [0, 1, 2]);
     }
 
     #[test]

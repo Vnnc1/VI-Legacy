@@ -157,7 +157,30 @@ impl Heaps {
     }
 }
 
-pub(crate) fn fits(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> bool {
+fn small_bc(desc: &D3D12_RESOURCE_DESC) -> bool {
+    // With one 2D slice, even BC7's 16-byte blocks at 128x128 fit inside
+    // the 64 KiB top-mip limit including rounding to D3D12's 4 KiB tiles.
+    desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN
+        && desc.Alignment == 0
+        && desc.Flags == D3D12_RESOURCE_FLAG_NONE
+        && desc.SampleDesc.Count == 1
+        && desc.DepthOrArraySize == 1
+        && (1..=128).contains(&desc.Width)
+        && (1..=128).contains(&desc.Height)
+        && matches!(desc.Format.0, 70..=84 | 94..=99)
+}
+
+pub(crate) fn small_enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SMALL_BC_PLACEMENT").is_some_and(|v| v == "1"))
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) static SMALL_MADE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn layout(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, small: bool)
+    -> Option<(D3D12_RESOURCE_DESC, D3D12_RESOURCE_ALLOCATION_INFO)> {
     const USES: i32 = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET.0
         | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0
         | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0
@@ -166,21 +189,38 @@ pub(crate) fn fits(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> bool {
         || desc.Flags.0 & USES != 0
         || desc.SampleDesc.Count > 1
     {
-        return false;
+        return None;
     }
-    // SAFETY: plain allocation info query.
-    let info = unsafe { device.GetResourceAllocationInfo(0, &[*desc]) };
-    info.SizeInBytes != u64::MAX && info.SizeInBytes <= HEAP / 4 && info.Alignment <= ALIGN
+    let mut placed = *desc;
+    // SAFETY: one live device and one complete resource description per query.
+    let info = |d| unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+    let mut allocation = if small && small_bc(desc) {
+        placed.Alignment = D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT as u64;
+        info(placed)
+    } else {
+        info(*desc)
+    };
+    if placed.Alignment != desc.Alignment &&
+        (allocation.Alignment != placed.Alignment || allocation.SizeInBytes == u64::MAX)
+    {
+        placed = *desc;
+        allocation = info(placed);
+    }
+    if allocation.SizeInBytes == 0 || allocation.SizeInBytes > HEAP / 4
+        || !allocation.Alignment.is_power_of_two() || allocation.Alignment > ALIGN {
+        return None;
+    }
+    Some((placed, allocation))
 }
 
-pub(crate) fn place(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC) -> Option<(ID3D12Heap, Placement)> {
-    // SAFETY: plain allocation info query.
-    let info = unsafe { device.GetResourceAllocationInfo(0, &[*desc]) };
-    let size = info.SizeInBytes.next_multiple_of(ALIGN);
+pub(crate) fn place(device: &ID3D12Device, desc: &D3D12_RESOURCE_DESC, small: bool)
+    -> Option<(ID3D12Heap, Placement, D3D12_RESOURCE_DESC)> {
+    let (placed, allocation) = layout(device, desc, small)?;
     let mut heaps = HEAPS.lock().unwrap_or_else(|e| e.into_inner());
     let heaps = heaps.get_or_insert_with(Heaps::default);
     heaps.reap();
-    heaps.allocate(device, size, info.Alignment.max(ALIGN))
+    let (heap, placement) = heaps.allocate(device, allocation.SizeInBytes, allocation.Alignment)?;
+    Some((heap, placement, placed))
 }
 
 pub(crate) fn unplace(p: Placement) {
@@ -212,6 +252,83 @@ mod tests {
     use super::*;
 
     #[test]
+    fn two_small_bc_textures_keep_distinct_blocks_in_one_heap() {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        let Some(host) = crate::host::host() else {
+            assert!(std::env::var_os("VICTORY_D3D12_WARP").is_none(), "requested WARP device unavailable");
+            return;
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 32, Height: 32,
+            DepthOrArraySize: 1, MipLevels: 1, Format: DXGI_FORMAT_BC1_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, ..Default::default()
+        };
+        assert!(!small_bc(&D3D12_RESOURCE_DESC { Width: 512, ..desc }));
+        assert!(!small_bc(&D3D12_RESOURCE_DESC { Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, ..desc }));
+        let mut heaps = Heaps::default();
+        let mut make = || {
+            let (actual, allocation) = layout(&host.device, &desc, true).unwrap();
+            let (heap, placement) = heaps.allocate(&host.device, allocation.SizeInBytes, allocation.Alignment).unwrap();
+            assert_eq!(actual.Alignment, 4096);
+            assert!(placement.size < ALIGN);
+            let mut texture: Option<ID3D12Resource> = None;
+            // SAFETY: exclusive placement queried for this description.
+            unsafe { host.device.CreatePlacedResource(&heap, placement.offset, &actual,
+                D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture) }.unwrap();
+            (texture.unwrap(), placement)
+        };
+        let textures = [make(), make()];
+        assert_eq!(textures[0].1.heap, textures[1].1.heap);
+        assert_eq!(textures[1].1.offset, textures[0].1.offset + textures[0].1.size);
+        let bytes = 4096;
+        let (upload, data) = host.upload_buffer(bytes).unwrap();
+        let back = host.read_back_buffer(bytes).unwrap();
+        let list = host.new_list().unwrap();
+        let rows = |buffer: &ID3D12Resource, offset| D3D12_TEXTURE_COPY_LOCATION {
+            // Borrow the resource for the command, held until execution completes.
+            pResource: unsafe { std::mem::transmute_copy(buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: offset, Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    Format: desc.Format, Width: 32, Height: 32, Depth: 1, RowPitch: 256
+                }
+            }}
+        };
+        let subresource = |texture: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            pResource: unsafe { std::mem::transmute_copy(texture) },
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 }
+        };
+        // Write both before reading either, so overlapping allocations corrupt the comparison.
+        for (i, (texture, _)) in textures.iter().enumerate() {
+            for row in 0..8 {
+                unsafe { data.add(i * 2048 + row * 256).write_bytes((i * 8 + row) as u8, 64) };
+            }
+            unsafe { list.list.CopyTextureRegion(&subresource(texture), 0, 0, 0,
+                &rows(&upload, (i * 2048) as u64), None) };
+        }
+        for (i, (texture, _)) in textures.iter().enumerate() {
+            unsafe {
+                list.list.ResourceBarrier(&[crate::host::transition(texture,
+                    D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyTextureRegion(&rows(&back, (i * 2048) as u64), 0, 0, 0,
+                    &subresource(texture), None);
+            }
+        }
+        list.close();
+        host.execute(&[&list]);
+        let mut mapped = std::ptr::null_mut();
+        unsafe {
+            back.Map(0, None, Some(&mut mapped)).unwrap();
+            let contents = std::slice::from_raw_parts(mapped.cast::<u8>(), bytes as usize);
+            for row in 0..16 {
+                assert_eq!(&contents[row * 256..row * 256 + 64], &[row as u8; 64]);
+            }
+            back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+        }
+    }
+
+    #[test]
     fn range_is_reused_only_once_nothing_holds_its_texture() {
         use windows::Win32::Graphics::Dxgi::Common::*;
         let Some(host) = crate::host::host() else {
@@ -227,15 +344,14 @@ mod tests {
             SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
             ..Default::default()
         };
-        assert!(fits(&host.device, &desc));
-        let (heap, first) = place(&host.device, &desc).unwrap();
+        let (heap, first, placed_desc) = place(&host.device, &desc, false).unwrap();
         let mut tex: Option<ID3D12Resource> = None;
         unsafe {
             host.device
                 .CreatePlacedResource(
                     &heap,
                     first.offset(),
-                    &desc,
+                    &placed_desc,
                     D3D12_RESOURCE_STATE_COMMON,
                     None,
                     &mut tex,
@@ -245,11 +361,11 @@ mod tests {
         let tex = tex.unwrap();
         let held = tex.clone();
         free(tex, first);
-        let (_, second) = place(&host.device, &desc).unwrap();
+        let (_, second, _) = place(&host.device, &desc, false).unwrap();
         assert_ne!((second.heap, second.offset), (first.heap, first.offset));
         unplace(second);
         drop(held);
-        let (_, third) = place(&host.device, &desc).unwrap();
+        let (_, third, _) = place(&host.device, &desc, false).unwrap();
         assert_eq!((third.heap, third.offset), (first.heap, first.offset));
         unplace(third);
     }

@@ -104,6 +104,12 @@ For the supported title build, select a Series S profile directly:
 
 `low` targets a 480p scene, `balanced` targets 540p and `potato` targets 360p. All three request 720p output. Existing environment settings override the profile defaults. Omit `--execute` to verify the build and prepare the image before starting the title.
 
+Add `--compact-textures` to target a maximum of 512 px on the longest side of sampled 2D block-compressed materials with suitable mip chains. Smaller configured caps still apply. This selects existing mip levels when building the PC resource and keeps the scene resolution of the selected preset. The source archives stay intact.
+
+Add `--preload-assets` to spend more time preparing a scene during loading. On first launch the runtime reads the opening blocks of five asset archives. Later launches use a per-build history of successful DirectStorage reads. During play a background reader follows familiar sequences, or reads ahead along a sequential stream. During light frames the renderer can prepare shader pipelines and stage material textures already mapped by the title. Extra work yields under memory pressure. This option can be combined with `--compact-textures`.
+
+To warm the Windows file cache before starting the game, run `victory run "path\game.exe" --preset low --preload-assets`. It reports bytes and blocks read per archive. Add `--execute` when ready to play. GPU texture uploads and pipeline creation take place during execution.
+
 The older 540p configuration below is also available as a manual launcher. Create it outside the repository and adjust its paths:
 
 ```bat
@@ -238,5 +244,11 @@ O **VI-Legacy** é uma camada open-source de compatibilidade e tradução de sha
 
 ### Como Ajudar no Projeto
 Para iniciar no perfil de 480p com saída em 720p, use `victory run "caminho\jogo.exe" --execute --preset low`. O perfil seleciona Series S e respeita as variáveis já definidas no seu ambiente. Para 540p, use `--preset balanced`. Os comandos de compilação e o exemplo de configuração manual estão na seção em inglês. O diagnóstico de cópias está no [roteiro técnico](docs/proximos-passos-rx580.md).
+
+Acrescente `--compact-textures` para usar até 512 px no maior lado dos materiais 2D comprimidos que tenham níveis de detalhe compatíveis. O port usa os níveis menores já presentes na textura e preserva limites configurados abaixo de 512 px. A opção atua na cópia para PC durante o carregamento.
+
+Use `victory run "caminho\jogo.exe" --execute --preset low --preload-assets` para antecipar leituras de cenário, animações, texturas e shaders. O console mostra o progresso por pacote. O primeiro carregamento aprende os blocos pedidos pelo jogo e os seguintes aproveitam esse histórico. As telas de pouca atividade gráfica dão mais tempo à preparação de pipelines e aos materiais cujos dados já chegaram. Durante o jogo, a leitura antecipada continua em segundo plano. Em quadros rápidos o port também pode preparar pequenos lotes de texturas. A opção respeita a margem de memória e aceita `--compact-textures`.
+
+Para aquecer o cache de arquivos do Windows antes da partida, use `victory run "caminho\jogo.exe" --preset low --preload-assets`. O relatório mostra os bytes e blocos lidos por pacote. Acrescente `--execute` para jogar. O envio de texturas à GPU e a criação de pipelines acontecem durante a execução.
 
 Contribuições em **Rust, Direct3D 12, DXIL/HLSL** e testes em placas de 4 GB / 6 GB / 8 GB + kits Xeon / Ryzen 5 5500 com 16 GB de RAM são muito bem-vindos! Sempre rode `cargo test --workspace` e `cargo xtask policy` antes de abrir um Pull Request.

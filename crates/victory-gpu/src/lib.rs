@@ -32,9 +32,13 @@ pub mod frame;
 #[cfg(windows)]
 mod host;
 #[cfg(windows)]
+pub mod preload;
+#[cfg(windows)]
 mod indirect;
 #[cfg(windows)]
 mod inplace;
+#[cfg(windows)]
+mod lazy;
 pub mod list;
 pub mod object;
 pub mod pipeline;
@@ -76,5 +80,6 @@ pub use host::on_failure;
 pub use inplace::{section_will_write, section_written, title_memory_freeing, title_memory_section, title_memory_view};
 #[cfg(windows)]
 pub use watch::{
-    title_memory_reading, title_memory_remapped, title_memory_remapping, writing as kernel_will_write,
+    title_memory_reading, title_memory_reading_in, title_memory_remapped, title_memory_remapping, title_memory_remapping_in,
+    writing as kernel_will_write,
 };

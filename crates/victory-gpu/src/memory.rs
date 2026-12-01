@@ -66,8 +66,8 @@ struct Memory {
     /// Buffer, its mapping, its GPU address.
     directory: (ID3D12Resource, *mut u32, u64),
     faults: (ID3D12Resource, *mut u32, u64),
-    /// Copy `n` is `copies[n - 1]`.
-    copies: Vec<Arc<Shadow>>,
+    /// Copy `n` is `copies[n - 1]`, with the byte length its raw view exposes.
+    copies: Vec<(Arc<Shadow>, u64)>,
     /// Per host view heap (by address): the first slot of its run, and how
     /// many copies have their view there.
     heaps: HashMap<usize, (u32, u32)>,
@@ -89,6 +89,19 @@ pub(crate) struct Ready {
     pub(crate) faults: u64,
     /// The view heap slot of the null view; copy `n`'s view is `n` further.
     pub(crate) base: u32,
+}
+
+/// The root view's copy if it holds the whole page. Otherwise use a sized
+/// window, whose logical extent may be smaller than its backing resource.
+pub(crate) fn page_copy(start: u64) -> Option<(Arc<Shadow>, u64)> {
+    let whole = |s: &Arc<Shadow>| s.offset_in(start).is_some_and(|_| s.left(start) >= PAGE);
+    if let Some(shadow) = crate::shadow::find(start, 1).filter(whole) {
+        let len = shadow.span().1;
+        return Some((shadow, len));
+    }
+    let shadow = crate::shadow::find(start, PAGE).filter(whole)?;
+    let len = shadow.prefix_width(start, PAGE).unwrap_or_else(|| shadow.span().1);
+    Some((shadow, len))
 }
 
 impl Memory {
@@ -138,13 +151,7 @@ impl Memory {
             self.refused.insert(page);
             return;
         }
-        // The copy a root view at that address would get; a buffer that
-        // ends inside the page is passed over for what holds all of it.
-        let whole = |s: &Arc<Shadow>| s.offset_in(start).is_some_and(|_| s.left(start) >= PAGE);
-        let Some(shadow) = crate::shadow::find(start, 1)
-            .filter(whole)
-            .or_else(|| crate::shadow::find(start, PAGE).filter(whole))
-        else {
+        let Some((shadow, len)) = page_copy(start) else {
             return;
         };
         // SAFETY: a live buffer.
@@ -152,16 +159,16 @@ impl Memory {
         if flags.0 & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 == 0 {
             return;
         }
-        let n = match self.copies.iter().position(|c| Arc::ptr_eq(c, &shadow)) {
+        let n = match self.copies.iter().position(|(c, width)| *width == len && Arc::ptr_eq(c, &shadow)) {
             Some(n) => n,
             None if self.copies.len() < COPIES as usize => {
-                self.copies.push(shadow.clone());
+                self.copies.push((shadow.clone(), len));
                 let n = self.copies.len() - 1;
                 // Every page the copy holds whole, not only the one asked
                 // for: a structure is more than 64 KiB.
                 // shortcut: a page of a title buffer inside this one that
                 // has a copy of its own is given this copy too.
-                let (first, len) = shadow.span();
+                let first = shadow.span().0;
                 let mut at = first.next_multiple_of(PAGE);
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
                     // SAFETY: inside the directory's mapping.
@@ -285,9 +292,8 @@ pub(crate) fn ready(
             (base, 0)
         }
     };
-    for (n, shadow) in m.copies.iter().enumerate().skip(made as usize) {
-        let (_, len) = shadow.span();
-        heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, len);
+    for (n, (shadow, len)) in m.copies.iter().enumerate().skip(made as usize) {
+        heap.raw_uav_at(base + 1 + n as u32, &shadow.buffer, 0, *len);
     }
     m.heaps.insert(key, (base, m.copies.len() as u32));
     // Once per list, and for copies numbered since: the builder alone
@@ -298,13 +304,13 @@ pub(crate) fn ready(
     const WRITE: usize = usize::MAX - 0x6e;
     let first_read = list.first_use(READ);
     let first_write = writes && list.first_use(WRITE);
-    for (n, shadow) in m.copies.iter().enumerate() {
-        let (start, len) = shadow.span();
+    for (n, (shadow, len)) in m.copies.iter().enumerate() {
+        let start = shadow.span().0;
         if first_read || n >= numbered {
-            shadow.refresh(list, start, len);
+            shadow.refresh(list, start, *len);
         }
         if writes && (first_write || n >= numbered) {
-            shadow.gpu_writes(list, start, len);
+            shadow.gpu_writes(list, start, *len);
         }
     }
     if first_read {

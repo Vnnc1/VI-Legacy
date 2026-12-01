@@ -287,7 +287,20 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
+    // Readback on demand: the bytes the other views of these pages hold on
+    // the card are read here too from now on, with no guard to tell.
+    for (other, n) in section_views(section, offset, len) {
+        if other != at {
+            crate::lazy::share_range(other, n);
+        }
+    }
     views().views.insert(at, (len, section, offset));
+}
+
+/// Hint for streaming textures with two missing ends. The reader still
+/// checks the pages before uploading, since XMem can replace a view.
+pub(crate) fn view_starts_in(range: std::ops::Range<usize>) -> bool {
+    views().views.range(range).next().is_some()
 }
 
 /// The title's views of bytes `[offset, offset + len)` of `section`, as
@@ -427,6 +440,32 @@ fn cover_in(views: &BTreeMap<usize, (usize, usize, u64)>, at: usize, len: usize)
 /// [`Cover`] of `[at, at + len)` by the title's views as they are now.
 pub(crate) fn cover(at: usize, len: usize) -> Cover {
     cover_in(&views().views, at, len)
+}
+
+/// Whether the physical pages behind `[at, at + len)` may show at another
+/// address too: one run of a section that another view of the title also
+/// maps, or views from more than one place or with holes (not looked at
+/// closer: yes). Memory that is no view (`Cover::None`) shows only here.
+/// For readback on demand (`crate::lazy`): a guard sees reads through its
+/// own address only.
+pub(crate) fn mapped_elsewhere(at: usize, len: usize) -> bool {
+    let v = views();
+    match cover_in(&v.views, at, len) {
+        Cover::None => false,
+        Cover::Holes | Cover::Scattered => true,
+        Cover::Run(section, offset) => {
+            let end = offset.saturating_add(len as u64);
+            // A view of the same bytes of the section that is not the run
+            // itself: the run's views all show section offset `o` at
+            // `at - offset + o`.
+            v.views.iter().any(|(&base, &(bytes, s, off))| {
+                s == section
+                    && off < end
+                    && off.saturating_add(bytes as u64) > offset
+                    && (base as i128 - off as i128) != (at as i128 - offset as i128)
+            })
+        }
+    }
 }
 
 /// Bounded upload-heap CBV experiment. A separately mapped view pins only

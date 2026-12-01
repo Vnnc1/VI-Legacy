@@ -7,6 +7,8 @@ use crate::{Console, Unimplemented};
 #[cfg(windows)]
 mod render_scale;
 #[cfg(windows)]
+mod quality;
+#[cfg(windows)]
 mod wait_hints;
 
 #[cfg(windows)]
@@ -38,6 +40,7 @@ pub fn run(
         Some(height) => images.join(format!("scene-{height}")),
         None => images.clone(),
     };
+    let main_cache = quality::configure(&mut prepared, console, main_cache)?;
     let main_cache = if wait_hints::configure(&mut prepared)? {
         main_cache.join("portable-wait-v1")
     } else {
@@ -118,7 +121,17 @@ pub fn run(
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
     show(&exe_name, image.bind_imports(&skip_movies, policy)?);
     drop(skip_movies);
+    let history = if std::env::var_os("VICTORY_PRELOAD_ASSETS").is_some_and(|v| v == "1") {
+        cfg.cache_subdir(&format!("asset-reads-v1/{hash}"))
+            .inspect_err(|error| eprintln!("archive preload unavailable: {error:#}"))
+            .ok()
+    } else {
+        None
+    };
     if !execute {
+        if let Some(dir) = history.as_deref() {
+            victory_hle::modules::dstorage::preload::warm_files(title_dir, dir);
+        }
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
@@ -148,6 +161,9 @@ pub fn run(
     victory_hle::runtime::set_title_dll_loader(Box::new(move |file| {
         late.load(file, show).map_err(|e| format!("{e:#}"))
     }));
+    let _preload = history
+        .as_deref()
+        .and_then(|dir| victory_hle::modules::dstorage::preload::start(title_dir, dir));
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
     let code = main

@@ -8,6 +8,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
 pub(crate) mod readback;
+pub(crate) mod scene;
 pub(crate) mod touch;
 
 /// Counters since the last line.
@@ -461,7 +462,7 @@ mod own_tests {
 
 /// The process's memory in bytes: in physical memory, and committed
 /// (private bytes).
-fn process_memory() -> (u64, u64) {
+pub(crate) fn process_memory() -> (u64, u64) {
     use windows_sys::Win32::System::ProcessStatus::{
         K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
     };
@@ -721,6 +722,21 @@ fn log_memory() {
         mb(kept[3]),
         mb(kept[4]),
         mb(kept[5]),
+    );
+    let large = &crate::resource::LARGE_BC_COPIES;
+    let refresh = &crate::texture::REFRESH_VOLUME;
+    tracing::info!(
+        made = large[0].load(Relaxed), at_most_1024 = large[1].load(Relaxed),
+        at_most_512 = large[2].load(Relaxed), allocated_bytes = large[3].load(Relaxed),
+        "host allocations for sampled BC textures with a 4096 px or larger source axis"
+    );
+    if crate::placement::small_enabled() {
+        tracing::info!(made = crate::placement::SMALL_MADE.load(Relaxed), "small BC placements at 4 KiB alignment");
+    }
+    tracing::info!(
+        all_us = refresh[0].load(Relaxed), all_bytes = refresh[1].load(Relaxed),
+        large_bc_us = refresh[2].load(Relaxed), large_bc_bytes = refresh[3].load(Relaxed),
+        "texture refresh totals including lock waits"
     );
     tracing::info!(
         "memory of textures: {} title textures have no host copy yet ({:.0} MB of title memory); \

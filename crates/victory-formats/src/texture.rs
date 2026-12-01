@@ -1372,6 +1372,39 @@ mod tests {
     }
 
     #[test]
+    fn compact_4k_bc_materials_keep_the_original_256px_and_512px_chains() {
+        for element_bytes in [8, 16] {
+            let layout = Layout::new(&Desc {
+                block: 4,
+                ..desc(4096, 4096, 13, element_bytes, Swizzle::SW_64KB_D)
+            }).unwrap();
+            let prefix_512 = layout.bytes_from(3) as usize;
+            let mut tiled = vec![0xaf; layout.size as usize];
+            for (i, byte) in tiled[..prefix_512].iter_mut().enumerate() {
+                *byte = ((i ^ (i >> 7)) & 255) as u8;
+            }
+            assert!(prefix_512 < tiled.len() / 16);
+            let prefix_256 = layout.bytes_from(4) as usize;
+            assert!(prefix_256 < prefix_512);
+            for mip in 3..13 {
+                let m = layout.mips[mip as usize];
+                let pitch = m.width as usize * element_bytes as usize;
+                let size = pitch * m.height as usize;
+                let read = |source: &[u8]| {
+                    let mut output = vec![0; size];
+                    layout.detile(source, mip, 0, &mut output, pitch, size).unwrap();
+                    output
+                };
+                let original = read(&tiled);
+                assert_eq!(read(&tiled[..prefix_512]), original);
+                if mip >= 4 {
+                    assert_eq!(read(&tiled[..prefix_256]), original);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn depth_stencil_is_two_planes() {
         let t = Texture::new(&TextureDesc {
             dimension: Dimension::Tex2d,

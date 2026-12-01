@@ -1134,6 +1134,107 @@ mod tests {
         create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], out)
     }
 
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    #[ignore = "isolated WARP process with a 64 KiB grid and 250 ms idle timeout"]
+    fn rewritten_heap_ranges_keep_only_the_required_window_owners() {
+        use std::sync::Arc;
+        use crate::{draw, frame, shadow};
+        use windows::Win32::Graphics::Direct3D12::D3D12_RANGE;
+        const GRID: usize = 65536;
+        for (key, expected) in [("VICTORY_D3D12_WARP", "1"), ("VICTORY_WINDOW_KB", "64"), ("VICTORY_WINDOW_IDLE_MS", "250")] {
+            assert_eq!(std::env::var(key).as_deref(), Ok(expected));
+        }
+        let weak = std::env::var("VICTORY_WEAK_WINDOW_RANGES").as_deref() == Ok("1");
+        let gpu = crate::host::host().unwrap();
+        let mut data = vec![0u8; 3 * GRID];
+        let a = (data.as_mut_ptr() as usize).next_multiple_of(GRID);
+        let b = a + GRID;
+        let offset = b - data.as_ptr() as usize;
+        data[offset+16..offset+32].fill(0x5a);
+        let mut h = std::ptr::null();
+        let desc = HeapDesc { kind: 0, count: 1, flags: 1, nodes: 0 };
+        assert_eq!(create(desc, Placement { address: 0, size: 0 }, &mut h), S_OK);
+        let slot0 = heap(h).handle(0).unwrap();
+        let write_view = |base: usize| {
+            let mut resource = [0; 14];
+            resource[0] = 1;
+            resource[4] = GRID as u32;
+            let mut words = [0; 16];
+            words[0] = 42; // R32_UINT
+            words[1] = 1; // buffer
+            words[4] = 4; // first element
+            words[6] = 4; // elements
+            words[10] = base as u32;
+            words[11] = (base as u64 >> 32) as u32;
+            record(slot0, View::Placed(false, resource, words));
+        };
+        write_view(a);
+        let mut state = draw::State::default();
+        state.set_heaps(&[h]);
+        let list = gpu.new_list().unwrap();
+        state.heap_buffers(&list).unwrap();
+        let window = shadow::find(a as u64 + 16, 16).unwrap();
+        let old = Arc::downgrade(&window);
+        assert_eq!(window.span(), (a as u64, GRID as u64));
+        drop(window);
+        let owners = shadow::window_retention().unwrap();
+        assert_eq!(owners.refresh[usize::from(weak)], GRID as u64);
+        if !weak { assert_eq!(owners.cache[0], GRID as u64); }
+        list.close();
+        gpu.execute(&[&list]);
+        drop(list);
+        for _ in 0..5 {
+            frame::wait(std::ptr::null(), 0, 0, std::ptr::null(), 2, std::ptr::null_mut());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        shadow::let_go_idle();
+        assert!(old.upgrade().is_some(), "the live descriptor must keep its window");
+        let owners = shadow::window_retention().unwrap();
+        assert_eq!(owners.refresh, [0; 2]);
+        if !weak { assert_eq!(owners.cache[1], GRID as u64); }
+        write_view(b);
+        if !weak { assert_eq!(shadow::window_retention().unwrap().cache[3], GRID as u64); }
+        shadow::let_go_idle();
+        assert_eq!(old.upgrade().is_none(), weak, "cache ownership after replacing the slot");
+        if weak {
+            // Also exercise recovery when a recorder has taken the change
+            // notification. The cache must resolve slot 0 to B on this pass.
+            assert!(heap(h).host().unwrap().buffer_changes().contains(&0));
+        }
+
+        let list = gpu.new_list().unwrap();
+        state.heap_buffers(&list).unwrap();
+        let current = shadow::find(b as u64 + 16, 16).unwrap();
+        assert_eq!(heap(h).host().unwrap().shows(0, &current.buffer), Some(true));
+        let back = gpu.read_back_buffer(16).unwrap();
+        // SAFETY: the live view spans [16, 32) of the window.
+        unsafe { list.list.CopyBufferRegion(&back, 0, &current.buffer, 16, 16) };
+        list.close();
+        gpu.execute(&[&list]);
+        let check_bytes = |value| {
+            let mut bytes = std::ptr::null_mut();
+            // SAFETY: execute waited for the GPU and back has 16 bytes.
+            unsafe {
+                back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 16 }), Some(&mut bytes)).unwrap();
+                assert_eq!(std::slice::from_raw_parts(bytes.cast::<u8>(), 16), &[value; 16]);
+                back.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
+            }
+        };
+        check_bytes(0x5a);
+        type Release = extern "system" fn(This) -> u32;
+        assert_eq!(slot::<Release>(h, 0x10)(h), 0);
+        drop(current);
+        assert_eq!(shadow::window_retention().unwrap().cache, [0; 4], "destroyed heap kept a range");
+        assert_eq!(shadow::window_retention().unwrap().refresh, [0, GRID as u64]);
+        data[offset+16..offset+32].fill(0x93);
+        gpu.execute(&[&list]);
+        check_bytes(0x93);
+        drop(list);
+        assert_eq!(shadow::window_retention().unwrap().refresh, [0; 2]);
+        println!("weak={weak} collected_before_draw={weak} readback_bytes=16 replay_bytes=16");
+    }
+
     #[test]
     fn heaps_hold_count_descriptors_from_their_start() {
         let null = std::ptr::null();

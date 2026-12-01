@@ -858,6 +858,8 @@ extern "system" fn present(
     release_held(forces());
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     #[cfg(windows)]
+    crate::preload::presented();
+    #[cfg(windows)]
     record_frame_time(frame);
     if frame.is_power_of_two() {
         let (draws, dispatches) = crate::list::take_counts();

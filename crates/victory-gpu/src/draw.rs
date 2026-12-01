@@ -754,28 +754,7 @@ impl State {
             Some(host.dsv(texture, dsv_desc.as_ref()))
         });
         if padded_depth {
-            self.host_pipeline = 0;
-            self.host_roots[0] = 0;
-            self.host_heaps = [0; 2];
-            if self.topology_set {
-                self.set_topology(list, self.topology);
-            }
-            if !self.viewports.is_empty() {
-                crate::draw::viewports(list, &self.viewports);
-            }
-            if !self.scissors.is_empty() {
-                let rects = self.scissors.clone();
-                self.set_scissors(list, &rects);
-            }
-            if let Some(factor) = self.blend {
-                crate::draw::blend_factor(list, Some(&factor));
-            }
-            if let Some(reference) = self.stencil {
-                crate::draw::stencil_ref(list, reference);
-            }
-            if let Some([min, max]) = self.depth_bounds {
-                crate::draw::depth_bounds(list, min, max);
-            }
+            self.restore_draw_state(list);
         }
         // SAFETY: an open list; the views were just made.
         unsafe {
@@ -809,7 +788,7 @@ impl State {
     /// A pass of ours was recorded inside the title's list: what the title
     /// set that the pass changed is set again (the pipeline, the root
     /// signatures and the heaps by the next `bind`).
-    fn after_own_pass(&mut self, list: &HostList) {
+    fn restore_draw_state(&mut self, list: &HostList) {
         self.host_pipeline = 0;
         self.host_roots = [0; 2];
         self.host_heaps = [0; 2];
@@ -832,6 +811,10 @@ impl State {
         if let Some([min, max]) = self.depth_bounds {
             crate::draw::depth_bounds(list, min, max);
         }
+    }
+
+    fn after_own_pass(&mut self, list: &HostList) {
+        self.restore_draw_state(list);
         if let Some((rtvs, dsv, _)) = &self.host_om {
             // SAFETY: an open list; the views are as they were made
             // (`plane_before_draw` checked).
@@ -1793,7 +1776,7 @@ impl State {
     /// writes through a picked unordered access view stays in the host
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
-    fn heap_buffers(&self, list: &HostList) -> Option<u64> {
+    pub(super) fn heap_buffers(&self, list: &HostList) -> Option<u64> {
         let heap = self
             .heaps
             .iter()
@@ -1828,14 +1811,9 @@ impl State {
         // at best); all of them every 16 passes, because a view of a
         // released resource goes stale without a write, and a slot written
         // before its memory had a host copy is only made then.
-        type Ranges = std::collections::HashMap<u32, (std::sync::Arc<crate::shadow::Shadow>, u64, u64)>;
-        static RANGES: std::sync::Mutex<Option<std::collections::HashMap<usize, (u64, Ranges)>>> =
-            std::sync::Mutex::new(None);
-        let mut kept = RANGES.lock().unwrap_or_else(|e| e.into_inner());
-        let (passes, ranges) = kept
-            .get_or_insert_with(Default::default)
-            .entry(std::ptr::from_ref(host) as usize)
-            .or_insert_with(|| (0, Ranges::new()));
+        let mut kept = host.buffer_ranges.lock().unwrap_or_else(|e| e.into_inner());
+        let crate::descriptor::host::BufferRanges { passes, slots: ranges } = &mut *kept;
+        let cache_copy = |index, shadow| crate::shadow::HeapRangeCopy::new(shadow, |buffer| host.shows(index, buffer) == Some(true));
         let changed = host.buffer_changes();
         let slots = if *passes % 16 == 0 {
             ranges.clear();
@@ -1880,22 +1858,36 @@ impl State {
             if host.shows(index, &shadow.buffer) == Some(false) {
                 HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
             }
-            ranges.insert(index, (shadow, address, address + len));
+            ranges.insert(index, (cache_copy(index, shadow), address, address + len));
         }
-        let views = ranges.len() as u32;
         // Per host copy, the sub-ranges its picked views cover (merged within a
         // write-watch page so multi-megabyte unrequested holes are not copied).
         let mut spans: std::collections::HashMap<
             usize,
             (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>),
         > = std::collections::HashMap::new();
-        for (shadow, from, to) in ranges.values() {
-            let key = std::sync::Arc::as_ptr(shadow) as usize;
+        ranges.retain(|&index, (cached, from, to)| {
+            let shadow = if let Some(shadow) = cached.acquire() {
+                shadow
+            } else {
+                // A collected window can share its address with a newer
+                // view. Resolve the current descriptor and its exact bounds.
+                let view = heap.handle(index).and_then(|handle| host.mirror(index, handle, true));
+                let Some((shadow, address, len)) = view.as_ref().and_then(crate::descriptor::host::buffer_copy) else {
+                    return false;
+                };
+                *cached = cache_copy(index, shadow.clone());
+                (*from, *to) = (address, address + len);
+                shadow
+            };
+            let key = std::sync::Arc::as_ptr(&shadow) as usize;
             let entry = spans
                 .entry(key)
-                .or_insert_with(|| (shadow.clone(), Vec::new()));
+                .or_insert_with(|| (shadow, Vec::new()));
             entry.1.push((*from as usize, *to as usize));
-        }
+            true
+        });
+        let views = ranges.len() as u32;
         drop(kept);
         for (_, parts) in spans.values_mut() {
             crate::host::merge_copy_ranges(parts);
@@ -1912,9 +1904,10 @@ impl State {
         // into the opening cutscene; with every frame it ran on). The pass
         // costs some 30 ms a frame this way.
         static WHOLE: std::sync::Mutex<Option<std::collections::HashMap<usize, u64>>> = std::sync::Mutex::new(None);
-        let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-        let whole = whole.get_or_insert_with(Default::default);
-        for (shadow, parts) in spans.values() {
+        let mut whole_table = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let whole = whole_table.get_or_insert_with(Default::default);
+        let copies = spans.len();
+        for (shadow, parts) in spans.into_values() {
             if shadow.unwatched() {
                 // By the copy's number: a copy made where one let go was
                 // (`shadow::let_go_idle`) has never been refreshed.
@@ -1934,11 +1927,14 @@ impl State {
                     }
                 }
             }
-            for &(from, to) in parts {
+            for (from, to) in parts {
                 shadow.refresh(list, from as u64, (to - from) as u64);
             }
         }
-        self.heap_textures(list, heap, host, &[]);
+        drop(whole_table);
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::scene::recorded_buffer_ranges(frame, views, copies);
+        self.heap_textures(list, heap, host, &[], false);
         HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
         HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -1949,7 +1945,7 @@ impl State {
             tracing::info!(
                 slots = slots.len(),
                 views,
-                copies = spans.len(),
+                copies,
                 mb = bytes >> 20,
                 ms = started.elapsed().as_millis(),
                 "buffer views of the heap made ready for shaders that pick them by index"
@@ -1991,6 +1987,10 @@ impl State {
         }
         let (early_ms, bake_ms) = early_budgets();
         if compute || (early_ms == 0 && bake_ms == 0) {
+            return;
+        }
+        if crate::preload::enabled() && self.heaps[0] == 0 {
+            // Keep the frame's first upload opportunity for a draw with a view heap.
             return;
         }
         let family = p
@@ -2068,10 +2068,18 @@ impl State {
             self.ensure_bake_slots(list, heap, host, &preferred, frame, false);
         }
         PASS_BUDGET.set(Some(budget));
-        self.heap_textures(list, heap, host, &preferred);
+        self.heap_textures(list, heap, host, &preferred, false);
         PASS_BUDGET.set(None);
         if bake {
             BAKED_MS.fetch_add(began.elapsed().as_millis() as u64, Ordering::Relaxed);
+        }
+        if first && !bake && HEAP_TEXTURES_QUEUE[1].load(Ordering::Relaxed) > 0
+            && let Some(budget) = crate::preload::texture_slice()
+            && crate::preload::room()
+        {
+            PASS_BUDGET.set(Some(budget));
+            self.heap_textures(list, heap, host, &[], true);
+            PASS_BUDGET.set(None);
         }
     }
 
@@ -2509,6 +2517,7 @@ impl State {
         heap: &crate::descriptor::Heap,
         host: &crate::descriptor::host::HostHeap,
         preferred: &[u32],
+        preload: bool,
     ) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
@@ -2597,9 +2606,20 @@ impl State {
         // giant textures under a budget (one alone is allowed when nothing
         // else has been done yet, to avoid starvation).
         let mut done_bytes: u64 = 0;
+        let mut staged_slots = 0;
         for (index, write) in due {
             if SPENT.load(Ordering::Relaxed) >= bytes_at_most || began.elapsed() > span {
                 break;
+            }
+            if preload {
+                // Never speculate on writable surfaces, unknown sizes, or a
+                // single large upload that would overrun the extra byte budget.
+                let Some(View::Placed(false, desc, _)) = heap.handle(index).and_then(crate::descriptor::view) else { continue };
+                let remaining = bytes_at_most.saturating_sub(SPENT.load(Ordering::Relaxed));
+                if !crate::resource::fits_preload(&desc, remaining) {
+                    continue;
+                }
+                if crate::preload::texture_slice() != PASS_BUDGET.get() { break; }
             }
             // A placed texture whose memory is not mapped (not streamed in
             // yet, or streamed out again: the heap keeps tens of thousands
@@ -2804,6 +2824,9 @@ impl State {
             crate::texture::unstage(resource);
             SPENT.fetch_add(bytes, Ordering::Relaxed);
             done_bytes = done_bytes.saturating_add(bytes);
+            if bytes > 0 {
+                staged_slots += 1;
+            }
             HEAP_TEXTURE_BYTES.fetch_add(bytes, Ordering::Relaxed);
             HEAP_TEXTURES.fetch_add(1, Ordering::Relaxed);
             if crate::watch::heap_guard() && again.is_none() {
@@ -2820,6 +2843,9 @@ impl State {
                 }
                 None => host.texture_slot_done(index, write, again),
             }
+        }
+        if preload && staged_slots > 0 {
+            tracing::info!(frame, staged_slots, bytes = done_bytes, "material texture uploads recorded ahead");
         }
     }
 
@@ -4345,7 +4371,7 @@ fn depth_pad_formats(tex_format: i32, view_desc: Option<&D3D12_DEPTH_STENCIL_VIE
 /// Pads a smaller depth-stencil view (e.g. 1280x720 or 960x540 internal scene depth)
 /// up to the bound render target's dimensions (e.g. 1920x1080) so PC D3D12 avoids
 /// both `OMSETRENDERTARGETS_INVALIDVIEW` (`id=728`) and `DRAW_DEPTHSTENCILVIEW_NOT_SET` (`id=615`).
-fn padded_small_dsv(
+pub(super) fn padded_small_dsv(
     host: &crate::host::Host,
     list: &HostList,
     src_resource: This,
@@ -4480,6 +4506,11 @@ fn padded_small_dsv(
     list.keep(&entry.views);
     list.keep(&entry.source);
     let can_read_src = !src_desc.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+    // Padding samples the original now. Publishing the depth twin at the
+    // next title draw would leave this snapshot one material write behind.
+    if can_read_src && list.twin_use(src_resource, false, false) {
+        list.twin_planes_now();
+    }
     let write_dsv_desc = D3D12_DEPTH_STENCIL_VIEW_DESC {
         Format: DXGI_FORMAT(dsv_fmt),
         ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
@@ -4503,7 +4534,6 @@ fn padded_small_dsv(
         }
         l.ClearDepthStencilView(write_dsv, clear_flags, 0.0, 0, None);
         if can_read_src {
-            list.twin_use(src_resource, false, false);
             crate::list::ensure_state(list, src_resource, SHADER_RESOURCE);
             l.SetDescriptorHeaps(&[Some(entry.views.clone())]);
             l.SetGraphicsRootSignature(&pass.root);

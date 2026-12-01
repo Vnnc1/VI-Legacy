@@ -1278,6 +1278,12 @@ fn fills(desc: &ResourceDesc) -> bool {
 pub(crate) static SHORT_MADE: [std::sync::atomic::AtomicU64; 3] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
+/// Successful host allocations for sampled BC textures with at least one 4096 px axis.
+/// Counts include recreations. The 512 px group is also in the 1024 px group.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) static LARGE_BC_COPIES: [std::sync::atomic::AtomicU64; 4] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 #[cfg(windows)]
 thread_local! {
     static SHORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1556,6 +1562,17 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             SHORT_MADE[1].fetch_add(host.bytes, Relaxed);
         }
         if host.filled {
+            #[cfg(feature = "diagnostics")]
+            if r.desc.dimension == 3 && matches!(r.desc.format, 70..=84 | 94..=99)
+                && r.desc.width.max(u64::from(r.desc.height)) >= 4096 {
+                // SAFETY: this newly created host texture is live.
+                let desc = unsafe { host.texture.GetDesc() };
+                let side = desc.Width.max(u64::from(desc.Height));
+                LARGE_BC_COPIES[0].fetch_add(1, Relaxed);
+                LARGE_BC_COPIES[1].fetch_add(u64::from(side <= 1024), Relaxed);
+                LARGE_BC_COPIES[2].fetch_add(u64::from(side <= 512), Relaxed);
+                LARGE_BC_COPIES[3].fetch_add(host.bytes, Relaxed);
+            }
             KINDS[0].fetch_add(1, Relaxed);
             KINDS[1].fetch_add(host.bytes, Relaxed);
         }
@@ -2109,16 +2126,16 @@ fn host_texture_dropped(
     {
         // SAFETY: `ResourceDesc` matches `D3D12_RESOURCE_DESC` layout.
         let dd: &D3D12_RESOURCE_DESC = unsafe { &*(&raw const d).cast() };
-        if crate::placement::fits(&host.device, dd)
-            && let Some((tex_heap, placement)) = crate::placement::place(&host.device, dd)
+        if let Some((tex_heap, placement, placed_desc)) =
+            crate::placement::place(&host.device, dd, crate::placement::small_enabled())
         {
             let mut texture: Option<ID3D12Resource> = None;
-            // SAFETY: exclusive 64 KiB-aligned range in `tex_heap`.
+            // SAFETY: exclusive range aligned for exactly this description.
             let made = unsafe {
                 host.device.CreatePlacedResource(
                     &tex_heap,
                     placement.offset(),
-                    dd,
+                    &placed_desc,
                     D3D12_RESOURCE_STATES(
                         crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32,
                     ),
@@ -2128,6 +2145,10 @@ fn host_texture_dropped(
             };
             match (made, texture) {
                 (Ok(()), Some(t)) => {
+                    #[cfg(feature = "diagnostics")]
+                    if placed_desc.Alignment == u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) {
+                        crate::placement::SMALL_MADE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     crate::host::name(&t, || {
                         format!("texture {}x{} f{} placed", d.width, d.height, d.format)
                     });
@@ -2557,6 +2578,15 @@ pub(crate) fn placed_stream_bytes(desc: &[u32; 14]) -> Option<u64> {
     placed_bytes(desc)
 }
 
+/// Only source-backed 2D material textures with a known retained footprint
+/// can consume a speculative upload budget.
+#[cfg(windows)]
+pub(crate) fn fits_preload(desc: &[u32; 14], remaining: u64) -> bool {
+    // SAFETY: the same 56-byte resource description as in placed_stream_bytes.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    d.dimension == 3 && fills(&d) && placed_stream_bytes(desc).is_some_and(|n| n != 0 && n <= remaining)
+}
+
 /// Memory span actually occupied by a placed texture view starting at `first_mip`
 /// and `address`, preventing packed sub-64 KiB mip-tail allocations (e.g. 8 KiB apart
 /// at `0x...80000` and `0x...82000`) from falsely invalidating neighbors as overlapping
@@ -2879,6 +2909,22 @@ pub(crate) fn test_buffer(width: u64) -> This {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn preload_admits_only_material_mips_that_fit() {
+        let mut desc = [3, 0, 0, 0, 512, 0, 512, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
+        let bytes = super::placed_stream_bytes(&desc).unwrap();
+        assert!(super::fits_preload(&desc, bytes));
+        assert!(!super::fits_preload(&desc, bytes - 1));
+        for flags in [1, 2, 4] {
+            desc[12] = flags;
+            assert!(!super::fits_preload(&desc, u64::MAX));
+        }
+        desc[12] = 0;
+        desc[0] = 1;
+        assert!(!super::fits_preload(&desc, u64::MAX));
+    }
+
 
     #[test]
     fn card_past_its_share_of_the_budget() {
@@ -2897,6 +2943,23 @@ mod tests {
         assert_eq!(super::first_complete_mip(1, 3, 1024, |m| m >= 2), 2);
         assert_eq!(super::first_complete_mip(1, 3, 512, |m| m >= 3), 1);
         assert_eq!(super::first_complete_mip(1, 3, 1024, |_| false), 1);
+    }
+
+    #[test]
+    fn compact_texture_views_follow_the_retained_native_mips() {
+        assert_eq!(super::levels_to_drop(3, 4096, 4096, 13), 3);
+        assert_eq!(super::levels_to_drop(3, 4096, 4096, 1), 0);
+        assert_eq!(super::levels_to_drop(3, 4096, 13, 13), 0);
+        for (first, count, clamp, expected) in [
+            (0, 13, 0.0, (0, 10, 0.0)),
+            (5, 2, 5.5, (2, 2, 2.5)),
+            (0, 1, 0.0, (0, 1, 0.0)),
+            (3, u32::MAX, 3.0, (0, u32::MAX, 0.0)),
+        ] {
+            let (mut first, mut count, mut clamp) = (first, count, clamp);
+            super::shift_levels(3, &mut first, &mut count, &mut clamp);
+            assert_eq!((first, count, clamp), expected);
+        }
     }
 
     use super::*;
@@ -3752,6 +3815,19 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn a_depth_planes_twin_is_drawn_into_the_plane() {
+        check_lit_material_classes(118, false);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn padded_depth_reads_material_classes_written_in_the_same_list() {
+        for format in [118, 20] {
+            check_lit_material_classes(format, true);
+        }
+    }
+
+    #[cfg(windows)]
+    fn check_lit_material_classes(format: u32, padded: bool) {
         use std::sync::atomic::Ordering::Relaxed;
         use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
@@ -3765,7 +3841,7 @@ mod tests {
         const DEPTH_WRITE: u32 = 0x10;
         let desc = ResourceDesc {
             flags: 6,
-            ..texture(4, 4, 118, 1)
+            ..texture(4, 4, format, 1)
         };
         let mut depth = null;
         assert_eq!(
@@ -3783,13 +3859,18 @@ mod tests {
         );
         let host_depth = host_resource(depth).unwrap();
         let Some(plane) = twin_plane_resource(depth) else {
+            assert!(
+                !padded || std::env::var_os("VICTORY_D3D12_WARP").is_none()
+                    || std::env::var_os("VICTORY_DEPTH_TWINS").is_some(),
+                "missing depth twin in the WARP material test"
+            );
             return; // these twins are turned off
         };
         // SAFETY: live resources.
         let (d, t) = unsafe { (host_depth.GetDesc(), plane.GetDesc()) };
-        // R24G8 typeless with depth, R16 typeless with unordered access.
-        assert_eq!((d.Format.0, d.Flags.0), (44, 2));
-        assert_eq!((t.Format.0, t.Flags.0), (53, 4));
+        let (depth_format, plane_format) = if format == 118 { (44, 53) } else { (19, 39) };
+        assert_eq!((d.Format.0, d.Flags.0), (depth_format, 2));
+        assert_eq!((t.Format.0, t.Flags.0), (plane_format, 4));
 
         // Four rows of four class numbers (16 bits each), 256 bytes apart
         // as copies place them. 128 and 129 are the classes whose 24-bit
@@ -3797,10 +3878,18 @@ mod tests {
         const CLASSES: [u16; 16] = [
             8, 65, 128, 129, 65, 8, 129, 128, 0, 255, 65, 64, 129, 130, 8, 65,
         ];
+        let target_width = if padded { 8 } else { 4 };
         let mut pattern = vec![0u8; 1024];
         for (i, class) in CLASSES.into_iter().enumerate() {
-            let at = i / 4 * 256 + i % 4 * 2;
-            pattern[at..at + 2].copy_from_slice(&class.to_le_bytes());
+            let row = i / 4 * 256;
+            if format == 118 {
+                let at = row + i % 4 * 2;
+                pattern[at..at + 2].copy_from_slice(&class.to_le_bytes());
+            } else {
+                let at = row + i % 4 * 4;
+                let z = f32::from(class) * f32::from_bits(0x37800080);
+                pattern[at..at + 4].copy_from_slice(&z.to_le_bytes());
+            }
         }
         let (upload, data) = host.upload_buffer(1024).unwrap();
         // SAFETY: the buffer's mapping, 1024 bytes.
@@ -3848,7 +3937,7 @@ mod tests {
             };
             let desc = D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-                Width: 4,
+                Width: target_width,
                 Height: 4,
                 DepthOrArraySize: 1,
                 MipLevels: 1,
@@ -3880,7 +3969,7 @@ mod tests {
             Offset: 0,
             Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
                 Format: DXGI_FORMAT(format),
-                Width: 4,
+                Width: if format == 61 { target_width as u32 } else { 4 },
                 Height: 4,
                 Depth: 1,
                 RowPitch: 256,
@@ -3915,22 +4004,26 @@ mod tests {
         let moved = crate::host::transition;
 
         // The class numbers into the twin, where a shader would write them.
-        let fill = host.new_list().unwrap();
-        // SAFETY: an open list and live resources.
-        unsafe {
-            let l = &fill.list;
-            l.ResourceBarrier(&[moved(plane, written, dest)]);
-            l.CopyTextureRegion(&whole(plane), 0, 0, 0, &rows(&upload, rows_of(53)), None);
-            l.ResourceBarrier(&[moved(plane, dest, written)]);
-        }
-        fill.close();
-        host.execute(&[&fill]);
-
-        // A list in which a shader writes the twins: closing it draws the
-        // depth plane's twin into the plane.
         let list = host.new_list().unwrap();
         assert!(list.twin_use(depth, true, true));
+        // SAFETY: an open list and live resources.
+        unsafe {
+            let l = &list.list;
+            l.ResourceBarrier(&[moved(plane, written, dest)]);
+            l.CopyTextureRegion(&whole(plane), 0, 0, 0, &rows(&upload, rows_of(plane_format)), None);
+            l.ResourceBarrier(&[moved(plane, dest, written)]);
+        }
+        // The normal path publishes the twin at close. The dynamic-resolution
+        // path snapshots the depth in this list, before close can publish it.
         list.twins_written();
+        let dsv = D3D12_DEPTH_STENCIL_VIEW_DESC {
+            Format: DXGI_FORMAT(pc_format(format) as i32),
+            ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
+            ..Default::default()
+        };
+        let padded_view = padded.then(|| crate::draw::padded_small_dsv(
+            host, &list, depth, host_depth, Some(&dsv), (4, 4), (target_width as u32, 4),
+        ).expect("padded depth view"));
         list.close();
         host.execute(&[&list]);
 
@@ -3982,7 +4075,7 @@ float4 lit() : SV_Target { return 1.0; }
                 PrimitiveTopologyType: D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
                 NumRenderTargets: 1,
                 RTVFormats: formats,
-                DSVFormat: DXGI_FORMAT(45),
+                DSVFormat: dsv.Format,
                 SampleDesc: DXGI_SAMPLE_DESC {
                     Count: 1,
                     Quality: 0,
@@ -3996,19 +4089,12 @@ float4 lit() : SV_Target { return 1.0; }
         let state = host_copy(depth).unwrap().state.load(Relaxed);
         let state = D3D12_RESOURCE_STATES(state as i32);
         let colour = host.rtv(Some(&target), None);
-        let depth_view = host.dsv(
-            host_depth,
-            Some(&D3D12_DEPTH_STENCIL_VIEW_DESC {
-                Format: DXGI_FORMAT(45),
-                ViewDimension: D3D12_DSV_DIMENSION_TEXTURE2D,
-                ..Default::default()
-            }),
-        );
+        let depth_view = padded_view.unwrap_or_else(|| host.dsv(host_depth, Some(&dsv)));
         let back = host.new_list().unwrap();
         // SAFETY: an open list and live resources and views.
         unsafe {
             let l = &back.list;
-            if state != tested {
+            if !padded && state != tested {
                 l.ResourceBarrier(&[moved(host_depth, state, tested)]);
             }
             l.ClearRenderTargetView(colour, &[0.0; 4], None);
@@ -4059,8 +4145,12 @@ float4 lit() : SV_Target { return 1.0; }
         for (i, class) in CLASSES.into_iter().enumerate() {
             let covered = read[i / 4 * 256 + i % 4] != 0;
             let drawn = matches!(class, 65 | 129);
-            assert_eq!(covered, drawn, "texel {i}, class {class}");
+            assert_eq!(covered, drawn, "format {format}, padded={padded}, texel {i}, class {class}");
         }
+        // SAFETY: the copy completed and the mapped slice is no longer used.
+        unsafe { readback.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 })) };
+        assert_eq!(slot::<Release>(depth, 0x10)(depth), 0);
+        println!("format={format} padded={padded} matching_texels={}", CLASSES.len());
     }
 
     #[test]

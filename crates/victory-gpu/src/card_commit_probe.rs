@@ -12,6 +12,76 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
 use windows::core::Interface;
 
+/// Replay only the recorded buffer bindings on WARP in a fresh test process.
+/// VICTORY_TEST_CARD_LENGTHS contains comma-separated decimal byte lengths.
+#[cfg(feature = "diagnostics")]
+#[test]
+#[ignore = "requires an isolated WARP process and a captured size sequence"]
+fn captured_card_bindings_on_warp() {
+    assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(), Ok("1"));
+    replay_captured_card_bindings();
+}
+
+#[cfg(feature = "diagnostics")]
+#[test]
+#[ignore = "requires the protected RX 580 supervisor and captured sizes"]
+fn captured_card_bindings_on_radeon() {
+    assert_eq!(std::env::var("VICTORY_TEST_CARD_ADAPTER").as_deref(), Ok("RX 580"));
+    for key in ["VICTORY_D3D12_WARP", "VICTORY_D3D12_DEBUG", "VICTORY_D3D12_DRED"] {
+        assert!(std::env::var_os(key).is_none(), "unexpected setting {key}");
+    }
+    let device = &crate::host::host().expect("D3D12 device").device;
+    // SAFETY: query the adapter for the actual device used for all the bindings.
+    let desc = unsafe {
+        let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+        let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(device.GetAdapterLuid()).unwrap();
+        adapter.GetDesc1().unwrap()
+    };
+    let end = desc.Description.iter().position(|&c| c == 0).unwrap_or(desc.Description.len());
+    let name = String::from_utf16_lossy(&desc.Description[..end]);
+    assert!(name.contains("RX 580") && desc.VendorId == 0x1002 && desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0);
+    println!("adapter={name}");
+    replay_captured_card_bindings();
+}
+
+#[cfg(feature = "diagnostics")]
+fn replay_captured_card_bindings() {
+    use crate::{copystat, host, shadow};
+    use std::sync::atomic::Ordering::Relaxed;
+    let lengths: Vec<u64> = std::env::var("VICTORY_TEST_CARD_LENGTHS").unwrap()
+        .split(',').map(|n| n.parse::<u64>().unwrap()).collect();
+    assert!(!lengths.is_empty() && lengths.len() <= 1024);
+    assert!(lengths.iter().all(|&len| (1..=128 << 20).contains(&len)));
+    let total: u64 = lengths.iter().map(|n| n.next_multiple_of(65536)).sum();
+    assert!(total <= 512 << 20);
+    assert!(host::host().unwrap().card_ready());
+    // Bind disjoint addresses. No command reads this uninitialized storage.
+    let backing = Vec::<u8>::with_capacity(total as usize);
+    let mut address = backing.as_ptr() as u64;
+    let base = address;
+    let shared = host::MADE[3].load(Relaxed);
+    let before = copystat::process_memory();
+    let mut peak_ws = before.0;
+    for (i, &len) in lengths.iter().enumerate() {
+        shadow::register(i, address, len, false);
+        assert!(shadow::find(address, len).unwrap().carded());
+        peak_ws = peak_ws.max(copystat::process_memory().0);
+        address += len.next_multiple_of(65536);
+    }
+    let allocated = host::MADE[3].load(Relaxed) - shared;
+    let private = copystat::process_memory().1 as i64 - before.1 as i64;
+    let deferred = std::env::var("VICTORY_DEFER_CARD_STAGING").is_ok_and(|v| v == "1");
+    assert_eq!(allocated, if deferred { 0 } else { total });
+    println!("bindings={} staging_bytes={allocated} peak_ws_growth={} private_growth={private}",
+        lengths.len(), peak_ws - before.0);
+    address = base;
+    for (i, len) in lengths.into_iter().enumerate() {
+        shadow::unregister(i, address);
+        address += len.next_multiple_of(65536);
+    }
+    drop(backing);
+}
+
 /// (process private bytes, write-combined private committed bytes, the
 /// system's commit, the card's memory in use by the process).
 fn measure(adapter: Option<&IDXGIAdapter3>) -> [i64; 4] {

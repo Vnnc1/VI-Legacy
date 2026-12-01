@@ -167,6 +167,16 @@ Ainda não portados do ka1qux: servir as fontes do bake mesmo fora da vez
 e sem orçamento (`TextureQueue::queued`/`requeue`), e a varredura de
 visões perdidas (`VICTORY_TEXTURE_VIEW_SWEEP`).
 
+### 3.4 Verificação de profundidade e da fila de texturas
+
+O passe que adapta a profundidade à resolução da tela já consegue usar a
+classe de material escrita na mesma lista de comandos. No teste de
+iluminação em WARP, a classe 65 voltou a receber luz. A fila de texturas
+também intercala a primeira consulta a um descritor com as revisitas a
+descritores anteriores, preservando a preferência do material pedido pelo
+desenho. As medições por cena e os controles usados para conferir essas
+mudanças estão no [registro das rodadas da RX 580](controles-rx580.md#fase-1--profundidade-e-chegada-das-texturas).
+
 ## 4. Ferramentas de diagnóstico desta fase
 
 - `VICTORY_CAPTURE` + `VICTORY_CAPTURE_WORLD=1`: quadros apresentados a cada

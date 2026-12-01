@@ -24,6 +24,21 @@ pub(crate) fn apply(preset: QualityPreset, console: Console) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn compact_textures() {
+    let cap = std::env::var("VICTORY_BC_MAX_SIDE").ok()
+        .and_then(|value| value.trim().parse::<u32>().ok())
+        .filter(|n| (128..=512).contains(n))
+        .unwrap_or(512);
+    // SAFETY: same single-threaded run dispatch as the preset defaults.
+    unsafe {
+        std::env::set_var("VICTORY_BC_MAX_SIDE", cap.to_string());
+        if std::env::var_os("VICTORY_MIP_PREFIX").is_none() {
+            std::env::set_var("VICTORY_MIP_PREFIX", "1");
+        }
+    }
+    println!("textures       compact (eligible BC mip chains, target {cap} px)");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -33,6 +48,10 @@ mod tests {
     #[test]
     fn preset_selects_series_s_and_plain_run_keeps_series_x() {
         let parse_cli = |args: &[&str]| Cli::try_parse_from(args).unwrap().command;
+        assert!(matches!(
+            parse_cli(&["victory", "run", "sample.exe", "--preset", "low", "--compact-textures", "--preload-assets"]),
+            Command::Run { preset: Some(QualityPreset::Low), compact_textures: true, preload_assets: true, .. }
+        ));
         assert!(matches!(
             parse_cli(&["victory", "run", "sample.exe"]),
             Command::Run {

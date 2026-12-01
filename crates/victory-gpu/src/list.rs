@@ -116,7 +116,7 @@ struct List {
     /// calls record into (decision 0007), and the draw state the title set.
     uploads: std::sync::Mutex<Vec<Vec<u8>>>,
     #[cfg(windows)]
-    host: Option<crate::host::HostList>,
+    host: TitleHostList,
     #[cfg(windows)]
     state: std::sync::Mutex<crate::draw::State>,
     /// The parts of the recording before `host`, in order, each closed: the
@@ -138,6 +138,72 @@ struct Part {
 }
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
+
+/// A title may create and close hundreds of empty lists at startup. Delay the
+/// driver allocator and list until recording or submission actually needs them.
+#[cfg(windows)]
+struct TitleHostList {
+    value: std::sync::OnceLock<Option<crate::host::HostList>>,
+    closed: bool,
+}
+
+#[cfg(windows)]
+impl TitleHostList {
+    fn new(deferred: bool) -> Self {
+        let slot = Self {
+            value: Default::default(),
+            closed: false,
+        };
+        if !deferred {
+            slot.as_ref();
+        }
+        slot
+    }
+
+    fn as_ref(&self) -> Option<&crate::host::HostList> {
+        self.value
+            .get_or_init(|| {
+                let device = crate::host::host()?;
+                let list = device.new_list().inspect_err(|e| {
+                    tracing::warn!(error = %e, "no host command list");
+                }).ok()?;
+                if self.closed {
+                    list.close();
+                }
+                Some(list)
+            })
+            .as_ref()
+    }
+
+    fn close(&mut self) {
+        if let Some(Some(list)) = self.value.get() {
+            list.close();
+        }
+        self.closed = true;
+    }
+
+    fn reset(&mut self) {
+        if let Some(Some(list)) = self.value.get() {
+            list.reset();
+        }
+        self.closed = false;
+    }
+
+    // A queue can detach even an empty, closed title list. Materialize it
+    // with that state before handing its recording to the queue.
+    fn replace(&mut self, fresh: crate::host::HostList) -> Option<crate::host::HostList> {
+        self.as_ref();
+        std::mem::replace(&mut self.value, std::sync::OnceLock::from(Some(fresh)))
+            .into_inner()
+            .flatten()
+    }
+}
+
+#[cfg(windows)]
+fn defer_title_lists() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DEFER_TITLE_LISTS").is_some_and(|v| v == "1"))
+}
 
 /// Runs `f` with the host list and draw state of a title list, if there
 /// is a host GPU.
@@ -572,13 +638,7 @@ fn new_list(
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
-            }
-        }),
+        host: TitleHostList::new(defer_title_lists()),
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -619,8 +679,9 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     #[cfg(windows)]
-    if let Some(host) = host_list(this) {
-        host.close();
+    if !this.is_null() {
+        // SAFETY: the title has finished recording and exclusively closes its list.
+        unsafe { &mut (*this.cast_mut().cast::<List>()).host }.close();
     }
     S_OK
 }
@@ -646,12 +707,9 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        list.host.reset();
+        list.state.lock().unwrap_or_else(|e| e.into_inner()).reset(pipeline);
     }
-    #[cfg(windows)]
-    with_state(this, |host, state| {
-        host.reset();
-        state.reset(pipeline);
-    });
     #[cfg(not(windows))]
     let _ = (this, pipeline);
     S_OK
@@ -2233,6 +2291,79 @@ static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    #[cfg(windows)]
+    #[test]
+    fn closing_and_resetting_an_unused_title_list_keeps_it_unallocated() {
+        let mut list = TitleHostList::new(true);
+        list.close();
+        assert!(list.closed && list.value.get().is_none());
+        list.reset();
+        assert!(!list.closed && list.value.get().is_none());
+    }
+
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    #[ignore = "requires the WARP software adapter and VICTORY_D3D12_WARP=1"]
+    fn deferred_title_list_submits_empty_then_records_after_reset_on_warp() {
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(), Ok("1"));
+        let device = crate::host::host().expect("WARP device");
+        let mut slot = TitleHostList::new(true);
+        slot.close();
+        let replacement = device.new_list().unwrap();
+        replacement.close();
+        let empty = slot.replace(replacement).unwrap();
+        device.execute(&[&empty]);
+
+        slot.reset();
+        let mut value = 0u64;
+        slot.as_ref().unwrap().defer_write(
+            std::ptr::from_mut(&mut value).cast(),
+            Written::Value(42),
+            8,
+        );
+        slot.close();
+        device.execute(&[slot.as_ref().unwrap()]);
+        assert_eq!(value, 42);
+    }
+
+    #[cfg(all(windows, feature = "diagnostics"))]
+    #[test]
+    #[ignore = "opening list pool on WARP; run separately with each VICTORY_DEFER_TITLE_LISTS setting"]
+    fn only_recorded_title_lists_need_a_driver_allocator_on_warp() {
+        assert_eq!(std::env::var("VICTORY_D3D12_WARP").as_deref(), Ok("1"));
+        let device = crate::host::host().expect("WARP device");
+        let null = std::ptr::null();
+        let mut allocator = null;
+        assert_eq!(create_allocator(null, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+        let mut lists = Vec::new();
+        for _ in 0..632 {
+            let mut list = null;
+            assert_eq!(create_list(null, 0, 0, allocator, null, &LIST_IIDS[1], &mut list), S_OK);
+            assert_eq!(close(list), S_OK);
+            lists.push(list);
+        }
+        let count = || lists.iter().filter(|list| {
+            // SAFETY: the test owns each live list and no thread records it here.
+            unsafe { (&*list.cast::<List>()).host.value.get().is_some_and(Option::is_some) }
+        }).count();
+        let before = count();
+        let mut result = [0u64; 12];
+        for (i, (&list, destination)) in lists.iter().zip(&mut result).enumerate() {
+            assert_eq!(reset(list, allocator, null), S_OK);
+            defer_write(list, std::ptr::from_mut(destination) as u64, Written::Value(i as u64 + 1), 8);
+            assert_eq!(close(list), S_OK);
+            device.execute(&[host_list(list).unwrap()]);
+        }
+        let after = count();
+        assert_eq!(result, std::array::from_fn(|i| i as u64 + 1));
+        assert_eq!((before, after), if defer_title_lists() { (0, 12) } else { (632, 632) });
+        println!("632 closed title lists: {before} native lists; after submitting 12: {after}");
+        for list in lists {
+            assert_eq!(list_release(list), 0);
+        }
+        assert_eq!(allocator_release(allocator), 0);
+    }
 
     #[test]
     fn shortened_copies_address_the_same_title_mip_in_each_plane() {

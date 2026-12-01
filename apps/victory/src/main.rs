@@ -107,6 +107,12 @@ enum Command {
         /// Apply a Series S quality profile for the supported title build.
         #[arg(long, env = "VICTORY_PRESET", value_parser = preset::parse, value_name = "potato|low|balanced")]
         preset: Option<victory_game::QualityPreset>,
+        /// Use native mips up to 512 px for eligible compressed material textures.
+        #[arg(long)]
+        compact_textures: bool,
+        /// Warm opening archive reads. With --execute, also prepare GPU assets during playback.
+        #[arg(long)]
+        preload_assets: bool,
         /// The console model the title sees (device type, memory).
         #[arg(long, value_enum, default_value_t = Console::SeriesX,
               default_value_if("preset", clap::builder::ArgPredicate::IsPresent, "series-s"))]
@@ -183,11 +189,20 @@ fn main() -> Result<()> {
             strict,
             execute,
             preset,
+            compact_textures,
+            preload_assets,
             console,
             title_args: _,
         } => {
             if let Some(preset) = preset {
                 preset::apply(preset, console)?;
+            }
+            if compact_textures {
+                preset::compact_textures();
+            }
+            if preload_assets {
+                // SAFETY: CLI dispatch, before the title and renderer are started.
+                unsafe { std::env::set_var("VICTORY_PRELOAD_ASSETS", "1") };
             }
             run::run(&exe, unimplemented, strict, execute, console)
         }

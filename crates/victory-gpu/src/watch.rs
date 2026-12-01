@@ -21,7 +21,8 @@
 //! (none is known to).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::ops::Range;
+use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard, TryLockError};
 
 /// The unit tracked and copied: 64 KiB, the console's page (the kernel's
 /// 4 KiB pages fold into it). Finer units made the checks of the world's
@@ -602,6 +603,7 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
     };
     if set(from, to) {
         note(g, from, to);
+        crate::lazy::reguard(from * BLOCK, to * BLOCK);
         return;
     }
     for block in from..to {
@@ -611,6 +613,7 @@ fn protect(g: &mut Guards, from: usize, to: usize) {
             g.absent.insert(block);
         }
     }
+    crate::lazy::reguard(from * BLOCK, to * BLOCK);
 }
 
 /// The end (exclusive) of the whole uncommitted blocks starting at `block`.
@@ -644,6 +647,8 @@ fn open(g: &mut Guards, start: usize, end: usize) -> bool {
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe { VirtualProtect((block * BLOCK) as *const _, BLOCK, PAGE_READWRITE, &mut old) };
+        // The protection set takes readback on demand's guards off too.
+        crate::lazy::reguard(block * BLOCK, (block + 1) * BLOCK);
     }
     !blocks.is_empty()
 }
@@ -668,12 +673,13 @@ pub(crate) fn opening(at: usize, len: usize) {
     // A kernel write fails on a page the readback trace guarded.
     #[cfg(feature = "diagnostics")]
     crate::copystat::touch::disarm(at, len);
+    let _ = crate::lazy::disarm(at, len);
     open(&mut g, at, at.saturating_add(len));
 }
 
 /// Runs `f` holding the write guard's lock, so the protections it keeps do
-/// not change meanwhile (the readback trace adds `PAGE_GUARD` on top).
-#[cfg(feature = "diagnostics")]
+/// not change meanwhile (the readback trace and readback on demand,
+/// `crate::lazy`, add `PAGE_GUARD` on top).
 pub(crate) fn serialized<R>(f: impl FnOnce() -> R) -> R {
     let _g = guards();
     f()
@@ -681,7 +687,6 @@ pub(crate) fn serialized<R>(f: impl FnOnce() -> R) -> R {
 
 /// [`serialized`] if the lock is free now (`None` if this or another thread
 /// holds it).
-#[cfg(feature = "diagnostics")]
 pub(crate) fn try_serialized<R>(f: impl FnOnce() -> R) -> Option<R> {
     let _g = match GUARDS.try_lock() {
         Ok(g) => g,
@@ -736,40 +741,153 @@ pub(crate) fn guard_texture(at: usize, len: usize) -> bool {
 /// had asked whether the texture was all mapped and been told yes. Asking
 /// cannot help; not changing the mapping while such a read is under way
 /// does.
-static MAPPING: std::sync::RwLock<()> = std::sync::RwLock::new(());
+static MAPPING: RwLock<()> = RwLock::new(());
+// A wide change excludes all local readers. A change covering at most two
+// regions locks their banks; a hash collision conservatively waits.
+const REGION: usize = 4 << 20;
+static WIDE: RwLock<()> = RwLock::new(());
+static REGIONS: [RwLock<()>; 64] = [const { RwLock::new(()) }; 64];
+
+fn region_banks(span: Range<usize>) -> Option<(usize, Option<usize>)> {
+    if span.is_empty() {
+        return None;
+    }
+    let first = span.start / REGION;
+    let last = (span.end - 1) / REGION;
+    let a = first % REGIONS.len();
+    match last - first {
+        0 => Some((a, None)),
+        1 => {
+            let b = last % REGIONS.len();
+            // Readers and writers take the same order, including at bank 63 -> 0.
+            Some((a.min(b), Some(a.max(b))))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(feature = "diagnostics")]
+static WRITER_BANKS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+#[cfg(feature = "diagnostics")]
+pub(crate) static SINGLE_BANK_READS_DURING_REMAP: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+#[cfg(feature = "diagnostics")]
+pub(crate) static CROSSING_READS_DURING_REMAP: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
 
 /// What the runtime holds while it changes what title memory shows
 /// ([`title_memory_remapping`]).
-pub struct Remapping(#[allow(dead_code)] std::sync::RwLockWriteGuard<'static, ()>);
+pub struct Remapping {
+    _local: Option<RwLockWriteGuard<'static, ()>>,
+    _second: Option<RwLockWriteGuard<'static, ()>>,
+    _global: RwLockWriteGuard<'static, ()>,
+}
 
-/// The runtime is about to map, unmap or move physical pages of title
-/// memory: until what it returns is dropped, no read of title memory in
-/// place is under way and none begins ([`title_memory_reading`]). Taken
-/// around the whole change, the unmapping and the mapping again.
+#[cfg(feature = "diagnostics")]
+impl Drop for Remapping {
+    fn drop(&mut self) {
+        if self._local.is_some() {
+            WRITER_BANKS.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
+/// A change with unknown extent excludes all in-place readers until drop.
 pub fn title_memory_remapping() -> Remapping {
-    Remapping(MAPPING.write().unwrap_or_else(|e| e.into_inner()))
+    // SAFETY: an unknown extent excludes every reader.
+    unsafe { title_memory_remapping_in(|| 0..usize::MAX) }
+}
+
+/// Protects an XMem change, including any temporarily unmapped neighbours.
+/// # Safety
+/// `extent` must cover every virtual byte whose mapping may change until drop.
+pub unsafe fn title_memory_remapping_in(extent: impl FnOnce() -> Range<usize>) -> Remapping {
+    let global = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+    let mut second = None;
+    let local = crate::preload::enabled().then(|| {
+        let banks = region_banks(extent());
+        let lock = banks.map_or(&WIDE, |(a, _)| &REGIONS[a]);
+        let guard = lock.write().unwrap_or_else(|e| e.into_inner());
+        if let Some((_, Some(b))) = banks {
+            second = Some(REGIONS[b].write().unwrap_or_else(|e| e.into_inner()));
+        }
+        #[cfg(feature = "diagnostics")]
+        WRITER_BANKS.store(
+            u8::from(banks.is_some()) + u8::from(second.is_some()),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        guard
+    });
+    Remapping { _local: local, _second: second, _global: global }
 }
 
 /// What a read of title memory in place holds ([`title_memory_reading`]).
-pub struct Reading(#[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
+pub struct Reading {
+    _read: RwLockReadGuard<'static, ()>,
+    _second: Option<RwLockReadGuard<'static, ()>>,
+    _wide: Option<RwLockReadGuard<'static, ()>>,
+}
 
 /// For reading title memory in place: until what it returns is dropped,
 /// the runtime changes no mapping, so memory found mapped stays mapped.
 /// Not to be taken twice by one thread, nor held across anything that
 /// maps title memory.
 pub fn title_memory_reading() -> Reading {
-    Reading(MAPPING.read().unwrap_or_else(|e| e.into_inner()))
+    Reading { _read: MAPPING.read().unwrap_or_else(|e| e.into_inner()), _second: None, _wide: None }
 }
 
 /// [`title_memory_reading`] if it can be had at once: `None` while the
 /// runtime changes a mapping (or waits to), for a caller that has another
 /// way to read and would rather not wait.
 pub fn title_memory_reading_now() -> Option<Reading> {
-    match MAPPING.try_read() {
-        Ok(guard) => Some(Reading(guard)),
-        Err(std::sync::TryLockError::Poisoned(e)) => Some(Reading(e.into_inner())),
-        Err(std::sync::TryLockError::WouldBlock) => None,
+    Some(Reading { _read: read_mapping(&MAPPING, false)?, _second: None, _wide: None })
+}
+
+fn read_mapping(lock: &'static RwLock<()>, wait: bool) -> Option<RwLockReadGuard<'static, ()>> {
+    if wait {
+        return Some(lock.read().unwrap_or_else(|e| e.into_inner()));
     }
+    match lock.try_read() {
+        Ok(guard) => Some(guard),
+        Err(TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// Pins the banks covering the retained mip chain, or the whole mapping for
+/// larger or unknown spans. The guard covers the last source read.
+pub(crate) fn texture_reading(start: usize, len: usize, wait: bool) -> Option<Reading> {
+    if crate::preload::enabled()
+        && let Some(end) = start.checked_add(len)
+        && let Some((a, b)) = region_banks(start..end)
+    {
+        let wide = read_mapping(&WIDE, wait)?;
+        let read = read_mapping(&REGIONS[a], wait)?;
+        let second = match b {
+            Some(b) => Some(read_mapping(&REGIONS[b], wait)?),
+            None => None,
+        };
+        #[cfg(feature = "diagnostics")]
+        {
+            use std::sync::atomic::Ordering::Relaxed;
+            let writer_banks = WRITER_BANKS.load(Relaxed);
+            if writer_banks != 0 {
+                let counter = if writer_banks == 2 || b.is_some() {
+                    &CROSSING_READS_DURING_REMAP
+                } else {
+                    &SINGLE_BANK_READS_DURING_REMAP
+                };
+                counter.fetch_add(1, Relaxed);
+            }
+        }
+        return Some(Reading { _read: read, _second: second, _wide: Some(wide) });
+    }
+    Some(Reading { _read: read_mapping(&MAPPING, wait)?, _second: None, _wide: None })
+}
+
+/// Pins this source span throughout an in-place material read.
+pub fn title_memory_reading_in(start: usize, len: usize) -> Reading {
+    texture_reading(start, len, true).expect("blocking mapping read")
 }
 
 /// The runtime mapped or unmapped title memory `[at, at + len)`: what it
@@ -785,6 +903,7 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     crate::inplace::title_memory_freeing(at, len);
     #[cfg(feature = "diagnostics")]
     crate::copystat::touch::forget(at, len);
+    crate::lazy::forget(at, len);
     let mut g = guards();
     let range = at / BLOCK..at.saturating_add(len).div_ceil(BLOCK);
     let absent: Vec<usize> = g.absent.range(range.clone()).copied().collect();
@@ -1301,6 +1420,112 @@ mod mapping_tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, mpsc};
     use std::time::Duration;
+
+    #[test]
+    fn preload_pins_the_material_while_unrelated_regions_can_stream() {
+        use super::{REGION, REGIONS, texture_reading, title_memory_remapping_in};
+        const TEST: &str = "watch::mapping_tests::preload_pins_the_material_while_unrelated_regions_can_stream";
+        const CHILD: &str = "VICTORY_TEST_REGION_MAPPING";
+        if std::env::var_os(CHILD).is_none() {
+            for mode in ["0", "1"] {
+                let status = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--exact", TEST, "--nocapture"])
+                    .env(CHILD, "1").env("VICTORY_PRELOAD_ASSETS", mode).status().unwrap();
+                assert!(status.success(), "preload={mode}");
+            }
+            return;
+        }
+        let scoped = crate::preload::enabled();
+        // Wraps from bank 63 to 0. A distant two-bank writer can stream,
+        // but a read touching either end of the writer must still wait.
+        let boundary = REGIONS.len() * REGION;
+        assert_eq!(super::region_banks(boundary - 1..boundary + 1), Some((0, Some(63))));
+        let distant = boundary + 3 * REGION;
+        // SAFETY: no actual mapping is changed by this guard.
+        let writing = unsafe { title_memory_remapping_in(|| distant - 1..distant + 1) };
+        assert_eq!(texture_reading(boundary - 1, 2, false).is_some(), scoped);
+        for start in [distant - REGION, distant, distant + REGION - 1] {
+            assert!(texture_reading(start, 1, false).is_none());
+        }
+        assert!(texture_reading(distant - REGION - 1, 2, false).is_none());
+        assert!(texture_reading(boundary - 1, REGION + 2, false).is_none());
+        assert!(texture_reading(usize::MAX, 2, false).is_none());
+        drop(writing);
+        // SAFETY: a change spanning three regions conservatively excludes all reads.
+        let broad = unsafe { title_memory_remapping_in(|| distant - 1..distant + REGION + 1) };
+        assert!(texture_reading(boundary - 1, 2, false).is_none());
+        drop(broad);
+        let raw = [3u32, 0, 0, 0, 16, 0, 8, 65537, 10, 1, 0, 256, 3_145_728, 0];
+        // SAFETY: the 56-byte description used by the material detile regression.
+        let desc = unsafe { std::mem::transmute::<[u32; 14], crate::resource::ResourceDesc>(raw) };
+        let layout = &crate::resource::texture_layout(&desc).unwrap().planes[0].layout;
+        let len = layout.size as usize;
+        assert!(len <= super::PAGE);
+        let mut data = vec![0; len + super::PAGE];
+        let at = data.as_ptr().addr().next_multiple_of(super::PAGE);
+        let offset = at - data.as_ptr().addr();
+        let src = &mut data[offset..offset + len];
+        for (i, b) in src.iter_mut().enumerate() { *b = (i * 7 + i / 251) as u8; }
+        let detile = || {
+            let mut linear = vec![0; 256 * 8];
+            layout.detile(src, 0, 0, &mut linear, 256, 256 * 8).unwrap();
+            linear
+        };
+        let expected = detile();
+        assert!(expected.iter().any(|&b| b != 0));
+        let other = (at / REGION + 1) * REGION;
+        let (held_tx, held) = mpsc::channel();
+        let (begin, begin_rx) = mpsc::channel();
+        let writer = std::thread::spawn(move || {
+            // SAFETY: simulated mapping operation with no memory mutation.
+            let _writer = unsafe { title_memory_remapping_in(|| other..other + super::PAGE) };
+            held_tx.send(()).unwrap();
+            begin_rx.recv().unwrap();
+            std::thread::sleep(Duration::from_millis(40));
+        });
+        held.recv().unwrap();
+        assert_eq!(texture_reading(at, len, false).is_some(), scoped);
+        assert!(texture_reading(other, 1, false).is_none());
+        assert!(texture_reading(other + REGION * REGIONS.len(), 1, false).is_none());
+        assert!(texture_reading(other - 1, 2, false).is_none());
+        let start = std::time::Instant::now();
+        begin.send(()).unwrap();
+        let read = super::title_memory_reading_in(at, len);
+        let waited = start.elapsed();
+        let actual = detile();
+        drop(read);
+        writer.join().unwrap();
+        assert_eq!(actual, expected);
+        eprintln!("preload={scoped} held_writer_ms=40 read_wait_us={} detiled_bytes={} hash={}",
+            waited.as_micros(), actual.len(), blake3::hash(&actual));
+
+        // A two-bank writer excludes a narrow read in either bank and vice versa.
+        // SAFETY: these synthetic writer scopes do not modify any mapping.
+        let crossing = unsafe { title_memory_remapping_in(|| other - 1..other + 1) };
+        assert!(texture_reading(at, len, false).is_none());
+        drop(crossing);
+        for (source, extent) in [
+            (at..at + len, at..at + len),
+            (at..at + len, other - 1..other + 1),
+            (boundary - 1..boundary + 1, boundary - 1..boundary),
+            (boundary - 1..boundary + 1, boundary..boundary + 1),
+        ] {
+            let read = super::title_memory_reading_in(source.start, source.len());
+            let (began, pending) = mpsc::channel();
+            let (acquired, did_change) = mpsc::channel();
+            let writer = std::thread::spawn(move || {
+                began.send(()).unwrap();
+                // SAFETY: the scope tests exclusion without modifying any mapping.
+                let _writer = unsafe { title_memory_remapping_in(|| extent) };
+                acquired.send(()).unwrap();
+            });
+            pending.recv().unwrap();
+            assert!(did_change.recv_timeout(Duration::from_millis(30)).is_err());
+            drop(read);
+            writer.join().unwrap();
+            did_change.recv().unwrap();
+        }
+    }
 
     /// A change of mapping waits for a read in place that is under way, and
     /// a read in place waits for a change of mapping.

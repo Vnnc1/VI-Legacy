@@ -193,8 +193,13 @@ fn install() {}
 /// and the copy runs on.
 #[cfg(target_arch = "x86_64")]
 fn traced(at: usize, context: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT) -> bool {
+    // Readback on demand's guard (`crate::lazy`): noted there, the copy runs on.
+    if crate::lazy::claim(at) {
+        return true;
+    }
     #[cfg(feature = "diagnostics")]
-    return crate::copystat::touch::claim(at, context);
+    // The runtime's own copies: read or write does not matter for the title's counts.
+    return crate::copystat::touch::claim(at, false, context);
     #[cfg(not(feature = "diagnostics"))]
     {
         let _ = (at, context);
@@ -251,6 +256,7 @@ pub(crate) fn copy(to: *mut u8, from: *const u8, len: usize) -> bool {
     let whole = guarded(to, from, len);
     #[cfg(feature = "diagnostics")]
     crate::copystat::touch::rearm();
+    crate::lazy::rearm();
     if whole {
         COUNT[0].fetch_add(1, Relaxed);
         COUNT[1].fetch_add(len as u64, Relaxed);
@@ -272,6 +278,7 @@ pub(crate) fn write(to: *mut u8, from: *const u8, len: usize) -> bool {
     let whole = guarded_write(to, from, len);
     #[cfg(feature = "diagnostics")]
     crate::copystat::touch::rearm();
+    crate::lazy::rearm();
     if whole {
         WCOUNT[0].fetch_add(1, Relaxed);
         WCOUNT[1].fetch_add(len as u64, Relaxed);

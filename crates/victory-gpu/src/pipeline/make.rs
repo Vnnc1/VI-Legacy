@@ -167,7 +167,8 @@ impl Pending {
             let _ = self.made.set(made);
         }
         let (lock, done) = &DONE;
-        let _held = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut generation = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *generation = generation.wrapping_add(1);
         done.notify_all();
     }
 }
@@ -199,7 +200,19 @@ pub(crate) fn missing(p: &Pending) -> Option<String> {
 }
 
 /// Signalled whenever a worker has made a pipeline.
-static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+static DONE: (Mutex<u64>, Condvar) = (Mutex::new(0), Condvar::new());
+
+/// Give an existing compilation a chance to finish before leaving a light frame.
+pub(crate) fn loading_slice(limit: Duration) -> Duration {
+    let began = Instant::now();
+    let (lock, done) = &DONE;
+    let generation = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if waiting() < 4 { return Duration::ZERO; }
+    let start = *generation;
+    let _result = done.wait_timeout_while(generation, limit, |n| *n == start && waiting() >= 4)
+        .unwrap_or_else(|e| e.into_inner());
+    began.elapsed()
+}
 
 fn no_block() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -266,7 +279,7 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
         super::library::note_used(&p.key);
     }
     if p.made.get().is_none() {
-        start(p, REQUESTED);
+        start(p, REQUESTED, None);
         wait(p, crate::frame::current());
     }
     p.made.get()?.as_ref()
@@ -291,7 +304,14 @@ pub(crate) fn early(p: &Arc<Pending>) {
     }
     if p.scene_input || super::library::wanted_early(&p.key) {
         super::library::EARLY.fetch_add(1, Ordering::Relaxed);
-        start(p, EARLY);
+        start(p, EARLY, None);
+    } else if crate::preload::loading() && start(p, EARLY, Some(4)) {
+        super::library::EARLY.fetch_add(1, Ordering::Relaxed);
+        static SPECULATIVE: AtomicU64 = AtomicU64::new(0);
+        let count = SPECULATIVE.fetch_add(1, Ordering::Relaxed) + 1;
+        if count.is_power_of_two() {
+            tracing::info!(count, "additional pipelines queued during loading");
+        }
     }
 }
 
@@ -436,23 +456,28 @@ static AVAILABLE: Condvar = Condvar::new();
 
 /// Start or promote work for a draw without waiting behind the entire early
 /// list. Queue changes and worker claims happen under the same lock.
-fn start(p: &Arc<Pending>, priority: u8) {
+fn start(p: &Arc<Pending>, priority: u8, queue_limit: Option<u64>) -> bool {
     if p.queue_state.load(Ordering::Relaxed) >= priority {
-        return;
+        return false;
     }
     if !workers() {
-        if p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
+        if queue_limit.is_none() && p.queue_state.swap(MAKING, Ordering::Relaxed) == NOT_QUEUED {
             p.make();
         }
-        return;
+        return false;
     }
     let mut queue = QUEUE.lock().unwrap_or_else(|e| e.into_inner());
+    if queue_limit.is_some_and(|limit| waiting() >= limit) {
+        return false;
+    }
     if let Some(new) = queue.push(p, priority) {
         if new {
             PEAK.fetch_max(WAITING.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
         }
         AVAILABLE.notify_one();
+        return new;
     }
+    false
 }
 
 fn next() -> Arc<Pending> {
